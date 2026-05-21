@@ -1,0 +1,301 @@
+/* ── Element Plus 全局样式覆盖，符合设计系统 ── */
+
+/* ═══ 主题变量覆盖 ═══ */
+:root {
+  --el-color-primary: var(--sc-primary);
+  --el-color-primary-light-3: var(--sc-primary-light);
+  --el-color-primary-dark-2: var(--sc-primary-dark);
+  --el-bg-color: var(--sc-bg-base);
+  --el-bg-color-page: var(--sc-bg-base);
+  --el-bg-color-overlay: var(--sc-bg-card);
+  --el-text-color-primary: var(--sc-text-primary);
+  --el-text-color-regular: var(--sc-text-secondary);
+  --el-text-color-secondary: var(--sc-text-secondary);
+  --el-text-color-placeholder: var(--sc-text-placeholder);
+  --el-text-color-disabled: var(--sc-text-disabled);
+  --el-border-color: var(--sc-border);
+  --el-border-color-light: var(--sc-border-light);
+  --el-border-color-lighter: var(--sc-border-light);
+  --el-border-radius-base: var(--sc-radius-md);
+  --el-border-radius-small: var(--sc-radius-sm);
+  --el-font-size-base: var(--sc-font-size-body);
+  --el-font-family: var(--sc-font-sans);
+}
+
+/* ═══ 菜单 ═══ */
+.el-menu {
+  border-right: none !important;
+  background-color: var(--sc-sidebar-bg) !important;
+}
+
+.el-menu-vertical:not(.el-menu--collapse) {
+  width: var(--sc-sidebar-width);
+}
+
+.el-menu-item {
+  margin: 2px 8px;
+  border-radius: var(--sc-radius-md);
+  transition: all var(--sc-transition-fast);
+  color: var(--sc-sidebar-text) !important;
+  height: 44px;
+  line-height: 44px;
+}
+
+.el-menu-item:hover {
+  background-color: var(--sc-sidebar-hover) !important;
+  color: var(--sc-text-primary) !important;
+}
+
+.el-menu-item.is-active {
+  background-color: var(--sc-primary) !important;
+  color: #fff !important;
+  font-weight: 600;
+}
+
+.el-menu--collapse .el-menu-item {
+  padding: 0 !important;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* ═══ 卡片 ═══ */
+.el-card {
+  background-color: var(--sc-bg-card);
+  border: 1px solid var(--sc-border-light);
+  border-radius: var(--sc-radius-lg);
+  box-shadow: var(--sc-shadow-sm);
+  margin-bottom: var(--sc-space-md);
+}
+
+.el-card__header {
+  border-bottom: 1px solid var(--sc-border-light);
+  padding: var(--sc-space-md) var(--sc-space-lg);
+  font-weight: 600;
+  color: var(--sc-text-primary);
+}
+
+.el-card__body {
+  padding: var(--sc-space-lg);
+}
+
+/* ═══ 表格 ═══ */
+.el-table {
+  --el-table-bg-color: var(--sc-bg-card);
+  --el-table-tr-bg-color: var(--sc-bg-card);
+  --el-table-header-bg-color: var(--sc-bg-hover);
+  --el-table-border-color: var(--sc-border-light);
+  --el-table-text-color: var(--sc-text-primary);
+  --el-table-header-text-color: var(--sc-text-secondary);
+  border-radius: var(--sc-radius-lg);
+  overflow: hidden;
+}
+
+.el-table th.el-table__cell {
+  font-weight: 600;
+  font-size: var(--sc-font-size-caption);
+  text-transform: none;
+}
+
+/* ═══ 对话框 ═══ */
+.el-dialog {
+  --el-dialog-bg-color: var(--sc-bg-card);
+  --el-dialog-border-radius: var(--sc-radius-lg);
+  border: 1px solid var(--sc-border);
+  box-shadow: var(--sc-shadow-lg);
+}
+
+.el-dialog__header {
+  border-bottom: 1px solid var(--sc-border-light);
+  padding: var(--sc-space-lg);
+  margin: 0;
+}
+
+.el-dialog__body {
+  padding: var(--sc-space-lg);
+}
+
+.el-dialog__footer {
+  border-top: 1px solid var(--sc-border-light);
+  padding: var(--sc-space-md) var(--sc-space-lg);
+}
+
+.el-overlay {
+  background-color: rgba(0, 0, 0, 0.6) !important;
+}
+
+/* ═══ 按钮 ═══ */
+.el-button {
+  border-radius: var(--sc-radius-md);
+  font-weight: 500;
+  transition: all var(--sc-transition-fast);
+}
+
+.el-button--primary {
+  --el-button-bg-color: var(--sc-primary);
+  --el-button-border-color: var(--sc-primary);
+  --el-button-hover-bg-color: var(--sc-primary-light);
+  --el-button-hover-border-color: var(--sc-primary-light);
+  --el-button-active-bg-color: var(--sc-primary-dark);
+}
+
+/* ═══ 标签 ═══ */
+.el-tag {
+  border-radius: var(--sc-radius-sm);
+  font-weight: 500;
+}
+
+/* ═══ 输入框 ═══ */
+.el-input__wrapper {
+  background-color: var(--sc-bg-hover);
+  border-radius: var(--sc-radius-md);
+  box-shadow: none;
+  border: 1px solid var(--sc-border);
+  transition: all var(--sc-transition-fast);
+}
+
+.el-input__wrapper:hover {
+  border-color: var(--sc-primary);
+}
+
+.el-input__wrapper.is-focus {
+  border-color: var(--sc-primary);
+  box-shadow: 0 0 0 2px var(--sc-primary-bg);
+}
+
+.el-textarea__inner {
+  background-color: var(--sc-bg-hover);
+  border-radius: var(--sc-radius-md);
+  border: 1px solid var(--sc-border);
+  color: var(--sc-text-primary);
+  font-family: var(--sc-font-mono);
+  line-height: var(--sc-editor-line-height);
+}
+
+/* ═══ 选择器/下拉 ═══ */
+.el-select .el-input__wrapper {
+  background-color: var(--sc-bg-hover);
+}
+
+.el-select-dropdown {
+  background-color: var(--sc-bg-card);
+  border: 1px solid var(--sc-border);
+  border-radius: var(--sc-radius-md);
+}
+
+.el-select-dropdown__item {
+  color: var(--sc-text-primary);
+}
+
+.el-select-dropdown__item.hover,
+.el-select-dropdown__item:hover {
+  background-color: var(--sc-primary-bg);
+}
+
+.el-select-dropdown__item.selected {
+  color: var(--sc-primary);
+  font-weight: 600;
+}
+
+/* ═══ 分页 ═══ */
+.el-pagination .el-pager li {
+  border-radius: var(--sc-radius-sm);
+}
+
+/* ═══ 进度条 ═══ */
+.el-progress-bar__outer {
+  background-color: var(--sc-bg-hover);
+  border-radius: var(--sc-radius-sm);
+}
+
+/* ═══ 时间线 ═══ */
+.el-timeline-item__node {
+  background-color: var(--sc-primary);
+}
+
+/* ═══ 折叠面板 ═══ */
+.el-collapse {
+  --el-collapse-header-bg-color: var(--sc-bg-hover);
+  --el-collapse-content-bg-color: var(--sc-bg-card);
+  border: none;
+}
+
+.el-collapse-item__header {
+  border-bottom: 1px solid var(--sc-border-light);
+  padding: var(--sc-space-md);
+  font-weight: 600;
+  border-radius: var(--sc-radius-md);
+}
+
+.el-collapse-item__content {
+  padding: var(--sc-space-md);
+  color: var(--sc-text-secondary);
+}
+
+/* ═══ 骨架屏 ═══ */
+.el-skeleton__item {
+  background: linear-gradient(90deg, var(--sc-bg-hover) 25%, var(--sc-border) 37%, var(--sc-bg-hover) 63%);
+  background-size: 400% 100%;
+  border-radius: var(--sc-radius-sm);
+}
+
+/* ═══ 统计数值 ═══ */
+.el-statistic__number {
+  font-size: 24px;
+  font-weight: 700;
+  color: var(--sc-text-primary);
+}
+
+/* ═══ 分割线 ═══ */
+.el-divider--horizontal {
+  border-color: var(--sc-border-light);
+  margin: var(--sc-space-md) 0;
+}
+
+/* ═══ 布局辅助类 ═══ */
+.sc-page {
+  padding: var(--sc-space-lg);
+  height: 100%;
+  overflow-y: auto;
+}
+
+.sc-page-header {
+  margin-bottom: var(--sc-space-lg);
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: var(--sc-space-md);
+}
+
+.sc-page-title {
+  font-size: var(--sc-font-size-h1);
+  font-weight: 700;
+  color: var(--sc-text-primary);
+  margin: 0;
+  letter-spacing: -0.02em;
+}
+
+.sc-page-subtitle {
+  color: var(--sc-text-secondary);
+  font-size: var(--sc-font-size-caption);
+  margin-top: var(--sc-space-xs);
+}
+
+/* ═══ 卡片网格 ═══ */
+.sc-card-grid {
+  display: grid;
+  gap: var(--sc-space-md);
+}
+.sc-card-grid-2 { grid-template-columns: repeat(2, 1fr); }
+.sc-card-grid-3 { grid-template-columns: repeat(3, 1fr); }
+.sc-card-grid-4 { grid-template-columns: repeat(4, 1fr); }
+
+@media (max-width: 1440px) {
+  .sc-card-grid-4 { grid-template-columns: repeat(3, 1fr); }
+}
+@media (max-width: 1024px) {
+  .sc-card-grid-3, .sc-card-grid-4 { grid-template-columns: repeat(2, 1fr); }
+}
+@media (max-width: 768px) {
+  .sc-card-grid-2, .sc-card-grid-3, .sc-card-grid-4 { grid-template-columns: 1fr; }
+}

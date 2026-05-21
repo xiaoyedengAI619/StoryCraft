@@ -1,0 +1,27 @@
+/* StoryCraft 暗色模式样式增强 */
+
+html.dark .el-card {
+  background-color: var(--el-bg-color-overlay);
+  border-color: var(--el-border-color-light);
+}
+
+html.dark .el-menu--vertical {
+  background-color: var(--sc-sidebar-bg);
+}
+
+html.dark .markdown-preview {
+  background: var(--el-bg-color-page);
+  color: var(--el-text-color-primary);
+  padding: 16px;
+  border-radius: var(--sc-radius-md);
+}
+
+html.dark .el-dialog {
+  --el-dialog-bg-color: var(--el-bg-color-overlay);
+}
+
+/* 写作用编辑器增强 */
+html.dark .writing-editor .el-textarea__inner {
+  background: var(--el-bg-color-page);
+  color: var(--el-text-color-primary);
+}

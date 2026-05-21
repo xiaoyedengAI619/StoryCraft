@@ -1,0 +1,35 @@
+import api from './index'
+import type { Conversation, ConversationMessage, TaskProposal } from '@/types'
+import type {
+  ConversationListResponse, ConversationDetailResponse,
+} from '@/types/api'
+
+// 对话 API：
+//   项目级端点（推荐）：GET/POST /api/v1/projects/{id}/conversations
+//   独立端点（向后兼容）：/api/v1/conversations
+export const conversationApi = {
+  // GET /api/v1/projects/{projectId}/conversations
+  list(projectId: string): Promise<ConversationListResponse> {
+    return api.get(`/projects/${projectId}/conversations`)
+  },
+
+  // POST /api/v1/projects/{projectId}/conversations
+  create(projectId: string, data: { title: string }): Promise<ConversationDetailResponse> {
+    return api.post(`/projects/${projectId}/conversations`, data)
+  },
+
+  // GET /api/v1/conversations/{sessionId}/history
+  getHistory(sessionId: string): Promise<ConversationDetailResponse> {
+    return api.get(`/conversations/${sessionId}/history`)
+  },
+
+  // POST /api/v1/conversations/{sessionId}/chat
+  sendMessage(sessionId: string, message: string): Promise<any> {
+    return api.post(`/conversations/${sessionId}/chat`, { message })
+  },
+
+  // POST /api/v1/conversations/{sessionId}/tasks/{taskId}/execute
+  executeTask(sessionId: string, taskId: string, params?: Record<string, any>): Promise<any> {
+    return api.post(`/conversations/${sessionId}/tasks/${taskId}/execute`, params ? { params } : {})
+  },
+}

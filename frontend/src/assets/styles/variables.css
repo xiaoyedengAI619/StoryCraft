@@ -1,0 +1,138 @@
+/* ── StoryCraft 设计系统 CSS 自定义属性 ── */
+/* 风格：暗色极简主义 (Dark Minimalism) + 微玻璃态 */
+
+:root {
+  /* ═══ 品牌色 ═══ */
+  --sc-primary: #6366F1;
+  --sc-primary-light: #818CF8;
+  --sc-primary-dark: #4F46E5;
+  --sc-primary-bg: rgba(99, 102, 241, 0.12);
+
+  /* ═══ 功能色 ═══ */
+  --sc-success: #22C55E;
+  --sc-success-bg: rgba(34, 197, 94, 0.12);
+  --sc-warning: #F59E0B;
+  --sc-warning-bg: rgba(245, 158, 11, 0.12);
+  --sc-danger: #EF4444;
+  --sc-danger-bg: rgba(239, 68, 68, 0.12);
+  --sc-info: #3B82F6;
+  --sc-info-bg: rgba(59, 130, 246, 0.12);
+
+  /* ═══ 暗色模式表面色（默认） ═══ */
+  --sc-sidebar-bg: #0D0F1A;
+  --sc-bg-base: #111827;
+  --sc-bg-elevated: #1A1F2E;
+  --sc-bg-card: #1A1F2E;
+  --sc-bg-hover: #1F2538;
+  --sc-bg-editor: #1A2030;
+  --sc-border: #2D3548;
+  --sc-border-light: #242B3D;
+
+  /* ═══ 文字色 ═══ */
+  --sc-text-primary: #E2E8F0;
+  --sc-text-secondary: #94A3B8;
+  --sc-text-disabled: #587093;
+  --sc-text-placeholder: #4A5A7A;
+
+  /* ═══ 间距系统（8px 基准） ═══ */
+  --sc-space-xs: 4px;
+  --sc-space-sm: 8px;
+  --sc-space-md: 16px;
+  --sc-space-lg: 24px;
+  --sc-space-xl: 32px;
+  --sc-space-2xl: 48px;
+
+  /* ═══ 圆角 ═══ */
+  --sc-radius-sm: 6px;
+  --sc-radius-md: 8px;
+  --sc-radius-lg: 12px;
+  --sc-radius-xl: 16px;
+
+  /* ═══ 阴影 ═══ */
+  --sc-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.3);
+  --sc-shadow-md: 0 4px 6px rgba(0, 0, 0, 0.4);
+  --sc-shadow-lg: 0 10px 25px rgba(0, 0, 0, 0.5);
+  --sc-shadow-sidebar: 2px 0 8px rgba(0, 0, 0, 0.3);
+
+  /* ═══ 玻璃态 ═══ */
+  --sc-glass-bg: rgba(26, 31, 46, 0.85);
+  --sc-glass-blur: blur(12px);
+  --sc-glass-border: rgba(99, 102, 241, 0.15);
+
+  /* ═══ 字体 ═══ */
+  --sc-font-sans: 'PingFang SC', 'Microsoft YaHei', 'Helvetica Neue', system-ui, -apple-system, sans-serif;
+  --sc-font-mono: 'JetBrains Mono', 'Consolas', 'Fira Code', 'Courier New', monospace;
+  --sc-font-size-h1: 28px;
+  --sc-font-size-h2: 20px;
+  --sc-font-size-h3: 16px;
+  --sc-font-size-body: 15px;
+  --sc-font-size-caption: 13px;
+  --sc-font-size-small: 12px;
+
+  /* ═══ 编辑器 ═══ */
+  --sc-editor-max-width: 720px;
+  --sc-editor-line-height: 1.8;
+  --sc-editor-cursor: #6366F1;
+  --sc-editor-selection: rgba(99, 102, 241, 0.25);
+
+  /* ═══ 过渡 ═══ */
+  --sc-transition-fast: 150ms ease-out;
+  --sc-transition: 200ms ease-out;
+  --sc-transition-slow: 300ms ease-out;
+
+  /* ═══ 侧边栏 ═══ */
+  --sc-sidebar-width: 220px;
+  --sc-sidebar-collapsed-width: 60px;
+  --sc-sidebar-text: #94A3B8;
+  --sc-sidebar-active: #6366F1;
+  --sc-sidebar-hover: rgba(99, 102, 241, 0.08);
+
+  /* ═══ Header ═══ */
+  --sc-header-height: 56px;
+  --sc-header-bg: rgba(17, 24, 39, 0.8);
+  --sc-header-blur: blur(8px);
+
+  /* ═══ 写作简报面板 ═══ */
+  --sc-panel-width: 360px;
+}
+
+/* ═══ 全局重置 ═══ */
+body {
+  font-family: var(--sc-font-sans);
+  font-size: var(--sc-font-size-body);
+  background: var(--sc-bg-base);
+  color: var(--sc-text-primary);
+  line-height: 1.6;
+  margin: 0;
+  padding: 0;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+#app {
+  height: 100vh;
+  overflow: hidden;
+}
+
+/* ═══ 焦点环（可聚焦元素必须可见） ═══ */
+*:focus-visible {
+  outline: 2px solid var(--sc-primary);
+  outline-offset: 2px;
+  border-radius: var(--sc-radius-sm);
+}
+
+/* ═══ 滚动条 ═══ */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--sc-border);
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--sc-text-disabled);
+}

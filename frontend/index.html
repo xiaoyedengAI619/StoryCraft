@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#0D0F1A">
+  <meta name="description" content="StoryCraft - AI 驱动的智能小说创作平台">
+  <title>StoryCraft - AI 小说创作平台</title>
+  <style>
+    /* 防止 FOUC (Flash of Unstyled Content) */
+    html.dark body {
+      background-color: #111827;
+    }
+    body {
+      margin: 0;
+      padding: 0;
+      opacity: 0;
+      transition: opacity 0.15s;
+    }
+    body.loaded {
+      opacity: 1;
+    }
+  </style>
+</head>
+<body>
+  <div id="app"></div>
+  <script type="module" src="/src/main.ts"></script>
+  <script>
+    // 立即检查 localStorage 主题
+    (function() {
+      var theme = localStorage.getItem('storycraft-theme');
+      if (theme === 'light') {
+        document.documentElement.classList.remove('dark');
+      } else {
+        document.documentElement.classList.add('dark');
+      }
+      document.body.classList.add('loaded');
+    })();
+  </script>
+</body>
+</html>

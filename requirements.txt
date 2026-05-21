@@ -1,0 +1,42 @@
+# StoryCraft AI Core 依赖包
+
+# Web 框架
+fastapi>=0.104.0
+uvicorn[standard]>=0.24.0
+
+# AI 模型调用
+openai>=1.3.0
+
+# 向量数据库
+chromadb>=0.4.15
+
+# Embedding 模型
+sentence-transformers>=2.2.0
+
+# Redis 客户端
+redis[hiredis]>=5.0.0
+
+# 数据验证
+pydantic>=2.4.0
+pydantic-settings>=2.0.0
+
+# ORM 数据库
+sqlalchemy>=2.0.0
+
+# 重试机制
+tenacity>=8.2.3
+
+# 日志
+loguru>=0.7.2
+
+# BM25 关键词检索
+rank-bm25>=0.2.2
+
+# 中文分词
+jieba>=0.42.1
+
+# Rerank 重排模型（使用 sentence-transformers 实现，避免编译问题）
+# FlagEmbedding>=1.2.0  # 需要编译 zlib-state，Windows 上有问题
+
+# 其他工具
+python-dotenv>=1.0.0
