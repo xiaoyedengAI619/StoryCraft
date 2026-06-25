@@ -20,6 +20,9 @@ from app.db import (
     Appearance
 )
 
+# 别名，兼容代码中使用 EntityModel 的地方
+EntityModel = Entity
+
 
 class EntityManager:
     """实体管理器"""
@@ -72,6 +75,89 @@ class EntityManager:
         except Exception as e:
             logger.error(f"创建实体失败: {e}")
             raise
+
+    # ── 状态机：热点管理 ──
+
+    async def mark_appearance(self, entity_id: str, chapter_number: int) -> bool:
+        """标记实体在指定章节出场"""
+        try:
+            with self.db.get_session() as session:
+                entity = session.query(EntityModel).filter_by(entity_id=entity_id).first()
+                if entity:
+                    entity.last_appearance_chapter = max(entity.last_appearance_chapter or 0, chapter_number)
+                    if chapter_number >= (entity.last_appearance_chapter or 0) - 3:
+                        entity.is_hot = True
+                    session.commit()
+                    return True
+            return False
+        except Exception as e:
+            logger.warning(f"标记出场失败: {e}")
+            return False
+
+    async def get_hot_entities(self, project_id: str, entity_type: str = None) -> List[Dict[str, Any]]:
+        """获取热点实体（is_hot=True + status != dead/destroyed），按优先级排序"""
+        try:
+            with self.db.get_session() as session:
+                q = session.query(EntityModel).filter(
+                    EntityModel.project_id == project_id,
+                    EntityModel.is_hot == True,
+                    ~EntityModel.status.in_(["dead", "destroyed", "archived"]),
+                )
+                if entity_type:
+                    q = q.filter(EntityModel.entity_type == entity_type)
+                
+                entities = q.order_by(EntityModel.last_appearance_chapter.desc()).limit(20).all()
+                result = []
+                for e in entities:
+                    result.append({
+                        "entity_id": e.entity_id,
+                        "name": e.name,
+                        "entity_type": e.entity_type,
+                        "status": e.status or "active",
+                        "priority": self._calc_priority(e),
+                    })
+                # 按优先级降序
+                result.sort(key=lambda x: x["priority"], reverse=True)
+                return result[:8]  # 最多 8 个
+        except Exception as e:
+            logger.warning(f"获取热点实体失败: {e}")
+            return []
+
+    def _calc_priority(self, entity) -> int:
+        """计算实体加载优先级"""
+        score = 0
+        if entity.is_hot: score += 10
+        if entity.last_appearance_chapter:
+            score += max(0, 8 - (0 if not entity.last_appearance_chapter else 0))  # 简化：热点已+10
+        if entity.status in ("active", "alive"): score += 5
+        return score
+
+    async def get_active_rules(self, project_id: str, chapter_number: int) -> List[str]:
+        """获取当前章节生效的世界规则"""
+        try:
+            with self.db.get_session() as session:
+                from app.db.models import WorldRule
+                rules = session.query(WorldRule).filter(
+                    WorldRule.project_id == project_id,
+                    WorldRule.is_active == True,
+                ).all()
+                result = []
+                for r in rules:
+                    # scope 过滤
+                    if r.scope == "global":
+                        result.append(f"- {r.content}（违反：{r.consequence}）" if r.consequence else f"- {r.content}")
+                    elif r.scope == "volume":
+                        result.append(f"[本卷限定] {r.content}")
+                    elif r.scope == "chapter":
+                        try:
+                            if int(r.scope_ref) == chapter_number:
+                                result.append(f"[本章限定] {r.content}")
+                        except ValueError:
+                            pass
+                return result[:8]
+        except Exception as e:
+            logger.warning(f"获取世界规则失败: {e}")
+            return []
 
     async def get_entity(
         self,
@@ -703,9 +789,9 @@ class EntityManager:
                     {
                         "relationship_id": r.relationship_id,
                         "project_id": r.project_id,
-                        "source_entity_id": r.source_entity_id,
-                        "target_entity_id": r.target_entity_id,
-                        "relation_type": r.relation_type,
+                        "source_entity_id": r.entity_a_id,
+                        "target_entity_id": r.entity_b_id,
+                        "relation_type": r.relationship_type,
                         "strength": r.strength,
                         "stage": getattr(r, "evolution_stage", None),
                         "emotion": getattr(r, "mutual_emotion", None),

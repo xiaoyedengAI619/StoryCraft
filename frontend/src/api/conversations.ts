@@ -32,4 +32,18 @@ export const conversationApi = {
   executeTask(sessionId: string, taskId: string, params?: Record<string, any>): Promise<any> {
     return api.post(`/conversations/${sessionId}/tasks/${taskId}/execute`, params ? { params } : {})
   },
+
+  // POST /api/v1/conversations/{sessionId}/resume
+  resume(sessionId: string, approved: boolean): Promise<any> {
+    return api.post(`/conversations/${sessionId}/resume`, { approved })
+  },
+
+  // POST /api/v1/conversations/{sessionId}/resume/stream
+  resumeStream(sessionId: string, approved: boolean): Promise<Response> {
+    return fetch(`/api/v1/conversations/${sessionId}/resume/stream`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ approved }),
+    })
+  },
 }

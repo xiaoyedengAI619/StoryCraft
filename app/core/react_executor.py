@@ -1,0 +1,217 @@
+"""
+ReAct 执行循环 — Think → Act → Observe → Think → ...
+
+每个 Plan 步骤展开为多次工具调用的 ReAct 循环：
+- Think: LLM 分析当前状态，决定下一步
+- Act: 调用工具
+- Observe: 接收工具返回结果，判断是否完成步骤
+
+使用 LangGraph prebuilt create_react_agent，自动处理 tool_call → tool_result 循环。
+"""
+
+from typing import Any
+from loguru import logger
+from langgraph.prebuilt import create_react_agent
+
+from app.llm.client import LLMAdapter
+from app.tools.registry import get_tools_for_level, get_tool
+from app.core.permission_manager import PermissionLevel
+
+# ReAct Agent 系统提示词
+REACT_SYSTEM_PROMPT = """你是 StoryCraft 的小说创作 AI 助手。
+
+你通过调用工具来完成用户请求。每次操作前先思考：
+1. 需要什么信息？
+2. 哪个工具能提供这些信息？
+3. 工具返回了什么？还需要什么？
+
+规则：
+- 查询类操作（query_*、search_*、get_*、diagnose_*）直接执行
+- 写入类操作（generate_*、save_*、create_*、update_*、review_*、extract_*、analyze_*）在确认后执行
+- 先查询再写入：生成章节前必须查询前文和角色信息
+- 完成后汇总结果给用户
+"""
+
+
+class ReActExecutor:
+    """ReAct 执行器：将 Plan 步骤展开为 Think→Act→Observe 循环"""
+
+    def __init__(self, llm_adapter: LLMAdapter):
+        self.llm = llm_adapter
+        self._agent_cache: dict[int, Any] = {}
+
+    def _build_agent(self, permission_level: int = 1):
+        """构建 ReAct Agent，按权限级别筛选可用工具"""
+        cache_key = permission_level
+        if cache_key in self._agent_cache:
+            return self._agent_cache[cache_key]
+
+        tools = get_tools_for_level(permission_level)
+        if not tools:
+            logger.warning(f"[ReAct] 无可用工具 (Level <= {permission_level})")
+
+        # 使用 langgraph prebuilt create_react_agent
+        agent = create_react_agent(
+            model=self.llm.lc_model,
+            tools=tools,
+            prompt=REACT_SYSTEM_PROMPT,
+        )
+        self._agent_cache[cache_key] = agent
+        logger.info(f"[ReAct] Agent 已构建: {len(tools)} 个工具 (Level <= {permission_level})")
+        return agent
+
+    async def execute_step(
+        self,
+        project_id: str,
+        step: dict[str, Any],
+        plan_context: str = "",
+    ) -> dict[str, Any]:
+        """
+        执行单个计划步骤。
+
+        一个步骤可能展开为多次工具调用：
+          Think: 先查前几章内容
+          Act: query_previous_chapters("1-2")
+          Observe: "第1章XXX, 第2章YYY..."
+          Think: 查主角当前状态
+          Act: query_character("主角")
+          Observe: "炼气三层..."
+          Think: 信息足够，开始生成
+          Act: generate_chapter_content(...)
+          Observe: [章节正文]
+          → 步骤完成
+
+        Args:
+            project_id: 项目ID
+            step: 步骤定义 {tool, description, args, permission_level}
+            plan_context: 计划上下文
+
+        Returns:
+            {status, result, tool_calls[]}
+        """
+        tool_name = step.get("tool", "")
+        permission_level = step.get("permission_level", 1)
+
+        logger.info(f"[ReAct] 执行步骤: {tool_name} (Level {permission_level})")
+
+        # 有明确工具的步骤直接调用（避免 create_react_agent 的线程池丢失 ContextVar）
+        if tool_name:
+            return await self._execute_single_tool(project_id, step, plan_context)
+
+        # 无指定工具的步骤：使用 ReAct Agent 自主推理
+        return await self._execute_with_react(project_id, step, plan_context)
+
+    async def _execute_single_tool(
+        self,
+        project_id: str,
+        step: dict[str, Any],
+        plan_context: str = "",
+    ) -> dict[str, Any]:
+        """直接执行单个工具"""
+        tool_name = step["tool"]
+        tool_func = get_tool(tool_name)
+        args = step.get("args", {})
+
+        if not tool_func:
+            return {
+                "status": "error",
+                "result": f"工具不存在: {tool_name}",
+            }
+
+        try:
+            # 确保 project_id 在参数中
+            if "project_id" not in args:
+                args["project_id"] = project_id
+
+            # DEBUG: 检查服务注入状态
+            from app.tools.query_tools import _services
+            logger.info(f"[ReAct] 执行工具 {tool_name}, _services keys={list(_services.keys())[:3] if _services else 'EMPTY'}")
+
+            result = await tool_func.ainvoke(args)
+            return {
+                "status": "completed",
+                "result": str(result),
+                "tool_calls": [tool_name],
+            }
+        except Exception as e:
+            err_str = str(e)
+            # 参数校验失败（缺少必要参数）→ 降级到 ReAct Agent 自主推理
+            if "validation error" in err_str.lower() or "field required" in err_str.lower():
+                logger.warning(f"[ReAct] 工具 {tool_name} 参数不足，降级到 ReAct Agent: {err_str[:100]}")
+                return await self._execute_with_react(project_id, step, plan_context or "")
+            logger.error(f"[ReAct] 工具 {tool_name} 执行失败: {e}")
+            return {
+                "status": "error",
+                "result": f"执行失败: {e}",
+                "tool_calls": [tool_name],
+            }
+
+    async def _execute_with_react(
+        self,
+        project_id: str,
+        step: dict[str, Any],
+        plan_context: str,
+    ) -> dict[str, Any]:
+        """使用 ReAct Agent 自主推理执行复杂步骤"""
+        permission_level = step.get("permission_level", 2)
+        agent = self._build_agent(permission_level)
+
+        description = step.get("description", "")
+        args = step.get("args", {})
+
+        user_message = f"""项目ID: {project_id}
+当前任务: {description}
+可用参数: {args}
+计划上下文: {plan_context}
+
+请调用合适的工具完成此任务。先查询必要信息，再执行操作。"""
+
+        try:
+            result = await agent.ainvoke({
+                "messages": [("user", user_message)]
+            })
+
+            # 提取最终回复
+            messages = result.get("messages", [])
+            final_content = ""
+            tool_calls_used = []
+
+            for msg in messages:
+                if hasattr(msg, "tool_calls") and msg.tool_calls:
+                    for tc in msg.tool_calls:
+                        tool_calls_used.append(tc.get("name", ""))
+                if hasattr(msg, "content") and msg.content and not hasattr(msg, "tool_calls"):
+                    final_content = msg.content
+
+            if not final_content and messages:
+                final_content = str(messages[-1].content) if hasattr(messages[-1], "content") else str(messages[-1])
+
+            return {
+                "status": "completed",
+                "result": final_content or f"完成: {description}",
+                "tool_calls": tool_calls_used,
+            }
+        except Exception as e:
+            logger.error(f"[ReAct] ReAct 执行失败: {e}")
+            return {
+                "status": "error",
+                "result": f"ReAct 执行失败: {e}",
+                "tool_calls": [],
+            }
+
+
+# ── 全局单例（由 main.py 在启动时初始化）──
+
+_react_executor: ReActExecutor | None = None
+
+
+def get_react_executor() -> ReActExecutor | None:
+    """获取全局 ReAct 执行器"""
+    return _react_executor
+
+
+def set_react_executor(executor: ReActExecutor) -> None:
+    """设置全局 ReAct 执行器"""
+    global _react_executor
+    _react_executor = executor
+    logger.info("[ReAct] 全局执行器已设置")

@@ -64,6 +64,7 @@ const projectNav = [
   { path: '', label: 'Hub 总览', icon: 'Odometer' },
   { path: '/write', label: '写作', icon: 'Edit', badge: '' },
   { path: '/outline', label: '大纲', icon: 'List' },
+  { path: '/chapter-outline', label: '章纲', icon: 'Tickets' },
   { path: '/volumes', label: '分卷', icon: 'Collection' },
   { path: '/characters', label: '角色', icon: 'UserFilled' },
   { path: '/world', label: '世界观', icon: 'Globe' },

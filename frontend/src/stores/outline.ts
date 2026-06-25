@@ -16,7 +16,7 @@ export const useOutlineStore = defineStore('outline', () => {
   async function fetchOutline(projectId: string) {
     loading.value = true
     try {
-      const res = await outlineApi.getOutline(projectId)
+      const res = await outlineApi.getDetailedOutline(projectId)
       outline.value = (res as any).data || res
       return outline.value
     } catch (e: any) {
@@ -28,8 +28,8 @@ export const useOutlineStore = defineStore('outline', () => {
 
   async function saveOutline(projectId: string, content: string) {
     try {
-      const res = await outlineApi.updateOutline(projectId, { content })
-      outline.value = (res as any).data || res
+      const res = await outlineApi.updateDetailedOutline(projectId, { content })
+      detailedOutline.value = (res as any).data || res
     } catch (e: any) {
       error.value = e.message
       throw e

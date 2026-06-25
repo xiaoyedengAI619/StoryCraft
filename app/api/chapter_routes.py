@@ -2,7 +2,9 @@
 章节相关路由 - Phase 3 DAG 编排版
 挂载于 /api/v1/projects/{project_id}/chapters
 """
+import json
 from fastapi import APIRouter, HTTPException, Request, Depends
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from typing import Optional, List, Dict, Any
 from loguru import logger
@@ -31,8 +33,9 @@ class CreateChapterRequest(BaseModel):
 
 
 class UpdateChapterRequest(BaseModel):
-    content: str
+    content: str = ""
     title: Optional[str] = None
+    chapter_outline: Optional[str] = None  # 章纲 Markdown 文本
 
 
 class ReorderRequest(BaseModel):
@@ -41,25 +44,10 @@ class ReorderRequest(BaseModel):
 
 # ── 生成 ──
 
-@router.post("/generate")
-async def generate_chapter(
-    project_id: str,
-    request_body: GenerateChapterRequest,
-    generator: ChapterGenerator = Depends(get_chapter_generator)
-):
-    """POST /api/v1/projects/{project_id}/chapters/generate"""
-    try:
-        result = await generator.generate_chapter(
-            project_id=project_id,
-            chapter_number=request_body.chapter_number,
-            outline_id=request_body.outline_id
-        )
-        return {"success": True, "data": result}
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"生成章节失败: {e}")
-        raise HTTPException(status_code=500, detail=f"生成章节失败: {str(e)}")
+# @router.post("/generate")  # 已废弃，替换为 /generate/stream
+# async def generate_chapter(
+#     ...
+# )
 
 
 # ── CRUD ──
@@ -133,7 +121,8 @@ async def update_chapter_by_number(
         result = await generator.update_chapter(
             chapter_id=chapter["chapter_id"],
             content=request_body.content,
-            title=request_body.title
+            title=request_body.title,
+            chapter_outline=request_body.chapter_outline,
         )
         return {"success": True, "data": result}
     except HTTPException:
@@ -239,3 +228,71 @@ async def update_chapter(
     except Exception as e:
         logger.error(f"更新章节失败: {e}")
         raise HTTPException(status_code=500, detail=f"更新章节失败: {str(e)}")
+
+
+# ── 章纲 SSE 生成 ──
+
+class GenerateChapterOutlineRequest(BaseModel):
+    user_input: str = ""
+
+
+@router.post("/{chapter_number}/outline/generate")
+async def generate_chapter_outline_sse(
+    project_id: str,
+    chapter_number: int,
+    request_body: GenerateChapterOutlineRequest,
+    request: Request,
+):
+    """POST /api/v1/projects/{project_id}/chapters/{chapter_number}/outline/generate
+    SSE 流式生成单章章纲"""
+    chapter_outline_gen = getattr(request.app.state, "chapter_outline_generator", None)
+    if not chapter_outline_gen:
+        raise HTTPException(status_code=503, detail="章纲生成器未初始化")
+
+    async def _generate():
+        try:
+            yield f"data: {json.dumps({'type': 'progress', 'data': {'message': '正在分析章节上下文...'}})}\n\n"
+
+            # 读取分卷结构传给章纲生成器
+            volume_structure = None
+            try:
+                vol_gen = getattr(request.app.state, "volume_structure_generator", None)
+                if vol_gen and vol_gen.db:
+                    from app.db.models import Volume, BeatSheet as BS
+                    with vol_gen.db.get_session() as s:
+                        vols = s.query(Volume).filter_by(project_id=project_id).order_by(Volume.volume_number).all()
+                        if vols:
+                            # 从 BeatSheet 读取 core_task
+                            volume_tasks = {}
+                            for bs in s.query(BS).filter(BS.volume_id.in_([v.volume_id for v in vols])).all():
+                                if bs.core_task:
+                                    volume_tasks[bs.volume_id] = bs.core_task
+
+                            volume_structure = {"volumes": [
+                                {"volume_number": v.volume_number, "title": v.title,
+                                 "chapter_start": v.chapter_start, "chapter_end": v.chapter_end,
+                                 "core_task": volume_tasks.get(v.volume_id, ""),
+                                 "core_conflict": v.core_conflict,
+                                 "timeline": getattr(v, 'timeline', [])}
+                                for v in vols
+                            ]}
+                        s.expunge_all()
+            except Exception:
+                pass
+
+            outline_data = await chapter_outline_gen.generate(
+                project_id=project_id,
+                chapter_number=chapter_number,
+                volume_structure=volume_structure,
+            )
+
+            # 持久化章纲到 DB
+            await chapter_outline_gen.save_chapter_outline(project_id, chapter_number, outline_data)
+
+            yield f"data: {json.dumps({'type': 'complete', 'data': {'outline': outline_data}})}\n\n"
+
+        except Exception as e:
+            logger.error(f"章纲生成失败: {e}")
+            yield f"data: {json.dumps({'type': 'error', 'data': {'message': str(e)}})}\n\n"
+
+    return StreamingResponse(_generate(), media_type="text/event-stream")

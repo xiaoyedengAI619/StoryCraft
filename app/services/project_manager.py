@@ -8,16 +8,16 @@ from typing import Optional, List, Dict, Any
 from datetime import datetime
 from loguru import logger
 
-from app.models.project import (
+from app.pydantic_models.project import (
     NovelProject,
     ProjectStatus,
     ProjectConfig,
     ProjectCreateRequest,
     ProjectResponse
 )
-from app.models.outline import Outline, DetailedOutline, ChapterOutline
+from app.pydantic_models.outline import Outline, DetailedOutline, ChapterOutline
 from app.db import DatabaseManager, Project as DBProject, ProjectState, Outline as DBOutline
-from app.ai_core.rag_engine import RAGEngine
+from app.rag.engine import RAGEngine
 
 
 class ProjectManager:
@@ -27,11 +27,9 @@ class ProjectManager:
         self,
         db_manager: DatabaseManager,
         rag_engine: RAGEngine,
-        redis_client=None
     ):
         self.db = db_manager
         self.rag_engine = rag_engine
-        self.redis_client = redis_client
         logger.info("项目管理器初始化完成（使用 SQLite）")
 
     async def create_project(
@@ -69,7 +67,7 @@ class ProjectManager:
             # 2. 向量化项目设定，存储到 ChromaDB（用于 RAG 检索）
             await self._index_project_config(project_id, request)
 
-            # 3. 缓存到 Redis
+            # 3. 构建返回对象
             project = NovelProject(
                 project_id=project_id,
                 user_id=user_id,
@@ -78,8 +76,6 @@ class ProjectManager:
                 status=ProjectStatus.CREATED,
                 config=request.config
             )
-            if self.redis_client:
-                await self._cache_project(project)
 
             logger.info(f"项目创建成功: {project_id}")
             return project
@@ -121,36 +117,19 @@ class ProjectManager:
         except Exception as e:
             logger.warning(f"向量化项目配置失败: {e}")
 
-    async def _cache_project(self, project: NovelProject):
-        """缓存项目到 Redis"""
-        try:
-            key = f"project:{project.project_id}:config"
-            value = project.model_dump_json()
-            await self.redis_client.setex(key, 3600, value)
-        except Exception as e:
-            logger.warning(f"缓存项目失败: {e}")
-
     async def get_project(
         self,
         project_id: str
     ) -> Optional[NovelProject]:
         """获取项目"""
         try:
-            # 1. 先从 Redis 获取
-            if self.redis_client:
-                key = f"project:{project_id}:config"
-                cached = await self.redis_client.get(key)
-                if cached:
-                    return NovelProject.model_validate_json(cached)
-
-            # 2. 从 SQLite 获取
             with self.db.get_session() as session:
                 db_project = session.query(DBProject).filter_by(project_id=project_id).first()
                 if not db_project:
                     return None
 
                 # 转换为 Pydantic 模型
-                project = NovelProject(
+                return NovelProject(
                     project_id=db_project.project_id,
                     user_id=db_project.user_id,
                     title=db_project.title,
@@ -160,12 +139,6 @@ class ProjectManager:
                     created_at=db_project.created_at,
                     updated_at=db_project.updated_at
                 )
-
-                # 缓存到 Redis
-                if self.redis_client:
-                    await self._cache_project(project)
-
-                return project
 
         except Exception as e:
             logger.error(f"获取项目失败: {e}")
@@ -244,11 +217,6 @@ class ProjectManager:
                 db_project.status = status.value
                 db_project.updated_at = datetime.now()
 
-            # 清除 Redis 缓存
-            if self.redis_client:
-                key = f"project:{project_id}:config"
-                await self.redis_client.delete(key)
-
             logger.info(f"项目状态更新: {project_id} -> {status.value}")
             return True
 
@@ -300,10 +268,6 @@ class ProjectManager:
 
                 db_project.updated_at = datetime.now()
 
-            if self.redis_client:
-                cache_key = f"project:{project_id}:config"
-                await self.redis_client.delete(cache_key)
-
             logger.info(f"项目更新成功: {project_id}")
             return True
         except Exception as e:
@@ -311,15 +275,48 @@ class ProjectManager:
             return False
 
     async def delete_project(self, project_id: str) -> bool:
-        """删除项目"""
+        """删除项目及其所有关联数据"""
+        import shutil, os
         try:
+            # 1. 级联删除所有关联的 DB 记录
             with self.db.get_session() as session:
+                from app.db.models import (
+                    Chapter, Volume, Outline, DetailedOutline,
+                    Entity, Relationship as RelModel, ReviewMetric, WorldSetting,
+                    ConversationSessionDB, BeatSheet, UserPreference,
+                    ProjectState, Foreshadowing, ChapterVersion, UserFeedbackLog,
+                )
+                tables = [
+                    Chapter, Volume, Outline, DetailedOutline,
+                    Entity, RelModel, ReviewMetric, WorldSetting,
+                    ConversationSessionDB, BeatSheet, UserPreference,
+                    ProjectState, Foreshadowing, ChapterVersion, UserFeedbackLog,
+                ]
+                for table in tables:
+                    try:
+                        session.query(table).filter_by(project_id=project_id).delete()
+                    except Exception:
+                        pass
+                # ReviewMetric 通过 chapter_id 关联，需单独清理
+                try:
+                    from app.db.models import ReviewMetric as Rm
+                    ch_ids = session.query(Chapter.chapter_id).filter_by(project_id=project_id).all()
+                    if ch_ids:
+                        session.query(Rm).filter(Rm.chapter_id.in_([c[0] for c in ch_ids])).delete()
+                except Exception:
+                    pass
+
                 db_project = session.query(DBProject).filter_by(project_id=project_id).first()
-                if not db_project:
-                    return False
-                session.delete(db_project)
+                if db_project:
+                    session.delete(db_project)
                 session.commit()
-            logger.info(f"项目已删除: {project_id}")
+
+            # 2. 删除文件系统上的项目目录
+            proj_dir = f"./projects/{project_id}"
+            if os.path.exists(proj_dir):
+                shutil.rmtree(proj_dir)
+
+            logger.info(f"项目已完整删除: {project_id}")
             return True
         except Exception as e:
             logger.error(f"删除项目失败: {e}")
@@ -469,7 +466,7 @@ class ProjectManager:
                     return None
 
                 # 转换为 Pydantic 模型
-                from app.models.outline import OutlineSection
+                from app.pydantic_models.outline import OutlineSection
                 outline = Outline(
                     outline_id=db_outline.outline_id,
                     title=db_outline.title,

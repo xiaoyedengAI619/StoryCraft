@@ -7,18 +7,21 @@ from pydantic import BaseModel
 from typing import Optional, List, Dict, Any
 from loguru import logger
 
-from app.services.outline_generator import OutlineGenerator
 from app.services.project_manager import ProjectManager
 from app.services.chapter_generator import ChapterGenerator
 
 router = APIRouter(tags=["outlines"])
 
 
-def get_outline_generator(request: Request) -> OutlineGenerator:
-    generator = getattr(request.app.state, "outline_generator", None)
-    if not generator:
-        raise HTTPException(status_code=503, detail="大纲生成器未初始化")
-    return generator
+def get_volume_structure_generator(request: Request):
+    gen = getattr(request.app.state, "volume_structure_generator", None)
+    if not gen:
+        raise HTTPException(status_code=503, detail="分卷结构生成器未初始化")
+    return gen
+
+
+class GenerateVolumeStructureRequest(BaseModel):
+    target_chapters: int = 100
 
 
 def get_project_manager(request: Request) -> ProjectManager:
@@ -33,6 +36,13 @@ def get_chapter_generator(request: Request) -> ChapterGenerator:
     if not generator:
         raise HTTPException(status_code=503, detail="章节生成器未初始化")
     return generator
+
+
+def get_overall_outline_generator(request: Request):
+    gen = getattr(request.app.state, "overall_outline_generator", None)
+    if not gen:
+        raise HTTPException(status_code=503, detail="总纲生成器未初始化")
+    return gen
 
 
 class GenerateOutlineRequest(BaseModel):
@@ -97,20 +107,31 @@ async def save_outline(
                 )
                 session.add(outline)
 
-            session.query(DBChapter).filter_by(project_id=project_id).delete()
+            # 更新已有章节或创建新章节（不再做全量删除）
             for chapter_data in request_body.chapters:
-                chapter = DBChapter(
-                    chapter_id=f"chap_{uuid.uuid4().hex[:8]}",
-                    project_id=project_id,
-                    chapter_number=chapter_data.chapter_number,
-                    title=chapter_data.title,
-                    status="draft",
-                    word_count=chapter_data.word_count or 0,
-                    volume_id=volume_map.get(chapter_data.chapter_number),
-                    file_path=f"./projects/{project_id}/chapters/chapter_{chapter_data.chapter_number:04d}.md",
-                    created_at=datetime.now()
-                )
-                session.add(chapter)
+                existing_ch = session.query(DBChapter).filter_by(
+                    project_id=project_id, chapter_number=chapter_data.chapter_number
+                ).first()
+                if existing_ch:
+                    existing_ch.title = chapter_data.title
+                    existing_ch.volume_id = volume_map.get(chapter_data.chapter_number)
+                    if not existing_ch.word_count:
+                        existing_ch.word_count = chapter_data.word_count or 0
+                    if not existing_ch.status or existing_ch.status == "draft":
+                        existing_ch.status = "draft"
+                else:
+                    chapter = DBChapter(
+                        chapter_id=f"chap_{uuid.uuid4().hex[:8]}",
+                        project_id=project_id,
+                        chapter_number=chapter_data.chapter_number,
+                        title=chapter_data.title,
+                        status="draft",
+                        word_count=chapter_data.word_count or 0,
+                        volume_id=volume_map.get(chapter_data.chapter_number),
+                        file_path=f"./projects/{project_id}/chapters/chapter_{chapter_data.chapter_number:04d}.md",
+                        created_at=datetime.now()
+                    )
+                    session.add(chapter)
             session.commit()
 
         return {"success": True, "message": f"保存成功，共 {len(request_body.chapters)} 个章节"}
@@ -121,15 +142,30 @@ async def save_outline(
 
 @router.get("/outline/{outline_id}")
 async def get_outline(
+    project_id: str,
     outline_id: str,
-    generator: OutlineGenerator = Depends(get_outline_generator)
+    chapter_generator: ChapterGenerator = Depends(get_chapter_generator)
 ):
     """GET /api/v1/projects/{project_id}/outline/{outline_id}"""
     try:
-        outline = await generator.get_outline(outline_id)
-        if not outline:
+        from app.db import Outline as DBOutline
+        outline_data = None
+        with chapter_generator.db.get_session() as session:
+            outline = session.query(DBOutline).filter_by(outline_id=outline_id).first()
+            if outline:
+                outline_data = {
+                    "outline_id": outline.outline_id,
+                    "project_id": outline.project_id,
+                    "title": outline.title,
+                    "theme": outline.theme,
+                    "core_conflict": outline.core_conflict,
+                    "sections": outline.sections,
+                    "created_at": outline.created_at.isoformat() if outline.created_at else None,
+                }
+                session.expunge_all()
+        if not outline_data:
             raise HTTPException(status_code=404, detail="大纲不存在")
-        return {"success": True, "data": outline}
+        return {"success": True, "data": outline_data}
     except HTTPException:
         raise
     except Exception as e:
@@ -139,19 +175,36 @@ async def get_outline(
 
 @router.get("/outline/{outline_id}/chapters/{chapter_number}")
 async def get_chapter_outline(
+    project_id: str,
     outline_id: str,
     chapter_number: int,
-    generator: OutlineGenerator = Depends(get_outline_generator)
+    chapter_generator: ChapterGenerator = Depends(get_chapter_generator)
 ):
     """GET /api/v1/projects/{project_id}/outline/{outline_id}/chapters/{chapter_number}"""
     try:
-        chapter_outline = await generator.get_chapter_outline(
-            outline_id=outline_id,
-            chapter_number=chapter_number
-        )
-        if not chapter_outline:
+        from app.db import Outline as DBOutline
+        chapter_data = None
+        with chapter_generator.db.get_session() as session:
+            outline = session.query(DBOutline).filter_by(outline_id=outline_id).first()
+            if outline:
+                sections = outline.sections or []
+                for section in sections:
+                    if isinstance(section, str):
+                        import json as _j
+                        try: section = _j.loads(section)
+                        except: continue
+                    if not isinstance(section, dict): continue
+                    for chapter in section.get("chapters", []):
+                        if chapter.get("chapter_number") == chapter_number:
+                            chapter_data = chapter
+                            break
+                    if chapter_data: break
+                session.expunge_all()
+        if not outline:
+            raise HTTPException(status_code=404, detail="大纲不存在")
+        if not chapter_data:
             raise HTTPException(status_code=404, detail="章节大纲不存在")
-        return {"success": True, "data": chapter_outline}
+        return {"success": True, "data": chapter_data}
     except HTTPException:
         raise
     except Exception as e:
@@ -164,12 +217,30 @@ async def get_chapter_outline(
 @router.get("/detailed-outline")
 async def get_detailed_outline(
     project_id: str,
-    generator: OutlineGenerator = Depends(get_outline_generator)
+    chapter_generator: ChapterGenerator = Depends(get_chapter_generator)
 ):
     """GET /api/v1/projects/{project_id}/detailed-outline"""
     try:
-        result = await generator.get_detailed_outline(project_id)
-        return {"success": True, "data": result}
+        import json as _json
+        from app.db import DetailedOutline as DBDetailedOutline
+        with chapter_generator.db.get_session() as session:
+            d = (
+                session.query(DBDetailedOutline)
+                .filter_by(project_id=project_id)
+                .order_by(DBDetailedOutline.created_at.desc())
+                .first()
+            )
+            if not d:
+                return {"success": True, "data": None}
+            sections_text = _json.dumps(d.sections, ensure_ascii=False, indent=2) if d.sections else ""
+            return {"success": True, "data": {
+                "detailed_id": d.detailed_outline_id,
+                "project_id": d.project_id,
+                "outline_id": d.outline_id,
+                "sections": d.sections,
+                "content": sections_text,
+                "created_at": d.created_at.isoformat() if d.created_at else None,
+            }}
     except Exception as e:
         logger.error(f"获取细纲失败: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -179,12 +250,51 @@ async def get_detailed_outline(
 async def save_detailed_outline(
     project_id: str,
     request_body: UpdateOutlineContentRequest,
-    generator: OutlineGenerator = Depends(get_outline_generator)
+    chapter_generator: ChapterGenerator = Depends(get_chapter_generator)
 ):
     """PUT /api/v1/projects/{project_id}/detailed-outline"""
     try:
-        result = await generator.save_detailed_outline(project_id, request_body.content)
-        return {"success": True, "data": result}
+        import uuid as _uuid
+        import json as _json
+        from datetime import datetime
+        from app.db import DetailedOutline as DBDetailedOutline
+        from app.db import Outline as DBOutline
+
+        try:
+            sections_data = _json.loads(request_body.content)
+        except (_json.JSONDecodeError, TypeError):
+            sections_data = {"raw_text": request_body.content}
+
+        with chapter_generator.db.get_session() as session:
+            outline_row = (
+                session.query(DBOutline)
+                .filter_by(project_id=project_id)
+                .order_by(DBOutline.created_at.desc())
+                .first()
+            )
+            outline_id = outline_row.outline_id if outline_row else None
+
+            existing = (
+                session.query(DBDetailedOutline)
+                .filter_by(project_id=project_id)
+                .first()
+            )
+            if existing:
+                existing.sections = sections_data
+                existing.outline_id = outline_id or existing.outline_id
+                session.commit()
+                return {"success": True, "data": {"detailed_id": existing.detailed_outline_id, "project_id": project_id}}
+            else:
+                d = DBDetailedOutline(
+                    detailed_outline_id=f"detail_{_uuid.uuid4().hex[:8]}",
+                    project_id=project_id,
+                    outline_id=outline_id or "",
+                    sections=sections_data,
+                    created_at=datetime.now(),
+                )
+                session.add(d)
+                session.commit()
+                return {"success": True, "data": {"detailed_id": d.detailed_outline_id, "project_id": project_id}}
     except Exception as e:
         logger.error(f"保存细纲失败: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -237,3 +347,106 @@ async def get_rhythm_budget(
             ],
         },
     }
+
+
+# ── 分卷结构（Layer 2: VolumeStructureGenerator）──
+
+@router.get("/volume-structure")
+async def get_volume_structure(
+    project_id: str,
+    request: Request,
+):
+    """GET /api/v1/projects/{project_id}/volume-structure — 获取分卷结构"""
+    try:
+        from app.db import Volume as DBVolume
+        db = getattr(request.app.state, "db", None)
+        if not db:
+            raise HTTPException(status_code=503, detail="数据库未初始化")
+        with db.get_session() as session:
+            volumes = (
+                session.query(DBVolume)
+                .filter_by(project_id=project_id)
+                .order_by(DBVolume.volume_number)
+                .all()
+            )
+            return {
+                "success": True,
+                "data": {
+                    "volumes": [
+                        {
+                            "volume_id": v.volume_id,
+                            "volume_number": v.volume_number,
+                            "title": v.title,
+                            "chapter_start": v.chapter_start,
+                            "chapter_end": v.chapter_end,
+                            "core_conflict": getattr(v, "core_conflict", ""),
+                            "climax": getattr(v, "climax", ""),
+                        }
+                        for v in volumes
+                    ],
+                    "total_volumes": len(volumes),
+                },
+            }
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"获取分卷结构失败: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/volume-structure/generate")
+async def generate_volume_structure(
+    project_id: str,
+    req_body: GenerateVolumeStructureRequest,
+    request: Request,
+    vol_gen=Depends(get_volume_structure_generator),
+):
+    """POST /api/v1/projects/{project_id}/volume-structure/generate — 生成分卷结构（SSE流式）"""
+    from fastapi.responses import StreamingResponse
+    import json as _json
+
+    logger.info(f"生成分卷结构: project_id={project_id}")
+
+    async def _generate():
+        try:
+            yield f"data: {_json.dumps({'type': 'start', 'message': '开始生成分卷结构...'}, ensure_ascii=False)}\n\n"
+
+            from app.db import Outline as DBOutline
+            db = getattr(request.app.state, "db", None)
+            if not db:
+                yield f"data: {_json.dumps({'type': 'error', 'message': '数据库未初始化'}, ensure_ascii=False)}\n\n"
+                return
+            with db.get_session() as session:
+                outline = (
+                    session.query(DBOutline)
+                    .filter_by(project_id=project_id)
+                    .order_by(DBOutline.created_at.desc())
+                    .first()
+                )
+            if not outline:
+                yield f"data: {_json.dumps({'type': 'error', 'message': '请先生成总纲'}, ensure_ascii=False)}\n\n"
+                return
+
+            overall_outline = {
+                "title": outline.title,
+                "theme": outline.theme,
+                "core_conflict": outline.core_conflict,
+                "story_arc": outline.sections,
+            }
+
+            yield f"data: {_json.dumps({'type': 'progress', 'message': f'基于总纲规划 {req_body.target_chapters} 章分卷结构...'}, ensure_ascii=False)}\n\n"
+
+            result = await vol_gen.generate(
+                project_id=project_id,
+                overall_outline=overall_outline,
+                target_chapters=req_body.target_chapters,
+            )
+
+            yield f"data: {_json.dumps({'type': 'complete', 'data': result}, ensure_ascii=False)}\n\n"
+            logger.info(f"分卷结构生成完成: {project_id}")
+
+        except Exception as e:
+            logger.error(f"生成分卷结构失败: {e}")
+            yield f"data: {_json.dumps({'type': 'error', 'message': str(e)}, ensure_ascii=False)}\n\n"
+
+    return StreamingResponse(_generate(), media_type="text/event-stream")

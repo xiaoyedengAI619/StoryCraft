@@ -107,6 +107,75 @@ export const useConversationStore = defineStore('conversation', () => {
     }
   }
 
+  async function confirmPlan(approved: boolean, onStep?: (event: any) => void) {
+    if (!sessionId.value) throw new Error('对话未创建')
+    loading.value = true
+
+    try {
+      // 使用 SSE 流式恢复，实时接收步骤进度
+      const response = await conversationApi.resumeStream(sessionId.value, approved)
+      if (!response.ok) throw new Error(`HTTP ${response.status}`)
+
+      const reader = response.body?.getReader()
+      if (!reader) throw new Error('无法读取响应流')
+
+      const decoder = new TextDecoder()
+      let buffer = ''
+      let resultContent = ''
+
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+
+        buffer += decoder.decode(value, { stream: true })
+        const lines = buffer.split('\n')
+        buffer = lines.pop() || ''
+
+        for (const line of lines) {
+          if (line.startsWith('data: ')) {
+            try {
+              const event = JSON.parse(line.slice(6))
+              if (onStep) onStep(event)
+
+              if (event.type === 'step_done') {
+                const proposal = taskProposals.value[0]
+                if (proposal?.params?.plan) {
+                  const idx = (event.data.step || 1) - 1
+                  if (idx >= 0 && idx < proposal.params.plan.length) {
+                    proposal.params.plan[idx].status = event.data.status || 'completed'
+                  }
+                }
+              }
+
+              if (event.type === 'result') {
+                resultContent = event.data?.content || ''
+              }
+            } catch { /* skip parse errors */ }
+          }
+        }
+      }
+
+      // 记录 AI 响应
+      if (resultContent) {
+        messages.value.push({
+          role: 'agent',
+          content: resultContent,
+          timestamp: new Date().toISOString(),
+        })
+      }
+
+      // 清除待确认的提案
+      taskProposals.value = []
+
+      return { message: { content: resultContent } }
+    } catch (e: any) {
+      error.value = e.message
+      throw e
+    } finally {
+      loading.value = false
+    }
+  }
+
   async function loadHistory(sid: string) {
     loading.value = true
     try {
@@ -136,6 +205,6 @@ export const useConversationStore = defineStore('conversation', () => {
 
   return {
     conversations, sessionId, title, messages, taskProposals, loading, error,
-    fetchConversations, createConversation, sendMessage, executeTask, loadHistory, reset,
+    fetchConversations, createConversation, sendMessage, executeTask, confirmPlan, loadHistory, reset,
   }
 })

@@ -24,10 +24,10 @@ from loguru import logger
 from app.db import DatabaseManager
 from app.services.entity_manager import EntityManager
 from app.services.state_manager import StateManager
-from app.ai_core.rag_engine import RAGEngine
-from app.ai_core.llm_client import LLMClient
+from app.rag.engine import RAGEngine
+from app.llm.llm_client import LLMClient
 from app.core.chapter_analyzer import ChapterAnalyzer
-from app.models.state_models import (
+from app.pydantic_models.state_models import (
     StrandType,
     StrandRecord,
     StrandTracker,
@@ -205,6 +205,17 @@ class DataAgent:
             # P3: 保存 SHA256 哈希（缓存键）
             await self._save_chapter_hash(project_id, chapter_number, content_hash)
 
+            # P3: 更新实体出场记录（热点跟踪）
+            try:
+                appeared_entities = analysis.get("entities", [])
+                for e in appeared_entities:
+                    if isinstance(e, dict) and e.get("name"):
+                        entity = await self.entity_manager.find_entity_by_name(project_id, e["name"])
+                        if entity:
+                            await self.entity_manager.mark_appearance(entity["entity_id"], chapter_number)
+            except Exception as e:
+                logger.debug(f"更新出场记录失败（非致命）: {e}")
+
             logger.info(f"第 {chapter_number} 章状态聚合保存完成（状态变更: {status_changes} 个角色）")
 
             return {
@@ -299,7 +310,7 @@ class DataAgent:
     async def _get_chapter_hash(self, project_id: str, chapter_number: int) -> Optional[str]:
         """P3: 获取章节的 SHA256 缓存哈希"""
         try:
-            with self.db_manager.get_session() as session:
+            with self.db.get_session() as session:
                 from app.db.models import Chapter
                 ch = session.query(Chapter).filter_by(
                     project_id=project_id, chapter_number=chapter_number
@@ -313,7 +324,7 @@ class DataAgent:
     async def _save_chapter_hash(self, project_id: str, chapter_number: int, hash_value: str) -> None:
         """P3: 保存章节 SHA256 哈希"""
         try:
-            with self.db_manager.get_session() as session:
+            with self.db.get_session() as session:
                 from app.db.models import Chapter
                 ch = session.query(Chapter).filter_by(
                     project_id=project_id, chapter_number=chapter_number
@@ -346,7 +357,7 @@ class DataAgent:
             # 1. 存入宏观 Summary（用于快速检索本章重点）
             summary = f"第{chapter_number}章核心：{analysis['ending_emotion']}。钩子：{analysis['hook']['content']}"
             await self.rag_engine.add_document(
-                collection_name=f"project_{project_id}",
+                collection_name=f"project_{project_id}_content",
                 document_id=f"chapter_{chapter_number}_summary",
                 content=summary,
                 metadata={
@@ -368,7 +379,7 @@ class DataAgent:
             for idx, chunk in enumerate(chunks):
                 tasks.append(
                     self.rag_engine.add_document(
-                        collection_name=f"project_{project_id}",
+                        collection_name=f"project_{project_id}_content",
                         document_id=f"chapter_{chapter_number}_chunk_{idx}",
                         content=chunk,
                         metadata={

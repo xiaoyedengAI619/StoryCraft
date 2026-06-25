@@ -10,10 +10,10 @@ from pathlib import Path
 from loguru import logger
 
 from app.db import DatabaseManager, Chapter
+from app.db.models import ChapterVersion
 from app.services.context_agent import ContextAgent
 from app.services.data_agent import DataAgent
-from app.services.outline_generator import OutlineGenerator
-from app.ai_core.llm_client import LLMClient
+from app.llm.llm_client import LLMClient
 
 
 class ChapterGenerator:
@@ -24,10 +24,8 @@ class ChapterGenerator:
         db_manager: DatabaseManager,
         context_agent: ContextAgent,
         data_agent: DataAgent,
-        outline_generator: OutlineGenerator,
         llm_client: LLMClient,
         relationship_agent=None,  # Phase 2: 可选注入
-        orchestrator=None,  # Phase 3: DAG 编排器
         quality_agent=None,  # Phase 3: 集成审查到生成管道
         genre_agent=None,  # Phase 3: 集成题材审查到生成管道
         entity_manager=None,  # Phase 3: 为审查上下文提供实体数据
@@ -40,10 +38,8 @@ class ChapterGenerator:
         self.db = db_manager
         self.context_agent = context_agent
         self.data_agent = data_agent
-        self.outline_generator = outline_generator
         self.llm_client = llm_client
         self.relationship_agent = relationship_agent
-        self.orchestrator = orchestrator
         self.quality_agent = quality_agent
         self.genre_agent = genre_agent
         self.entity_manager = entity_manager
@@ -53,261 +49,224 @@ class ChapterGenerator:
         self.word_count_controller = word_count_controller
         self.volume_manager = volume_manager
 
-        # Phase 3: 注册管道定义
-        if self.orchestrator:
-            self._register_pipelines()
+        logger.info("章节生成器初始化完成")
+# ── DEAD CODE (replaced by stream route) ──
+# DEAD_CODE: )
 
-        logger.info("章节生成器初始化完成 (DAG 编排模式)")
+# DEAD_CODE:     async def generate_chapter(
+# DEAD_CODE:         self,
+# DEAD_CODE:         project_id: str,
+# DEAD_CODE:         chapter_number: int,
+# DEAD_CODE:         outline_id: Optional[str] = None
+# DEAD_CODE:     ) -> Dict[str, Any]:
+# DEAD_CODE:         """
+# DEAD_CODE:         生成章节（DAG 编排模式）
 
-    def _register_pipelines(self):
-        """注册章节生成管道到编排器"""
-        from app.core.pipeline_definitions import build_chapter_generation_pipeline
-        pipeline = build_chapter_generation_pipeline(
-            chapter_generator=self,
-            context_agent=self.context_agent,
-            data_agent=self.data_agent,
-            llm_client=self.llm_client,
-            relationship_agent=self.relationship_agent,
-            quality_agent=self.quality_agent,
-            genre_agent=self.genre_agent,
-            entity_manager=self.entity_manager,
-            state_manager=self.state_manager,
-            chapter_linter=self.chapter_linter,
-            diagnostics_agent=self.diagnostics_agent,
-        )
-        self.orchestrator.register("chapter_generation", pipeline)
+# DEAD_CODE:         Args:
+# DEAD_CODE:             project_id: 项目 ID
+# DEAD_CODE:             chapter_number: 章节号
+# DEAD_CODE:             outline_id: 大纲 ID（可选）
 
-    async def generate_chapter(
-        self,
-        project_id: str,
-        chapter_number: int,
-        outline_id: Optional[str] = None
-    ) -> Dict[str, Any]:
-        """
-        生成章节（DAG 编排模式）
+# DEAD_CODE:         Returns:
+# DEAD_CODE:             章节数据 + 审查结果
+# DEAD_CODE:         """
+# DEAD_CODE:         try:
+# DEAD_CODE:             logger.info(f"开始生成第 {chapter_number} 章 (DAG 编排)...")
 
-        Args:
-            project_id: 项目 ID
-            chapter_number: 章节号
-            outline_id: 大纲 ID（可选）
+# DEAD_CODE:             return await self._generate_chapter_sequential(
+# DEAD_CODE:                 project_id, chapter_number
+# DEAD_CODE:             )
 
-        Returns:
-            章节数据 + 审查结果
-        """
-        try:
-            logger.info(f"开始生成第 {chapter_number} 章 (DAG 编排)...")
+# DEAD_CODE:         except Exception as e:
+# DEAD_CODE:             logger.error(f"生成章节失败: {e}")
+# DEAD_CODE:             raise
 
-            if self.orchestrator:
-                # Phase 3: DAG 编排执行
-                ctx = {
-                    "project_id": project_id,
-                    "chapter_number": chapter_number,
-                    "outline_id": outline_id,
-                }
-                results = await self.orchestrator.execute("chapter_generation", ctx)
-                aggregate = results.get("aggregate", {})
-                timing = results.get("_timing", {})
-                logger.info(
-                    f"第 {chapter_number} 章生成完成 "
-                    f"(总耗时 {timing.get('total', 0)}s, "
-                    f"并行节省 {timing.get('parallel_saved', 0)}s)"
-                )
-                # 将 timing 信息附加到结果
-                aggregate["_pipeline_timing"] = timing
-                return aggregate
-            else:
-                # Fallback: 传统串行模式（无编排器时）
-                return await self._generate_chapter_sequential(
-                    project_id, chapter_number
-                )
+# DEAD_CODE:     async def _generate_chapter_sequential(
+# DEAD_CODE:         self,
+# DEAD_CODE:         project_id: str,
+# DEAD_CODE:         chapter_number: int,
+# DEAD_CODE:     ) -> Dict[str, Any]:
+# DEAD_CODE:         """传统串行生成（编排器不可用时的 fallback）"""
+# DEAD_CODE:         logger.warning("使用传统串行模式生成章节")
 
-        except Exception as e:
-            logger.error(f"生成章节失败: {e}")
-            raise
+# DEAD_CODE:         writing_brief = await self.context_agent.generate_writing_brief(
+# DEAD_CODE:             project_id=project_id,
+# DEAD_CODE:             chapter_number=chapter_number,
+# DEAD_CODE:         )
+# DEAD_CODE:         chapter_content = await self._generate_content(writing_brief)
+# DEAD_CODE:         chapter_id = await self._save_chapter(
+# DEAD_CODE:             project_id=project_id,
+# DEAD_CODE:             chapter_number=chapter_number,
+# DEAD_CODE:             title=writing_brief["task_brief"]["core_mission"]["goal"][:50],
+# DEAD_CODE:             content=chapter_content,
+# DEAD_CODE:         )
+# DEAD_CODE:         extraction_result = await self.data_agent.process_chapter(
+# DEAD_CODE:             project_id=project_id,
+# DEAD_CODE:             chapter_number=chapter_number,
+# DEAD_CODE:             chapter_content=chapter_content,
+# DEAD_CODE:         )
+# DEAD_CODE:         relationship_result = None
+# DEAD_CODE:         if self.relationship_agent:
+# DEAD_CODE:             relationship_result = await self.relationship_agent.process_chapter(
+# DEAD_CODE:                 project_id=project_id,
+# DEAD_CODE:                 chapter_id=chapter_id,
+# DEAD_CODE:                 chapter_number=chapter_number,
+# DEAD_CODE:                 chapter_content=chapter_content,
+# DEAD_CODE:             )
 
-    async def _generate_chapter_sequential(
-        self,
-        project_id: str,
-        chapter_number: int,
-    ) -> Dict[str, Any]:
-        """传统串行生成（编排器不可用时的 fallback）"""
-        logger.warning("使用传统串行模式生成章节")
+# DEAD_CODE:         return {
+# DEAD_CODE:             "chapter_id": chapter_id,
+# DEAD_CODE:             "chapter_number": chapter_number,
+# DEAD_CODE:             "word_count": len(chapter_content),
+# DEAD_CODE:             "extraction_result": extraction_result,
+# DEAD_CODE:             "relationship_result": relationship_result,
+# DEAD_CODE:         }
 
-        writing_brief = await self.context_agent.generate_writing_brief(
-            project_id=project_id,
-            chapter_number=chapter_number,
-        )
-        chapter_content = await self._generate_content(writing_brief)
-        chapter_id = await self._save_chapter(
-            project_id=project_id,
-            chapter_number=chapter_number,
-            title=writing_brief["task_brief"]["core_mission"]["goal"][:50],
-            content=chapter_content,
-        )
-        extraction_result = await self.data_agent.process_chapter(
-            project_id=project_id,
-            chapter_number=chapter_number,
-            chapter_content=chapter_content,
-        )
-        relationship_result = None
-        if self.relationship_agent:
-            relationship_result = await self.relationship_agent.process_chapter(
-                project_id=project_id,
-                chapter_id=chapter_id,
-                chapter_number=chapter_number,
-                chapter_content=chapter_content,
-            )
+# DEAD_CODE:     async def _generate_content(
+# DEAD_CODE:         self,
+# DEAD_CODE:         writing_brief: Dict[str, Any],
+# DEAD_CODE:         min_words: int = 3000,
+# DEAD_CODE:         max_words: int = 5000,
+# DEAD_CODE:         word_budget: Any = None,
+# DEAD_CODE:     ) -> str:
+# DEAD_CODE:         """生成章节正文（§10 含字数控制）"""
+# DEAD_CODE:         logger.info("调用 AI 生成章节正文...")
 
-        return {
-            "chapter_id": chapter_id,
-            "chapter_number": chapter_number,
-            "word_count": len(chapter_content),
-            "extraction_result": extraction_result,
-            "relationship_result": relationship_result,
-        }
+# DEAD_CODE:         prompt = self._build_generation_prompt(writing_brief, min_words, max_words, word_budget)
 
-    async def _generate_content(
-        self,
-        writing_brief: Dict[str, Any],
-        min_words: int = 3000,
-        max_words: int = 5000,
-        word_budget: Any = None,
-    ) -> str:
-        """生成章节正文（§10 含字数控制）"""
-        logger.info("调用 AI 生成章节正文...")
+# DEAD_CODE:         try:
+# DEAD_CODE:             response = await self.llm_client.chat(
+# DEAD_CODE:                 messages=[
+# DEAD_CODE:                     {
+# DEAD_CODE:                         "role": "system",
+# DEAD_CODE:                         "content": "你是一个专业的网络小说作家，擅长创作引人入胜的章节。"
+# DEAD_CODE:                     },
+# DEAD_CODE:                     {
+# DEAD_CODE:                         "role": "user",
+# DEAD_CODE:                         "content": prompt
+# DEAD_CODE:                     }
+# DEAD_CODE:                 ],
+# DEAD_CODE:                 temperature=0.9,  # 高温度，增加创意
+# DEAD_CODE:                 max_tokens=4000  # 约 3000-4000 字
+# DEAD_CODE:             )
 
-        prompt = self._build_generation_prompt(writing_brief, min_words, max_words, word_budget)
+# DEAD_CODE:             content = response.strip()
+# DEAD_CODE:             logger.info(f"章节生成完成: {len(content)} 字")
 
-        try:
-            response = await self.llm_client.chat(
-                messages=[
-                    {
-                        "role": "system",
-                        "content": "你是一个专业的网络小说作家，擅长创作引人入胜的章节。"
-                    },
-                    {
-                        "role": "user",
-                        "content": prompt
-                    }
-                ],
-                temperature=0.9,  # 高温度，增加创意
-                max_tokens=4000  # 约 3000-4000 字
-            )
+# DEAD_CODE:             return content
 
-            content = response.strip()
-            logger.info(f"章节生成完成: {len(content)} 字")
+# DEAD_CODE:         except Exception as e:
+# DEAD_CODE:             logger.error(f"AI 生成失败: {e}")
+# DEAD_CODE:             raise
 
-            return content
-
-        except Exception as e:
-            logger.error(f"AI 生成失败: {e}")
-            raise
-
-    def _build_generation_prompt(
-        self,
-        writing_brief: Dict[str, Any],
-        min_words: int = 3000,
-        max_words: int = 5000,
-        word_budget: Any = None,
-    ) -> str:
-        """构建章节生成提示词（§10 含字数控制）"""
-        task_brief = writing_brief["task_brief"]
-        contract = writing_brief["writing_contract"]
-        execution = writing_brief["execution_package"]
+# DEAD_CODE:     def _build_generation_prompt(
+# DEAD_CODE:         self,
+# DEAD_CODE:         writing_brief: Dict[str, Any],
+# DEAD_CODE:         min_words: int = 3000,
+# DEAD_CODE:         max_words: int = 5000,
+# DEAD_CODE:         word_budget: Any = None,
+# DEAD_CODE:     ) -> str:
+# DEAD_CODE:         """构建章节生成提示词（§10 含字数控制）"""
+# DEAD_CODE:         task_brief = writing_brief["task_brief"]
+# DEAD_CODE:         contract = writing_brief["writing_contract"]
+# DEAD_CODE:         execution = writing_brief["execution_package"]
 
         # 提取关键信息
-        core_mission = task_brief["core_mission"]
-        characters = task_brief["characters"]
-        scene = task_brief["scene_constraints"]
-        previous_hook = task_brief["previous_chapter_hook"]
+# DEAD_CODE:         core_mission = task_brief["core_mission"]
+# DEAD_CODE:         characters = task_brief["characters"]
+# DEAD_CODE:         scene = task_brief["scene_constraints"]
+# DEAD_CODE:         previous_hook = task_brief["previous_chapter_hook"]
 
         # 构建人物信息
-        char_info = "\n".join([
-            f"- {c['name']}: {c['emotion_baseline']}, 当前状态: {c['current_state']}"
-            for c in characters[:3]  # 只显示前3个主要人物
-        ])
+# DEAD_CODE:         char_info = "\n".join([
+# DEAD_CODE:             f"- {c['name']}: {c['emotion_baseline']}, 当前状态: {c['current_state']}"
+# DEAD_CODE:             for c in characters[:3]  # 只显示前3个主要人物
+# DEAD_CODE:         ])
 
         # §11.3 角色状态冲突警告
-        status_warnings = task_brief.get("character_status_warnings", {})
-        status_warning_text = ""
-        if status_warnings:
-            unavailable = status_warnings.get("unavailable", [])
-            limited = status_warnings.get("limited", [])
-            if unavailable:
-                status_warning_text += f"\n⚠️ 以下角色当前不可出场（已死亡/封印/失踪）: {', '.join(unavailable)}"
-            if limited:
-                status_warning_text += f"\n⚠️ 以下角色行动受限（受伤/被俘/闭关）: {', '.join(limited)}"
+# DEAD_CODE:         status_warnings = task_brief.get("character_status_warnings", {})
+# DEAD_CODE:         status_warning_text = ""
+# DEAD_CODE:         if status_warnings:
+# DEAD_CODE:             unavailable = status_warnings.get("unavailable", [])
+# DEAD_CODE:             limited = status_warnings.get("limited", [])
+# DEAD_CODE:             if unavailable:
+# DEAD_CODE:                 status_warning_text += f"\n⚠️ 以下角色当前不可出场（已死亡/封印/失踪）: {', '.join(unavailable)}"
+# DEAD_CODE:             if limited:
+# DEAD_CODE:                 status_warning_text += f"\n⚠️ 以下角色行动受限（受伤/被俘/闭关）: {', '.join(limited)}"
 
         # P0: 世界设定硬约束
-        world_constraints = task_brief.get("world_constraints", {})
-        world_constraint_text = ""
-        if world_constraints.get("has_constraints"):
-            hard_rules = world_constraints.get("hard_rules", [])
-            power_ctx = world_constraints.get("power_system_context", "")
-            if hard_rules:
-                world_constraint_text += f"\n## 世界硬规则（绝对不可违反）\n{chr(10).join('- ' + r for r in hard_rules)}"
-            if power_ctx:
-                world_constraint_text += f"\n{power_ctx}"
+# DEAD_CODE:         world_constraints = task_brief.get("world_constraints", {})
+# DEAD_CODE:         world_constraint_text = ""
+# DEAD_CODE:         if world_constraints.get("has_constraints"):
+# DEAD_CODE:             hard_rules = world_constraints.get("hard_rules", [])
+# DEAD_CODE:             power_ctx = world_constraints.get("power_system_context", "")
+# DEAD_CODE:             if hard_rules:
+# DEAD_CODE:                 world_constraint_text += f"\n## 世界硬规则（绝对不可违反）\n{chr(10).join('- ' + r for r in hard_rules)}"
+# DEAD_CODE:             if power_ctx:
+# DEAD_CODE:                 world_constraint_text += f"\n{power_ctx}"
 
         # P0: 硬约束检查结果
-        constraint_checks = task_brief.get("constraint_checks", {})
-        constraint_text = ""
-        if constraint_checks:
-            all_passed = constraint_checks.get("all_hard_passed", True)
-            hard_checks = constraint_checks.get("hard", [])
-            violated = [c for c in hard_checks if c.get("violated")]
-            if violated:
-                constraint_text = "\n## ⚠️ 以下硬约束未通过，请在创作中修复：\n"
-                constraint_text += "\n".join(f"- {c['description']}" for c in violated)
-            elif not all_passed:
-                constraint_text = "\n## 所有硬约束已通过 ✓"
+# DEAD_CODE:         constraint_checks = task_brief.get("constraint_checks", {})
+# DEAD_CODE:         constraint_text = ""
+# DEAD_CODE:         if constraint_checks:
+# DEAD_CODE:             all_passed = constraint_checks.get("all_hard_passed", True)
+# DEAD_CODE:             hard_checks = constraint_checks.get("hard", [])
+# DEAD_CODE:             violated = [c for c in hard_checks if c.get("violated")]
+# DEAD_CODE:             if violated:
+# DEAD_CODE:                 constraint_text = "\n## ⚠️ 以下硬约束未通过，请在创作中修复：\n"
+# DEAD_CODE:                 constraint_text += "\n".join(f"- {c['description']}" for c in violated)
+# DEAD_CODE:             elif not all_passed:
+# DEAD_CODE:                 constraint_text = "\n## 所有硬约束已通过 ✓"
 
-        return f"""
-请根据以下创作任务书，写一个精彩的章节。
+# DEAD_CODE:         return f"""
+# DEAD_CODE: 请根据以下创作任务书，写一个精彩的章节。
 
 ## 核心任务
-- 目标: {core_mission['goal']}
-- 阻力: {core_mission['obstacle']}
-- 代价: {core_mission['cost']}
-- 冲突: {core_mission['conflict_summary']}
+# DEAD_CODE: - 目标: {core_mission['goal']}
+# DEAD_CODE: - 阻力: {core_mission['obstacle']}
+# DEAD_CODE: - 代价: {core_mission['cost']}
+# DEAD_CODE: - 冲突: {core_mission['conflict_summary']}
 
 ## 出场人物
-{char_info}
+# DEAD_CODE: {char_info}
 
 ## 场景设定
-- 地点: {scene['location']}
-- 环境: {scene['environment']}
-{status_warning_text}
-{world_constraint_text}
-{constraint_text}
+# DEAD_CODE: - 地点: {scene['location']}
+# DEAD_CODE: - 环境: {scene['environment']}
+# DEAD_CODE: {status_warning_text}
+# DEAD_CODE: {world_constraint_text}
+# DEAD_CODE: {constraint_text}
 
 ## 接住上章
-- 上章钩子: {previous_hook['last_hook']}
-- 开头建议: {previous_hook['opening_suggestion']}
+# DEAD_CODE: - 上章钩子: {previous_hook['last_hook']}
+# DEAD_CODE: - 开头建议: {previous_hook['opening_suggestion']}
 
 ## 章节节拍
-- 开场: {execution['beat_structure']['opening']}
-- 发展: {execution['beat_structure']['development']}
-- 反转: {execution['beat_structure']['reversal']}
-- 结尾: {execution['beat_structure']['ending']}
+# DEAD_CODE: - 开场: {execution['beat_structure']['opening']}
+# DEAD_CODE: - 发展: {execution['beat_structure']['development']}
+# DEAD_CODE: - 反转: {execution['beat_structure']['reversal']}
+# DEAD_CODE: - 结尾: {execution['beat_structure']['ending']}
 
 ## 写作要求
-1. 字数: 严格控制在 {min_words}-{max_words} 字之间（{f'目标 {word_budget.suggested} 字，节奏密度: {word_budget.density}' if word_budget else f'建议 {(min_words + max_words) // 2} 字'}）
-2. 风格: {task_brief['style_guide']['suggestion']}
-3. 节奏: {contract['emotion_rhythm']}
-4. 必须完成: {', '.join(core_mission['must_complete'])}
-5. 绝对不能: {', '.join(core_mission['must_not_do'])}
+# DEAD_CODE: 1. 字数: 严格控制在 {min_words}-{max_words} 字之间（{f'目标 {word_budget.suggested} 字，节奏密度: {word_budget.density}' if word_budget else f'建议 {(min_words + max_words) // 2} 字'}）
+# DEAD_CODE: 2. 风格: {task_brief['style_guide']['suggestion']}
+# DEAD_CODE: 3. 节奏: {contract['emotion_rhythm']}
+# DEAD_CODE: 4. 必须完成: {', '.join(core_mission['must_complete'])}
+# DEAD_CODE: 5. 绝对不能: {', '.join(core_mission['must_not_do'])}
 
 ## 禁止事项
-{chr(10).join(['- ' + item for item in execution['forbidden'][:5]])}
+# DEAD_CODE: {chr(10).join(['- ' + item for item in execution['forbidden'][:5]])}
 
 ## 追读力设计
-- 钩子类型: {task_brief['reading_power']['hook_type']}
-- 钩子强度: {task_brief['reading_power']['hook_strength']}
-- 章末必须留下悬念
+# DEAD_CODE: - 钩子类型: {task_brief['reading_power']['hook_type']}
+# DEAD_CODE: - 钩子强度: {task_brief['reading_power']['hook_strength']}
+# DEAD_CODE: - 章末必须留下悬念
 
-请开始创作，直接输出章节正文，不要包含任何说明或注释。
-"""
+# DEAD_CODE: 请开始创作，直接输出章节正文，不要包含任何说明或注释。
+# DEAD_CODE: """
+
+# ── END DEAD CODE ──
+
 
     async def _resolve_volume_id(
         self,
@@ -325,23 +284,26 @@ class ChapterGenerator:
             logger.warning(f"解析卷归属失败（非致命）: {e}")
             return None
 
-    async def _save_chapter(
+    async def upsert_chapter(
         self,
         project_id: str,
         chapter_number: int,
         title: str,
-        content: str
+        content: str,
+        chapter_outline: str = None,
+        status: str = "completed",
     ) -> str:
-        """保存章节"""
-        logger.info("保存章节到数据库和文件系统...")
+        """统一的章节保存入口：已存在则更新，不存在则新建。
+        
+        所有路径（流式、Agent 工具、API）都通过此方法保存。
+        """
+        logger.info(f"[upsert_chapter] 保存第{chapter_number}章...")
 
         chapter_id = f"chapter_{uuid.uuid4().hex[:8]}"
 
-        # 创建项目目录
+        # 保存正文到文件
         project_dir = Path(f"./projects/{project_id}/chapters")
         project_dir.mkdir(parents=True, exist_ok=True)
-
-        # 保存正文到文件
         file_path = project_dir / f"chapter_{chapter_number:04d}.md"
         with open(file_path, "w", encoding="utf-8") as f:
             f.write(f"# {title}\n\n")
@@ -350,22 +312,38 @@ class ChapterGenerator:
         # 查找匹配的卷
         volume_id = await self._resolve_volume_id(project_id, chapter_number)
 
-        # 保存元数据到数据库
+        # 保存/更新数据库
         with self.db.get_session() as session:
-            chapter = Chapter(
-                chapter_id=chapter_id,
-                project_id=project_id,
-                chapter_number=chapter_number,
-                title=title,
-                status="completed",
-                word_count=len(content),
-                file_path=str(file_path),
-                volume_id=volume_id,
-                created_at=datetime.now()
+            existing = (
+                session.query(Chapter)
+                .filter_by(project_id=project_id, chapter_number=chapter_number)
+                .first()
             )
-            session.add(chapter)
+            if existing:
+                existing.title = title
+                existing.status = status
+                existing.word_count = len(content)
+                existing.file_path = str(file_path)
+                existing.volume_id = volume_id
+                if chapter_outline is not None:
+                    existing.chapter_outline = chapter_outline
+                chapter_id = existing.chapter_id
+            else:
+                chapter = Chapter(
+                    chapter_id=chapter_id,
+                    project_id=project_id,
+                    chapter_number=chapter_number,
+                    title=title,
+                    status=status,
+                    word_count=len(content),
+                    file_path=str(file_path),
+                    volume_id=volume_id,
+                    chapter_outline=chapter_outline,
+                    created_at=datetime.now()
+                )
+                session.add(chapter)
 
-        logger.info(f"章节已保存: {file_path} (卷: {volume_id or '未分配'})")
+        logger.info(f"[upsert_chapter] 第{chapter_number}章{'更新' if existing else '保存'}: {file_path}")
 
         return chapter_id
 
@@ -420,10 +398,21 @@ class ChapterGenerator:
         title: str = "",
         content: str = ""
     ) -> Dict[str, Any]:
-        """创建空章节（不含 AI 生成）"""
-        chapter_id = f"chapter_{uuid.uuid4().hex[:8]}"
+        """创建新章节——已存在则直接返回（幂等）"""
+        with self.db.get_session() as session:
+            existing = session.query(Chapter).filter_by(
+                project_id=project_id, chapter_number=chapter_number
+            ).first()
+            if existing:
+                return {
+                    "chapter_id": existing.chapter_id,
+                    "chapter_number": existing.chapter_number,
+                    "title": existing.title,
+                    "word_count": existing.word_count or 0,
+                    "status": existing.status,
+                }
 
-        # 查找匹配的卷
+        chapter_id = f"chapter_{uuid.uuid4().hex[:8]}"
         volume_id = await self._resolve_volume_id(project_id, chapter_number)
 
         with self.db.get_session() as session:
@@ -440,12 +429,12 @@ class ChapterGenerator:
             )
             session.add(chapter)
 
-        # 如果有内容，保存到文件
         if content:
-            data_dir = Path("data/chapters")
-            data_dir.mkdir(parents=True, exist_ok=True)
-            file_path = data_dir / f"{chapter_id}.txt"
+            project_dir = Path(f"./projects/{project_id}/chapters")
+            project_dir.mkdir(parents=True, exist_ok=True)
+            file_path = project_dir / f"chapter_{chapter_number:04d}.md"
             with open(file_path, "w", encoding="utf-8") as f:
+                f.write(f"# {title or f'第{chapter_number}章'}\n\n")
                 f.write(content)
             with self.db.get_session() as session:
                 ch = session.query(Chapter).filter_by(chapter_id=chapter_id).first()
@@ -465,39 +454,46 @@ class ChapterGenerator:
         self,
         chapter_id: str,
         content: str,
-        title: Optional[str] = None
+        title: Optional[str] = None,
+        chapter_outline: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """更新章节内容"""
+        """更新章节内容（content 为空字符串则仅更新元数据）"""
         with self.db.get_session() as session:
             chapter = session.query(Chapter).filter_by(chapter_id=chapter_id).first()
 
             if not chapter:
                 raise ValueError(f"章节不存在: {chapter_id}")
 
+            updated_content = False
             # 更新标题
             if title:
                 chapter.title = title
 
-            # 更新字数
-            chapter.word_count = len(content)
+            # 更新章纲
+            if chapter_outline is not None:
+                chapter.chapter_outline = chapter_outline
 
-            # 保存内容到文件
-            if not chapter.file_path:
-                # 创建新文件路径
-                data_dir = Path("data/chapters")
-                data_dir.mkdir(parents=True, exist_ok=True)
-                chapter.file_path = str(data_dir / f"{chapter_id}.txt")
+            # 更新正文内容
+            if content:
+                chapter.word_count = len(content)
+                updated_content = True
 
-            # 确保文件目录存在
-            file_path = Path(chapter.file_path)
-            file_path.parent.mkdir(parents=True, exist_ok=True)
+                if not chapter.file_path:
+                    project_dir = Path(f"./projects/{chapter.project_id}/chapters")
+                    project_dir.mkdir(parents=True, exist_ok=True)
+                    chapter.file_path = str(project_dir / f"chapter_{chapter.chapter_number:04d}.md")
 
-            with open(chapter.file_path, "w", encoding="utf-8") as f:
-                f.write(content)
+                file_path = Path(chapter.file_path)
+                file_path.parent.mkdir(parents=True, exist_ok=True)
+                with open(chapter.file_path, "w", encoding="utf-8") as f:
+                    f.write(content)
 
             session.commit()
 
-            logger.info(f"章节更新成功: {chapter_id}, 字数: {chapter.word_count}")
+            if updated_content:
+                logger.info(f"章节更新成功: {chapter_id}, 字数: {chapter.word_count}")
+            else:
+                logger.info(f"章节元数据更新: {chapter_id} (未变更正文)")
 
             return {
                 "chapter_id": chapter.chapter_id,
@@ -530,6 +526,7 @@ class ChapterGenerator:
                 "word_count": chapter.word_count,
                 "volume_id": chapter.volume_id,
                 "content": content,
+                "chapter_outline": chapter.chapter_outline,
                 "created_at": chapter.created_at.isoformat() if chapter.created_at else None,
             }
 
@@ -564,3 +561,86 @@ class ChapterGenerator:
             for chapter, new_number in zip(existing, chapter_order):
                 chapter.chapter_number = new_number
             session.commit()
+
+    async def rollback_chapter(
+        self, project_id: str, chapter_number: int, reason: str = ""
+    ) -> Dict[str, Any]:
+        """回退章节到最近一个版本或清空内容
+
+        优先从 chapter_versions 表恢复，否则清空内容并标记为 draft。
+        """
+        from pathlib import Path as PathLib
+
+        with self.db.get_session() as session:
+            chapter = (
+                session.query(Chapter)
+                .filter_by(project_id=project_id, chapter_number=chapter_number)
+                .first()
+            )
+            if not chapter:
+                raise ValueError(f"第 {chapter_number} 章不存在")
+
+            # 查找最近的版本记录
+            latest_version = (
+                session.query(ChapterVersion)
+                .filter_by(project_id=project_id, chapter_number=chapter_number)
+                .order_by(ChapterVersion.version_number.desc())
+                .first()
+            )
+
+            current_content = ""
+            if chapter.file_path and PathLib(chapter.file_path).exists():
+                current_content = PathLib(chapter.file_path).read_text(encoding="utf-8")
+
+            # 保存当前内容为新版本（防止误回退）
+            next_version = (latest_version.version_number + 1) if latest_version else 1
+            version_record = ChapterVersion(
+                version_id=f"ver_{uuid.uuid4().hex[:8]}",
+                chapter_id=chapter.chapter_id,
+                project_id=project_id,
+                chapter_number=chapter_number,
+                version_number=next_version,
+                content=current_content,
+                word_count=len(current_content),
+                change_summary=f"[回退前备份] {reason}" if reason else "[回退前备份]",
+            )
+            session.add(version_record)
+
+            if latest_version:
+                # 恢复上一版本内容
+                restored_content = latest_version.content or ""
+                if chapter.file_path:
+                    path = PathLib(chapter.file_path)
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(restored_content, encoding="utf-8")
+                chapter.word_count = len(restored_content)
+                chapter.status = "draft"
+                session.commit()
+                logger.info(
+                    f"章节已回退到 v{latest_version.version_number}: "
+                    f"ch{chapter_number}, 字数={len(restored_content)}"
+                )
+                return {
+                    "chapter_id": chapter.chapter_id,
+                    "chapter_number": chapter_number,
+                    "rollback_to_version": latest_version.version_number,
+                    "word_count": len(restored_content),
+                    "reason": reason,
+                }
+            else:
+                # 无历史版本，清空内容
+                if chapter.file_path:
+                    path = PathLib(chapter.file_path)
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text("", encoding="utf-8")
+                chapter.word_count = 0
+                chapter.status = "draft"
+                session.commit()
+                logger.info(f"章节已清空（无历史版本）: ch{chapter_number}")
+                return {
+                    "chapter_id": chapter.chapter_id,
+                    "chapter_number": chapter_number,
+                    "rollback_to_version": 0,
+                    "word_count": 0,
+                    "reason": reason,
+                }

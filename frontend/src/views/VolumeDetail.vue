@@ -33,6 +33,20 @@
             <span>更新于：{{ formatDate(volume.updated_at) }}</span>
           </div>
         </div>
+        <div class="volume-summary">
+          <div class="summary-item">
+            <span class="summary-label">章节范围</span>
+            <span class="summary-value">第 {{ volume.chapter_start }} - {{ volume.chapter_end }} 章</span>
+          </div>
+          <div class="summary-item" v-if="volume.core_conflict">
+            <span class="summary-label">核心冲突</span>
+            <span class="summary-value">{{ volume.core_conflict }}</span>
+          </div>
+          <div class="summary-item" v-if="volume.climax">
+            <span class="summary-label">高潮场景</span>
+            <span class="summary-value">{{ volume.climax }}</span>
+          </div>
+        </div>
       </el-card>
 
       <!-- 标签页 -->
@@ -71,66 +85,13 @@
               stripe
               style="width: 100%"
             >
-              <el-table-column prop="chapter_number" label="章节" width="80">
-                <template #default="{ row, $index }">
-                  <el-input-number
-                    v-model="row.chapter_number"
-                    :min="1"
-                    size="small"
-                    controls-position="right"
-                  />
-                </template>
-              </el-table-column>
-              <el-table-column prop="title" label="标题" min-width="120">
+              <el-table-column prop="type" label="类型" width="80">
                 <template #default="{ row }">
-                  <el-input
-                    v-model="row.title"
-                    size="small"
-                    placeholder="节拍标题"
-                  />
+                  <el-tag :type="row.type === '危机' ? 'danger' : row.type === '反转' ? 'warning' : row.type === '至暗' ? 'info' : 'success'" size="small">{{ row.type }}</el-tag>
                 </template>
               </el-table-column>
-              <el-table-column prop="purpose" label="目的" min-width="140">
-                <template #default="{ row }">
-                  <el-input
-                    v-model="row.purpose"
-                    size="small"
-                    placeholder="节拍目的"
-                  />
-                </template>
-              </el-table-column>
-              <el-table-column prop="pov_character" label="POV" width="110">
-                <template #default="{ row }">
-                  <el-input
-                    v-model="row.pov_character"
-                    size="small"
-                    placeholder="视角角色"
-                  />
-                </template>
-              </el-table-column>
-              <el-table-column prop="location" label="地点" width="110">
-                <template #default="{ row }">
-                  <el-input
-                    v-model="row.location"
-                    size="small"
-                    placeholder="地点"
-                  />
-                </template>
-              </el-table-column>
-              <el-table-column
-                prop="word_count_estimate"
-                label="预估字数"
-                width="100"
-              >
-                <template #default="{ row }">
-                  <el-input-number
-                    v-model="row.word_count_estimate"
-                    :min="0"
-                    size="small"
-                    controls-position="right"
-                  />
-                </template>
-              </el-table-column>
+              <el-table-column prop="event" label="事件" min-width="200" show-overflow-tooltip />
+              <el-table-column prop="resolution" label="结果/影响" min-width="200" show-overflow-tooltip />
               <el-table-column label="操作" width="80" fixed="right">
                 <template #default="{ $index }">
                   <el-button
@@ -347,10 +308,24 @@ onMounted(async () => {
 async function loadBeats() {
   beatLoading.value = true
   try {
-    const result = await volumeStore.fetchBeatSheet(projectId, volumeId)
-    if (result) {
-      beatList.value =
-        (result as any).beats?.map((b: any) => ({ ...b })) || []
+    const raw: any = await volumeStore.fetchBeatSheet(projectId, volumeId)
+    if (raw) {
+      // 将 crisis_chain / mid_reversal / lowest_point / payoff 合并为统一节拍列表
+      const beats: any[] = []
+      let idx = 0
+      for (const c of (raw.crisis_chain || [])) {
+        beats.push({ id: ++idx, type: '危机', event: c.crisis || '', resolution: c.resolution || '', chapter: c.chapter || '' })
+      }
+      if (raw.mid_reversal?.event) {
+        beats.push({ id: ++idx, type: '反转', event: raw.mid_reversal.event || '', resolution: raw.mid_reversal.impact || '', chapter: raw.mid_reversal.chapter || '' })
+      }
+      if (raw.lowest_point?.event) {
+        beats.push({ id: ++idx, type: '至暗', event: raw.lowest_point.event || '', resolution: raw.lowest_point.description || '', chapter: raw.lowest_point.chapter || '' })
+      }
+      if (raw.payoff?.setup) {
+        beats.push({ id: ++idx, type: '回报', event: raw.payoff.setup || '', resolution: raw.payoff.payoff || '', chapter: raw.payoff.chapter || '' })
+      }
+      beatList.value = beats
     }
   } catch {
     beatList.value = []
@@ -361,14 +336,10 @@ async function loadBeats() {
 
 function handleAddBeat() {
   beatList.value.push({
-    beat_id: '',
-    chapter_number: beatList.value.length + 1,
-    title: '',
-    summary: '',
-    purpose: '',
-    pov_character: '',
-    location: '',
-    word_count_estimate: 3000,
+    id: beatList.value.length + 100,
+    type: '危机',
+    event: '',
+    resolution: '',
   })
 }
 
@@ -379,8 +350,20 @@ function handleRemoveBeat(idx: number) {
 async function handleSaveBeats() {
   beatSaving.value = true
   try {
-    const beats = beatList.value.map(({ temp_id, ...rest }) => rest)
-    await volumeStore.saveBeatSheet(projectId, volumeId, { beats })
+    // 只保存 AI 没生成的字段，保留已有数据
+    const crisis_chain = beatList.value
+      .filter(b => b.type === '危机')
+      .map(b => ({ crisis: b.event, resolution: b.resolution }))
+    const mid_reversal = beatList.value.find(b => b.type === '反转')
+    const lowest_point = beatList.value.find(b => b.type === '至暗')
+    const payoff = beatList.value.find(b => b.type === '回报')
+    
+    await volumeStore.saveBeatSheet(projectId, volumeId, {
+      crisis_chain: crisis_chain.length > 0 ? crisis_chain : undefined,
+      mid_reversal: mid_reversal ? { event: mid_reversal.event, impact: mid_reversal.resolution } : undefined,
+      lowest_point: lowest_point ? { event: lowest_point.event, description: lowest_point.resolution } : undefined,
+      payoff: payoff ? { setup: payoff.event, payoff: payoff.resolution } : undefined,
+    })
     ElMessage.success('节拍表保存成功')
   } catch (e: any) {
     ElMessage.error('保存失败：' + (e.message || '未知错误'))
@@ -395,9 +378,10 @@ async function loadTimeline() {
   try {
     await volumeStore.fetchTimeline(projectId, volumeId)
     const tl = volumeStore.timeline
-    if (tl) {
-      tlEntries.value =
-        (tl as any).entries?.map((e: any) => ({ ...e })) || []
+    if (tl && Array.isArray(tl)) {
+      tlEntries.value = tl.map((e: any) => ({ ...e, duration: e.duration || e.span || '' }))
+    } else {
+      tlEntries.value = []
     }
   } catch {
     tlEntries.value = []
@@ -452,7 +436,7 @@ async function handleSaveTimeline() {
   tlSaving.value = true
   try {
     const entries = tlEntries.value.map(({ temp_id, ...rest }) => rest)
-    await volumeStore.saveTimeline(projectId, volumeId, { entries })
+    await volumeStore.saveTimeline(projectId, volumeId, { timeline: entries })
     ElMessage.success('时间线保存成功')
   } catch (e: any) {
     ElMessage.error('保存失败：' + (e.message || '未知错误'))

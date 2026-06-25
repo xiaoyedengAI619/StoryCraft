@@ -17,9 +17,9 @@ from app.db import DatabaseManager
 from app.services.project_manager import ProjectManager
 from app.services.entity_manager import EntityManager
 from app.services.state_manager import StateManager
-from app.ai_core.rag_engine import RAGEngine
-from app.ai_core.prompt_templates.context_agent_template import ContextAgentTemplate
-from app.models.state_models import StrandType
+from app.rag.engine import RAGEngine
+from app.knowledge.prompt_templates.context_agent_template import ContextAgentTemplate
+from app.pydantic_models.state_models import StrandType
 
 
 class ContextAgent:
@@ -222,15 +222,18 @@ class ContextAgent:
         )
 
         return {
-            # 板块 1：本章核心任务
+            # 板块 1：本章核心任务（字段名对齐 chapter_outline_generator 的输出）
             "core_mission": {
-                "goal": outline.get("chapter_goal", "推进剧情"),
-                "obstacle": outline.get("obstacle", "未指定"),
+                "goal": outline.get("goal", outline.get("chapter_goal", "推进剧情")),
+                "obstacle": outline.get("obstacle", outline.get("conflict", "未指定")),
                 "cost": outline.get("cost", "未指定"),
-                "conflict_summary": outline.get("conflict", "未指定"),
-                "must_complete": outline.get("must_complete", []),
+                "conflict_summary": outline.get("conflict", outline.get("conflict_summary", "未指定")),
+                "must_complete": outline.get("key_scenes", outline.get("must_complete", [])),
                 "must_not_do": outline.get("must_not_do", []),
-                "antagonist_level": outline.get("antagonist_level", "无")
+                "antagonist_level": outline.get("antagonist_level", "无"),
+                "pov_character": outline.get("pov_character", ""),
+                "locations": outline.get("locations", []),
+                "pacing_label": outline.get("pacing_label", ""),
             },
 
             # 板块 2：接住上章
@@ -284,7 +287,22 @@ class ContextAgent:
             # 板块 9：节奏控制
             "pacing_control": await self._build_pacing_control(
                 pacing_guidance
-            )
+            ),
+
+            # P0: 热点实体（地点/物品/角色，按优先级，排除已死亡/销毁的）
+            "hot_entities": await self._build_hot_entities(project_id, chapter_number),
+
+            # P0: 板块 10：分卷约束（节拍表 + 时间线）
+            "volume_constraints": await self._build_volume_context(
+                project_id, chapter_number
+            ),
+
+            # P0: 题材写作指导
+            "genre_guidance": self._load_genre_guidance(
+                (lambda g: g.value if hasattr(g, 'value') else str(g or ""))(
+                    getattr(getattr(basic_info.get("project", None), "config", {}), "genre", None)
+                ) if basic_info.get("project") else "",
+            ),
         }
 
     async def _get_chapter_outline(
@@ -292,21 +310,55 @@ class ContextAgent:
         project_id: str,
         chapter_number: int
     ) -> Dict[str, Any]:
-        """从数据库读取真实的章节大纲"""
+        """读取章节大纲——优先查 Chapter 表，兜底查 Outline.sections"""
         from app.db.models import Outline as OutlineModel
+        from app.db.models import Chapter as ChapterModel
 
         try:
             with self.db.get_session() as session:
+                # 优先：直接从 Chapter 表读取章纲（generate_chapter_outline 保存的）
+                chapter = session.query(ChapterModel).filter_by(
+                    project_id=project_id, chapter_number=chapter_number
+                ).first()
+                if chapter and chapter.chapter_outline:
+                    import json
+                    co = chapter.chapter_outline
+                    if isinstance(co, str) and co.strip():
+                        try:
+                            co = json.loads(co)
+                        except json.JSONDecodeError:
+                            co = None
+                    if isinstance(co, dict) and co.get("goal"):
+                        logger.info(f"从 Chapter 表加载第{chapter_number}章章纲: goal={co.get('goal', '')[:30]}")
+                        session.expunge_all()
+                        return co
+
+                # 兜底：从 Outline.sections 遍历查找
                 outline = session.query(OutlineModel).filter(
                     OutlineModel.project_id == project_id
                 ).order_by(OutlineModel.created_at.desc()).first()
 
                 if not outline or not outline.sections:
-                    logger.warning(f"项目 {project_id} 没有大纲数据，使用默认值")
+                    logger.warning(f"未找到第 {chapter_number} 章的章纲数据，使用默认值")
+                    session.expunge_all()
                     return self._get_default_chapter_outline(chapter_number)
 
+                sections = outline.sections
+                if isinstance(sections, str):
+                    import json
+                    sections = json.loads(sections)
+
                 # 遍历 sections → chapters 查找匹配章节
-                for section in outline.sections:
+                for section in sections:
+                    # 兼容 sections 内部元素仍是 JSON 字符串的情况
+                    if isinstance(section, str):
+                        import json
+                        try:
+                            section = json.loads(section)
+                        except json.JSONDecodeError:
+                            continue
+                    if not isinstance(section, dict):
+                        continue
                     for chapter in section.get("chapters", []):
                         if chapter.get("chapter_number") == chapter_number:
                             strand = chapter.get("strand_type", "quest")
@@ -391,7 +443,7 @@ class ContextAgent:
         characters: List[Dict[str, Any]],
     ) -> Dict[str, List[str]]:
         """§11.3 防冲突检测：检查角色状态是否允许出场"""
-        from app.models.character import CharacterStatus
+        from app.pydantic_models.character import CharacterStatus
         unavailable = []
         limited = []
         for char in (characters or []):
@@ -584,7 +636,7 @@ class ContextAgent:
         """构建风格指导板块"""
         config = project.config if project else {}
 
-        suggestion = f"风格：{', '.join(config.emotion_tags if hasattr(config, 'emotion_tags') else [])}"
+        suggestion = f"风格：{', '.join(getattr(config, 'emotion_tags', []) or [])}"
         if definition_ctx:
             suggestion += f"\n\n权威设定参考：\n{definition_ctx}"
 
@@ -676,8 +728,150 @@ class ContextAgent:
             "strand_focus": pacing_guidance.get("suggested_strand", "quest"),
             "recent_strands": pacing_guidance.get("recent_strands", []),
             "balance_warning": pacing_guidance.get("warnings", []),
-            "rhythm_suggestion": f"建议本章重点：{pacing_guidance.get('suggested_strand', 'quest')}"
+            "rhythm_suggestion": f"建议本章重点：{pacing_guidance.get('suggested_strand', 'quest')}",
+            "quest_streak": pacing_guidance.get("quest_streak", 0),
+            "fire_gap": pacing_guidance.get("fire_gap", 0),
+            "constellation_gap": pacing_guidance.get("constellation_gap", 0),
         }
+
+    async def _build_hot_entities(
+        self, project_id: str, chapter_number: int,
+    ) -> Dict[str, Any]:
+        """构建热点实体板块（角色/地点/物品 + 世界规则）"""
+        result = {"characters": "", "locations": "", "items": "", "rules": ""}
+        try:
+            chars = await self.entity_manager.get_hot_entities(project_id, "character")
+            locs = await self.entity_manager.get_hot_entities(project_id, "location")
+            items = await self.entity_manager.get_hot_entities(project_id, "item")
+            rules = await self.entity_manager.get_active_rules(project_id, chapter_number)
+            result["characters"] = ", ".join(c["name"] for c in chars) if chars else "无"
+            result["locations"] = ", ".join(l["name"] for l in locs) if locs else "无"
+            result["items"] = ", ".join(i["name"] for i in items) if items else "无"
+            result["rules"] = "\n".join(rules) if rules else "无"
+        except Exception as e:
+            logger.debug(f"获取热点实体失败（非致命）: {e}")
+        return result
+
+    async def _build_volume_context(
+        self,
+        project_id: str,
+        chapter_number: int,
+    ) -> Dict[str, Any]:
+        """读取当前章所属分卷的节拍表和时间线，注入写作简报"""
+        result = {
+            "volume_title": "",
+            "volume_number": 0,
+            "chapter_in_volume": f"{chapter_number}",
+            "core_conflict": "",
+            "promise": [],
+            "catalyst": {},
+            "crisis_chain": [],
+            "mid_reversal": {},
+            "lowest_point": {},
+            "payoff": [],
+            "time_anchor": "",
+            "time_span": "",
+            "countdown_status": "",
+        }
+        if not self.volume_manager:
+            return result
+
+        try:
+            from app.db.models import Volume as VolumeModel
+            from app.db.models import Chapter as ChapterModel
+            with self.db.get_session() as session:
+                vol = (
+                    session.query(VolumeModel)
+                    .filter(
+                        VolumeModel.project_id == project_id,
+                        VolumeModel.chapter_start <= chapter_number,
+                        VolumeModel.chapter_end >= chapter_number,
+                    )
+                    .order_by(VolumeModel.volume_number)
+                    .first()
+                )
+                if not vol:
+                    return result
+
+                result["volume_title"] = vol.title or ""
+                result["volume_number"] = vol.volume_number or 0
+                result["chapter_in_volume"] = f"第{chapter_number}章（卷内第{chapter_number - (vol.chapter_start or 1) + 1}章）"
+                result["core_conflict"] = vol.core_conflict or ""
+
+                if vol.promise and isinstance(vol.promise, dict):
+                    result["promise"] = vol.promise.get("items", vol.promise.get("content", []))
+                    if isinstance(result["promise"], str):
+                        result["promise"] = [result["promise"]]
+                elif vol.promise:
+                    result["promise"] = [str(vol.promise)]
+
+                if vol.catalyst and isinstance(vol.catalyst, dict):
+                    result["catalyst"] = vol.catalyst
+                if vol.mid_reversal and isinstance(vol.mid_reversal, dict):
+                    result["mid_reversal"] = vol.mid_reversal
+                if vol.lowest_point and isinstance(vol.lowest_point, dict):
+                    result["lowest_point"] = vol.lowest_point
+                if vol.climax:
+                    result["payoff"] = [f"卷末高潮: {vol.climax}"]
+
+                if vol.crisis_chain and isinstance(vol.crisis_chain, list):
+                    result["crisis_chain"] = vol.crisis_chain
+
+                # 时间线：新版格式 [{event, span}]，取事件描述作为时间上下文
+                if vol.timeline and isinstance(vol.timeline, list):
+                    timeline_events = [e.get("event", "") for e in vol.timeline if isinstance(e, dict)]
+                    if timeline_events:
+                        result["time_anchor"] = " → ".join(timeline_events[:3])
+                        result["time_span"] = timeline_events[0] if timeline_events else ""
+                    # 旧版格式兼容 {chapters: [{chapter_number, time_anchor}]}
+                elif vol.timeline and isinstance(vol.timeline, dict):
+                    chapters_timeline = vol.timeline.get("chapters", [])
+                    if isinstance(chapters_timeline, list):
+                        for entry in chapters_timeline:
+                            if isinstance(entry, dict) and entry.get("chapter_number") == chapter_number:
+                                result["time_anchor"] = entry.get("time_anchor", "")
+                                result["time_span"] = entry.get("time_span", "")
+                                result["countdown_status"] = entry.get("countdown_status", "")
+                                break
+
+                session.expunge_all()
+        except Exception as e:
+            logger.warning(f"读取分卷上下文失败（非致命）: {e}")
+
+        return result
+
+    def _load_genre_guidance(self, genre: str) -> str:
+        """加载题材写作指导（来自 prompt/templates/genres/ 和 prompt/genres/）"""
+        if not genre or not str(genre).strip():
+            return ""
+        # 处理枚举类型
+        if hasattr(genre, 'value'):
+            genre = genre.value
+        try:
+            from app.knowledge.genre_templates import GenreTemplates
+
+            # 加载总纲级题材指导（已在 generate_overall_outline 时用过的）
+            outline_guidance = GenreTemplates.get_outline_guidance(genre=genre, num_chapters=100)
+            if not outline_guidance:
+                return ""
+
+            # 加载题材模板（含战斗/修炼/情节等具体指导）
+            template_text = ""
+            try:
+                template_text = GenreTemplates.get_template(genre)
+            except Exception:
+                pass
+
+            # 合并输出（只取关键指导，避免 prompt 过长）
+            parts = [f"## 题材写作指导：{genre}"]
+            if template_text:
+                parts.append(template_text[:1500])
+            if outline_guidance and outline_guidance != template_text:
+                parts.append(f"\n### 大纲指导\n{outline_guidance[:800]}")
+            return "\n".join(parts)
+        except Exception as e:
+            logger.warning(f"加载题材指导失败（非致命）: {e}")
+            return ""
 
     async def _generate_writing_contract(
         self,
@@ -774,14 +968,15 @@ class ContextAgent:
         continuity = task_brief.get("continuity", {})
         reading_power = task_brief.get("reading_power", {})
         pacing = task_brief.get("pacing_control", {})
+        volume_ctx = task_brief.get("volume_constraints", {})
 
         # 格式化角色信息
         characters_text = "\n".join([
             f"**{c.get('name', '未知')}**：\n"
-            f"- 状态：{c.get('state', '未知')}\n"
+            f"- 状态：{c.get('current_state', c.get('state', '未知'))}\n"
             f"- 动机：{c.get('motivation', '未知')}\n"
-            f"- 情绪：{c.get('emotion', '未知')}\n"
-            f"- 说话风格：{c.get('speech_style', '未知')}"
+            f"- 情绪：{c.get('emotion_baseline', c.get('emotion', '未知'))}\n"
+            f"- 说话风格：{c.get('speaking_style', c.get('speech_style', '未知'))}"
             for c in characters
         ])
 
@@ -883,11 +1078,68 @@ class ContextAgent:
             "fail_conditions": "\n".join(f"- {f}" for f in final_checklist.get("fail_conditions", []))
         }
 
+        # 构建卷级约束文本
+        volume_section = ""
+        if volume_ctx and volume_ctx.get("volume_title"):
+            vol_lines = [f"## 卷级约束：{volume_ctx['volume_title']}"]
+            vol_lines.append(f"章节位置：{volume_ctx.get('chapter_in_volume', '')}")
+            if volume_ctx.get("core_conflict"):
+                vol_lines.append(f"**卷核心冲突**：{volume_ctx['core_conflict']}")
+            if volume_ctx.get("promise") and isinstance(volume_ctx["promise"], list):
+                vol_lines.append("**开卷承诺**：")
+                for p in volume_ctx["promise"]:
+                    vol_lines.append(f"  - {p}")
+            if volume_ctx.get("catalyst") and isinstance(volume_ctx["catalyst"], dict):
+                cat = volume_ctx["catalyst"]
+                if cat.get("event"):
+                    vol_lines.append(f"**催化事件**：{cat.get('event', '')} —— {cat.get('irreversible_change', '')}")
+            if volume_ctx.get("crisis_chain") and isinstance(volume_ctx["crisis_chain"], list):
+                vol_lines.append("**危机链**：")
+                for i, cr in enumerate(volume_ctx["crisis_chain"][:3]):
+                    if isinstance(cr, dict):
+                        vol_lines.append(f"  {i+1}. {cr.get('event', cr.get('crisis', ''))}")
+            if volume_ctx.get("mid_reversal") and isinstance(volume_ctx["mid_reversal"], dict):
+                rev = volume_ctx["mid_reversal"]
+                if rev.get("event"):
+                    vol_lines.append(f"**中段反转**：{rev.get('event', '')}")
+            if volume_ctx.get("payoff") and isinstance(volume_ctx["payoff"], list):
+                vol_lines.append("**卷末兑现**：")
+                for p in volume_ctx["payoff"]:
+                    vol_lines.append(f"  - {p}")
+            if volume_ctx.get("time_anchor"):
+                vol_lines.append(f"**时间锚点**：{volume_ctx['time_anchor']}")
+            if volume_ctx.get("time_span"):
+                vol_lines.append(f"**本章时间跨度**：{volume_ctx['time_span']}")
+            if volume_ctx.get("countdown_status"):
+                vol_lines.append(f"⚠️ **倒计时**：{volume_ctx['countdown_status']}")
+            volume_section = "\n".join(vol_lines)
+
+        # 热点实体提示
+        hot = task_brief.get("hot_entities", {})
+        hot_section = ""
+        if hot:
+            hot_lines = ["## 场景参考实体（优先使用）"]
+            if hot.get("characters", "无") != "无":
+                hot_lines.append(f"- 可用角色: {hot['characters']}")
+            if hot.get("locations", "无") != "无":
+                hot_lines.append(f"- 可用地点: {hot['locations']}")
+            if hot.get("items", "无") != "无":
+                hot_lines.append(f"- 可用物品: {hot['items']}")
+            if hot.get("rules", "无") != "无":
+                hot_lines.append(f"- 世界规则:\n{hot['rules']}")
+            hot_section = "\n".join(hot_lines)
+
+        # 题材写作指导
+        genre_section = task_brief.get("genre_guidance", "")
+
         # 使用模板生成完整输出
         return ContextAgentTemplate.build_complete_brief(
             task_brief_params=task_brief_params,
             contract_params=contract_params,
-            execution_params=execution_params
+            execution_params=execution_params,
+            volume_section=volume_section,
+            genre_section=genre_section,
+            hot_section=hot_section,
         )
 
     # ==================== 新增：整合状态系统的方法 ====================

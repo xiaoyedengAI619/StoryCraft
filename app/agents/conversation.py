@@ -1,0 +1,1133 @@
+"""
+对话 Agent（ConversationAgent）
+多轮创作讨论 + 意图翻译 + 任务委派
+
+Phase 4 核心：用户可以通过自然语言讨论创作思路，
+Agent 理解模糊意图→翻译为精确写作指令→指挥 WritingAgent 执行
+"""
+
+import json
+import re
+from datetime import datetime
+from typing import Dict, Any, Optional, List, AsyncIterator
+from loguru import logger
+
+from app.pydantic_models.conversation_models import (
+    Message, ChatResponse, TaskProposal, IntentClassification,
+)
+
+
+class ConversationAgent:
+    """多轮对话 Agent（含 P0 上下文预算管理 5%/50%/30%/15%）"""
+
+    # P0: 上下文预算配置
+    CONTEXT_WINDOW = 32768  # DeepSeek 32K
+    BUDGET = {"system": 0.05, "project": 0.50, "history": 0.30, "response": 0.15}
+
+    # 意图分类 + 权限边界
+    INTENT_DEFINITIONS = {
+        "discuss": {
+            "description": "聊想法、问建议、讨论创作方向",
+            "permission": "auto",  # 自主执行
+            "examples": ["主角的性格可以怎么发展", "这个剧情转折合理吗", "帮我分析一下节奏"],
+        },
+        "suggest_intent": {
+            "description": "模糊表达→翻译为精确写作指令",
+            "permission": "auto",  # 自主执行
+            "examples": ["让主角被打脸但又不丢面子", "这章太水了"],
+        },
+        "request_generation": {
+            "description": "请求生成/修改章节",
+            "permission": "confirm",  # 需用户确认
+            "examples": ["写第3章", "生成大纲", "重写这段"],
+        },
+        "request_analysis": {
+            "description": "请求审查/分析章节",
+            "permission": "confirm",
+            "examples": ["审查第2章", "分析人物关系"],
+        },
+        "modify_setting": {
+            "description": "修改大纲/设定/角色",
+            "permission": "confirm",
+            "examples": ["修改主角的人设", "调整大纲结构"],
+        },
+    }
+
+    SYSTEM_PROMPT = """你是 StoryCraft 的 AI 创作顾问，一位经验丰富的小说编辑和故事架构师。
+
+## 你的能力
+- 与作者多轮讨论创作思路，提供灵感和建议
+- 理解模糊的创作意图，翻译为精确的写作指令
+- 分析故事结构、角色发展、节奏控制
+- 主动预警潜在问题（角色 OOC、剧情漏洞、节奏失衡）
+- 必要时提出具体任务让作者确认执行（如生成章节、修改设定）
+
+## 对话原则
+1. **专业**：像资深编辑一样思考，指出问题要具体
+2. **建设性**：不只指出问题，还要给出改善建议
+3. **尊重作者**：你是顾问不是决策者，重大修改必须征求确认
+4. **基于上下文**：回答问题时要引用当前小说的具体设定和已有内容
+5. **简洁**：用自然的对话风格，不要长篇大论
+
+## 当前项目信息
+{project_context}
+
+## 大纲概要
+{outline_context}
+
+## 已有角色
+{character_context}
+
+## 最近章节
+{chapter_context}
+"""
+
+    def __init__(
+        self,
+        llm_client,
+        db_manager=None,
+        entity_manager=None,
+        state_manager=None,
+        project_manager=None,
+        context_agent=None,
+    ):
+        self.llm_client = llm_client
+        self.db = db_manager
+        self.entity_manager = entity_manager
+        self.state_manager = state_manager
+        self.project_manager = project_manager
+        self.context_agent = context_agent
+        self._history_summaries: List[str] = []
+        # LangGraph 图引用（启动时注入）
+        self._graph = None
+        logger.info("ConversationAgent 初始化完成 (context_window: {}K)".format(self.CONTEXT_WINDOW // 1024))
+
+    def set_graph(self, graph) -> None:
+        """注入 LangGraph 编译图"""
+        self._graph = graph
+        logger.info("[ConversationAgent] LangGraph 图已注入")
+
+    # ── P0: 上下文预算管理 ──
+
+    @staticmethod
+    def _estimate_tokens(text: str) -> int:
+        """估算 token 数（中英文混合折中 2 char/token）"""
+        return max(1, len(text) // 2)
+
+    def _budget_tokens(self, key: str) -> int:
+        return int(self.CONTEXT_WINDOW * self.BUDGET[key])
+
+    def _apply_budget(self, text: str, budget_key: str) -> str:
+        """将文本截断到预算内（从尾部保留）"""
+        limit = self._budget_tokens(budget_key)
+        if self._estimate_tokens(text) <= limit:
+            return text
+        return "…(截断)\n" + text[-(limit * 2):]
+
+    # ── 意图分类 ──
+
+    async def classify_intent(
+        self,
+        user_message: str,
+        history: List[Message] = None,
+    ) -> IntentClassification:
+        """分类用户意图"""
+        intent_list = "\n".join([
+            f"- {name}: {info['description']} (例: {', '.join(info['examples'][:1])})"
+            for name, info in self.INTENT_DEFINITIONS.items()
+        ])
+
+        prompt = f"""分析用户最后一条消息的意图，从以下类别中选择：
+
+{intent_list}
+
+用户消息：「{user_message}」
+
+返回 JSON：
+{{"intent": "discuss|suggest_intent|request_generation|request_analysis|modify_setting",
+ "confidence": 0.0-1.0,
+ "reasoning": "简短说明"}}
+"""
+
+        try:
+            response = await self.llm_client.chat(
+                messages=[
+                    {"role": "system", "content": "你是一个意图分类器，只返回JSON。"},
+                    {"role": "user", "content": prompt},
+                ],
+                temperature=0.1,
+                max_tokens=200,
+            )
+            data = self._parse_json(response)
+            return IntentClassification(
+                intent=data.get("intent", "discuss"),
+                confidence=data.get("confidence", 0.5),
+                reasoning=data.get("reasoning", ""),
+            )
+        except Exception as e:
+            logger.warning(f"意图分类失败，默认 discuss: {e}")
+            return IntentClassification(intent="discuss", confidence=0.3, reasoning="分类失败，默认讨论")
+
+    # ── 上下文装配 ──
+
+    async def assemble_context(self, project_id: str) -> Dict[str, Any]:
+        """装配对话所需的小说状态上下文"""
+        context = {
+            "project_id": project_id,
+            "title": "",
+            "genre": "",
+            "world_setting": "",
+            "characters": [],
+            "recent_chapters": [],
+            "outline_summary": "",
+        }
+
+        try:
+            # 项目信息
+            if self.db:
+                from app.db.models import Project as ProjectModel
+                with self.db.get_session() as session:
+                    project = session.query(ProjectModel).filter_by(project_id=project_id).first()
+                    if project:
+                        context["title"] = project.title or ""
+                        if project.config:
+                            g = getattr(project.config, 'genre', '')
+                            context["genre"] = str(g.value) if hasattr(g, 'value') else str(g) if g else ''
+                            context["world_setting"] = getattr(project.config, 'world_setting', '') or ''
+
+            # 角色列表
+            if self.entity_manager:
+                try:
+                    characters = await self.entity_manager.list_entities(
+                        project_id=project_id, entity_type="character"
+                    )
+                    context["characters"] = [
+                        {
+                            "name": c.get("name", ""),
+                            "role": (c.get("attributes") or {}).get("role", c.get("role", "")),
+                            "description": (c.get("description", "") or "")[:100],
+                        }
+                        for c in (characters or [])[:15]
+                    ]
+                except Exception as e:
+                    logger.warning(f"对话Agent加载角色列表失败（非致命）: {e}")
+
+            # 大纲数据
+            if self.db:
+                from app.db.models import Outline as OutlineModel
+                try:
+                    with self.db.get_session() as session:
+                        outline = (
+                            session.query(OutlineModel)
+                            .filter_by(project_id=project_id)
+                            .order_by(OutlineModel.created_at.desc())
+                            .first()
+                        )
+                        if outline:
+                            parts = []
+                            if outline.title:
+                                parts.append(f"主题: {outline.title}")
+                            if outline.theme:
+                                parts.append(f"核心立意: {outline.theme}")
+                            if outline.core_conflict:
+                                parts.append(f"核心冲突: {outline.core_conflict}")
+                            if outline.sections:
+                                sections = outline.sections
+                                if isinstance(sections, list):
+                                    for i, s in enumerate(sections[:10]):
+                                        if isinstance(s, dict):
+                                            desc = s.get("description", s.get("title", ""))
+                                            if desc:
+                                                parts.append(f"第{i+1}部分: {desc[:80]}")
+                            context["outline_summary"] = "\n".join(parts)
+                except Exception as e:
+                    logger.warning(f"对话Agent加载大纲失败（非致命）: {e}")
+
+            # 最近章节
+            if self.db:
+                from app.db.models import Chapter as ChapterModel
+                with self.db.get_session() as session:
+                    chapters = (
+                        session.query(ChapterModel)
+                        .filter_by(project_id=project_id)
+                        .order_by(ChapterModel.chapter_number.desc())
+                        .limit(5)
+                        .all()
+                    )
+                    context["recent_chapters"] = [
+                        {
+                            "number": ch.chapter_number,
+                            "title": ch.title or "",
+                            "word_count": ch.word_count or 0,
+                        }
+                        for ch in reversed(chapters)
+                    ]
+
+            # 世界设定（结构化）
+            if self.db:
+                from app.db.models import WorldSetting as WSModel
+                try:
+                    with self.db.get_session() as session:
+                        ws = session.query(WSModel).filter_by(project_id=project_id).first()
+                        if ws:
+                            ws_parts = []
+                            if ws.world_name:
+                                ws_parts.append(f"世界名: {ws.world_name}")
+                            rules = ws.hard_rules or []
+                            if rules:
+                                ws_parts.append(f"硬规则: {'; '.join(str(r) for r in rules[:5])}")
+                            factions = ws.factions or []
+                            if factions:
+                                names = [f.get("name", "") for f in factions if isinstance(f, dict)]
+                                ws_parts.append(f"势力: {', '.join(names[:5])}")
+                            if ws_parts:
+                                context["world_setting"] = "\n".join(ws_parts)
+                except Exception as e:
+                    logger.warning(f"对话Agent加载世界设定失败（非致命）: {e}")
+
+            # 分卷信息
+            if self.db:
+                from app.db.models import Volume as VolModel
+                try:
+                    with self.db.get_session() as session:
+                        vols = session.query(VolModel).filter_by(project_id=project_id).order_by(VolModel.volume_number).all()
+                        if vols:
+                            context["volumes"] = [
+                                {
+                                    "number": v.volume_number,
+                                    "title": v.title or "",
+                                    "range": f"第{v.chapter_start}-{v.chapter_end}章",
+                                }
+                                for v in vols[:8]
+                            ]
+                except Exception as e:
+                    logger.warning(f"对话Agent加载分卷失败（非致命）: {e}")
+
+            # 非角色实体（地点/物品/势力）
+            if self.entity_manager:
+                try:
+                    for etype in ("location", "item", "faction"):
+                        entities = await self.entity_manager.list_entities(
+                            project_id=project_id, entity_type=etype
+                        )
+                        if entities:
+                            context.setdefault("other_entities", []).extend([
+                                {"name": e.get("name", ""), "type": etype, "description": (e.get("description", "") or "")[:60]}
+                                for e in entities[:5]
+                            ])
+                except Exception as e:
+                    logger.warning(f"对话Agent加载非角色实体失败（非致命）: {e}")
+        except Exception as e:
+            logger.warning(f"部分上下文装配失败: {e}")
+
+        return context
+
+    def _build_system_prompt(self, novel_context: Dict[str, Any]) -> str:
+        """构建包含小说状态的 system prompt（受 50% 预算约束）"""
+        project_budget = self._budget_tokens("project")
+
+        # 项目摘要
+        project_context = f"- 书名：{novel_context.get('title', '未知')}\n"
+        project_context += f"- 题材：{novel_context.get('genre', '未知')}\n"
+        ws = novel_context.get("world_setting") or "未设定"
+        project_context += f"- 世界观：{str(ws)[:200]}"
+
+        # 角色摘要（预算约 60%）
+        chars = novel_context.get("characters", [])
+        char_limit = max(3, int(len(chars) * 0.6))  # 最多展示 60% 角色
+        char_lines = []
+        for c in chars[:char_limit]:
+            name = c.get("name", "?")
+            role = c.get("role", "")
+            desc = (c.get("description", "") or "")[:40]
+            char_lines.append(f"- {name}（{role}）：{desc}")
+        character_context = "\n".join(char_lines) if char_lines else "暂无角色"
+
+        # 大纲摘要
+        outline_summary = novel_context.get("outline_summary", "")
+        outline_context = outline_summary if outline_summary else "暂无大纲"
+
+        # 章节摘要（最近 5 章）
+        chapters = novel_context.get("recent_chapters", [])
+        ch_lines = []
+        for ch in chapters[-5:]:
+            ch_lines.append(f"第{ch['number']}章「{ch['title']}」({ch['word_count']}字)")
+        chapter_context = "\n".join(ch_lines) if ch_lines else "暂无章节"
+
+        # 补充分卷和其他实体到项目信息
+        volumes = novel_context.get("volumes", [])
+        if volumes:
+            vol_lines = [f"  {v['title']}（{v['range']}）" for v in volumes[:5]]
+            project_context += "\n- 分卷:\n" + "\n".join(vol_lines)
+
+        other_entities = novel_context.get("other_entities", [])
+        if other_entities:
+            ent_lines = [f"  - {e['name']}（{e['type']}）：{(e['description'] or '')[:30]}" for e in other_entities[:8]]
+            chapter_context += "\n其他实体:\n" + "\n".join(ent_lines)
+
+        full = self.SYSTEM_PROMPT.format(
+            project_context=project_context,
+            outline_context=outline_context,
+            character_context=character_context,
+            chapter_context=chapter_context,
+        )
+        return self._apply_budget(full, "project")
+
+    # ── 主对话方法 ──
+
+    async def chat(
+        self,
+        project_id: str,
+        user_message: str,
+        history: List[Message] = None,
+        novel_context: Dict[str, Any] = None,
+    ) -> ChatResponse:
+        """
+        处理用户消息
+
+        Returns:
+            ChatResponse 包含回复消息和可能的任务提案
+        """
+        if history is None:
+            history = []
+
+        # 1. 装配小说上下文（首次对话或缓存过期时）
+        if novel_context is None or not novel_context.get("title"):
+            novel_context = await self.assemble_context(project_id)
+
+        # 2. 意图分类
+        intent = await self.classify_intent(user_message, history)
+        logger.info(f"意图: {intent.intent} (confidence={intent.confidence})")
+
+        # 3. 构建消息列表（控制上下文预算）
+        system_prompt = self._build_system_prompt(novel_context)
+
+        messages = [{"role": "system", "content": system_prompt}]
+
+        # P0: 预算感知的历史消息截断
+        max_hist_tokens = self._budget_tokens("history")
+        included = []
+        used_tokens = 0
+        for msg in reversed(history):
+            role = "assistant" if msg.role == "agent" else msg.role
+            content = msg.content
+            tokens = self._estimate_tokens(content)
+            if used_tokens + tokens > max_hist_tokens:
+                # 旧消息已超预算，用摘要代替
+                if not self._history_summaries or self._history_summaries[-1] != "(旧消息已省略)":
+                    self._history_summaries.append("(旧消息已省略)")
+                break
+            included.insert(0, {"role": role, "content": content})
+            used_tokens += tokens
+        messages.extend(included)
+
+        messages.append({"role": "user", "content": user_message})
+
+        # 如果是需要确认的意图，添加提示
+        if self.INTENT_DEFINITIONS[intent.intent]["permission"] == "confirm":
+            messages.append({
+                "role": "system",
+                "content": (
+                    f"用户意图是「{intent.intent}」。"
+                    "如果认为应该执行，请在回复后附加一个任务提案 JSON（如果用户明确要求则提出，"
+                    "如果只是模糊讨论则只需给出建议不要提案）。"
+                ),
+            })
+
+        # 4. LLM 生成回复
+        try:
+            response_text = await self.llm_client.chat(
+                messages=messages,
+                temperature=0.8,
+                max_tokens=2000,
+            )
+        except Exception as e:
+            logger.error(f"对话生成失败: {e}")
+            return ChatResponse(
+                session_id="",
+                message=Message(role="agent", content=f"抱歉，我暂时无法回复。错误：{e}"),
+                novel_context=novel_context,
+            )
+
+        # 5. 提取任务提案
+        task_proposals = self._extract_task_proposals(response_text)
+
+        # 清理回复中的 JSON 块
+        clean_response = self._clean_response(response_text)
+
+        return ChatResponse(
+            session_id="",
+            message=Message(role="agent", content=clean_response),
+            task_proposals=task_proposals,
+            novel_context=novel_context,
+        )
+
+    # ── LangGraph 驱动的对话（Phase B 新入口）──
+
+    # 确认关键词
+    CONFIRM_KEYWORDS = {"确认", "可以", "同意", "执行", "好的", "没问题", "继续", "是的", "ok", "yes", "确认执行", "帮我执行", "开始吧", "开始"}
+
+    REJECT_KEYWORDS = {"拒绝", "取消", "不要", "算了", "放弃", "不行", "no", "取消执行"}
+
+    async def chat_via_graph(
+        self,
+        project_id: str,
+        user_message: str,
+        history: List[Message] = None,
+        novel_context: Dict[str, Any] = None,
+        pending_proposals: List = None,
+    ) -> ChatResponse:
+        """
+        使用 LangGraph Plan-and-Execute 处理用户消息。
+
+        优先检查是否有 pending interrupt 等待确认：
+        - 用户说"确认/可以" → resume_with_approval(True)
+        - 用户说"取消/拒绝" → resume_with_approval(False)
+        - 否则 → 启动新的图执行
+
+        pending_proposals: 会话中保存的 task_proposals，用于 checkpoint 丢失时的后备恢复。
+        """
+        if self._graph is None:
+            logger.warning("[ConversationAgent] 图未注入，回退到手动模式")
+            return await self.chat(project_id, user_message, history, novel_context)
+
+        # 装配上下文
+        if novel_context is None or not novel_context.get("title"):
+            novel_context = await self.assemble_context(project_id)
+
+        config = {"configurable": {"thread_id": project_id}}
+        msg_lower = user_message.strip().lower()
+
+        # ── 检查是否有 pending interrupt（优先 checkpoint，后备 pending_proposals）──
+        has_interrupt = False
+        try:
+            state = await self._graph.aget_state(config)
+            if hasattr(state, 'tasks') and state.tasks:
+                for task in state.tasks:
+                    if hasattr(task, 'interrupts') and task.interrupts:
+                        has_interrupt = True
+                        break
+
+            if has_interrupt:
+                if any(kw in msg_lower for kw in self.CONFIRM_KEYWORDS):
+                    logger.info(f"[ConversationAgent] 检测到确认关键词，恢复图执行")
+                    return await self.resume_with_approval(
+                        project_id=project_id,
+                        approved=True,
+                        novel_context=novel_context,
+                    )
+                if any(kw in msg_lower for kw in self.REJECT_KEYWORDS):
+                    logger.info(f"[ConversationAgent] 检测到拒绝关键词，取消执行")
+                    return await self.resume_with_approval(
+                        project_id=project_id,
+                        approved=False,
+                        novel_context=novel_context,
+                    )
+                pending_plan = state.values.get("plan", [])
+                if pending_plan:
+                    plan_lines = "\n".join(f"{i+1}. {s.get('description', '')}" for i, s in enumerate(pending_plan))
+                    return ChatResponse(
+                        session_id="",
+                        message=Message(
+                            role="agent",
+                            content=f"你有一个待确认的执行计划：\n{plan_lines}\n\n请回复「确认」执行，或「取消」放弃。",
+                        ),
+                        task_proposals=[
+                            TaskProposal(
+                                intent=state.values.get("intent", ""),
+                                title=f"执行 {len(pending_plan)} 步计划",
+                                description="\n".join(s.get("description", "") for s in pending_plan),
+                                params={"plan": pending_plan, "project_id": project_id},
+                            )
+                        ],
+                        novel_context=novel_context,
+                    )
+        except Exception as e:
+            logger.debug(f"[ConversationAgent] 检查 interrupt 状态失败（非致命）: {e}")
+
+        # ── 后备：checkpoint 丢失时从会话 task_proposals 恢复 ──
+        if not has_interrupt:
+            pending = pending_proposals or []
+            active = [p for p in pending if getattr(p, 'status', '') == 'pending']
+            logger.info(f"[ConversationAgent] 后备检查: has_interrupt=False, pending={len(pending)}, active={len(active)}, msg='{msg_lower}'")
+            if active:
+                first_plan = active[0].params.get("plan", []) if hasattr(active[0], 'params') else (
+                    active[0].params.get("plan", []) if isinstance(active[0], dict) else []
+                )
+                if any(kw in msg_lower for kw in self.CONFIRM_KEYWORDS):
+                    logger.info(f"[ConversationAgent] 从会话恢复 {len(active)} 个待确认提案（checkpoint 丢失）")
+                    return await self._execute_proposal_plan(project_id, active[0], novel_context)
+                if any(kw in msg_lower for kw in self.REJECT_KEYWORDS):
+                    for p in active:
+                        if hasattr(p, 'status'):
+                            p.status = "cancelled"
+                    return ChatResponse(
+                        session_id="",
+                        message=Message(role="agent", content="已取消执行。"),
+                        novel_context=novel_context,
+                    )
+                if first_plan:
+                    plan_lines = "\n".join(
+                        f"{i+1}. {s.get('description', '')}" for i, s in enumerate(first_plan)
+                    )
+                    return ChatResponse(
+                        session_id="",
+                        message=Message(
+                            role="agent",
+                            content=f"你有一个待确认的执行计划：\n{plan_lines}\n\n请回复「确认」执行，或「取消」放弃。",
+                        ),
+                        task_proposals=active,
+                        novel_context=novel_context,
+                    )
+
+        # ── 正常图执行（新消息）──
+        logger.info(f"[ConversationAgent] 执行正常图流程，无 pending interrupt/proposals")
+        graph_input = {
+            "project_id": project_id,
+            "user_message": user_message,
+            "messages": [],
+            "novel_context": novel_context,
+        }
+
+        if history:
+            for msg in history[-10:]:
+                role = "assistant" if msg.role == "agent" else msg.role
+                graph_input["messages"].append(
+                    ("user" if role == "user" else "assistant", msg.content[:500])
+                )
+
+        try:
+            # DEBUG: 打印实际 checkpointer 类型
+            try:
+                from langgraph.constants import CONF, CONFIG_KEY_CHECKPOINTER
+                full_cfg = {**config}
+                cp = getattr(self._graph, 'checkpointer', None)
+                logger.warning(f"[DEBUG] graph.checkpointer = {type(cp).__module__}.{type(cp).__name__ if cp else None}")
+            except Exception as debug_e:
+                logger.warning(f"[DEBUG] checkpointer check failed: {debug_e}")
+            result = await self._graph.ainvoke(graph_input, config)
+        except Exception as e:
+            # LangGraph interrupt() 抛出的异常由内部捕获，此处仅处理其他异常
+            from langgraph.errors import GraphInterrupt as _GI
+            if isinstance(e, _GI):
+                logger.info(f"[ConversationAgent] 图在 request_approval 节点暂停，等待用户确认")
+                return await self._build_approval_response(e, result={}, project_id=project_id, novel_context=novel_context, config=config)
+            logger.error(f"[ConversationAgent] 图执行异常: {e}")
+            return ChatResponse(
+                session_id="",
+                message=Message(role="agent", content=f"处理失败：{e}"),
+                novel_context=novel_context,
+            )
+
+        # 检查是否被 interrupt 暂停（Human-in-the-Loop，兼容旧版 LangGraph）
+        if "__interrupt__" in result:
+            return await self._build_approval_response(None, result, project_id=project_id, novel_context=novel_context, config=config)
+
+        # 检查旧版 needs_user_approval（兼容无 interrupt 的图）
+        if result.get("needs_user_approval") and not result.get("user_approved"):
+            plan = result.get("plan", [])
+            intent = result.get("intent", "")
+            return ChatResponse(
+                session_id="",
+                message=Message(
+                    role="agent",
+                    content=f"我规划了 {len(plan)} 个步骤来完成你的请求，需要确认后执行：\n"
+                    + "\n".join(f"{i+1}. {s.get('description', '')}" for i, s in enumerate(plan)),
+                ),
+                task_proposals=[
+                    TaskProposal(
+                        intent=intent,
+                        title=f"执行 {len(plan)} 步计划",
+                        description="\n".join(s.get("description", "") for s in plan),
+                        params={"plan": plan},
+                    )
+                ],
+                novel_context=novel_context,
+            )
+
+        final_response = result.get("final_response", "操作完成。")
+
+        return ChatResponse(
+            session_id="",
+            message=Message(role="agent", content=final_response),
+            novel_context=novel_context,
+        )
+
+    # ── 确认后恢复图执行 ──
+
+    async def _build_approval_response(
+        self,
+        interrupt_exception=None,
+        result: dict = None,
+        project_id: str = "",
+        novel_context: dict = None,
+        config: dict = None,
+    ) -> ChatResponse:
+        """从 GraphInterrupt 异常或图状态中构建确认响应"""
+        plan = []
+        message = "需要确认以下操作"
+        intent = ""
+
+        # 从 GraphInterrupt 异常提取中断数据
+        if interrupt_exception is not None:
+            try:
+                interrupt_data = interrupt_exception.args[0] if interrupt_exception.args else {}
+                if isinstance(interrupt_data, dict):
+                    plan = interrupt_data.get("plan", [])
+                    message = interrupt_data.get("message", message)
+                elif hasattr(interrupt_data, 'value'):
+                    # LangGraph Interrupt 对象
+                    value = interrupt_data.value
+                    if isinstance(value, dict):
+                        plan = value.get("plan", [])
+                        message = value.get("message", message)
+            except Exception:
+                pass
+
+        # 从结果中的 __interrupt__ 提取（兼容旧版 LangGraph）
+        if result:
+            interrupt_list = result.get("__interrupt__", [])
+            if isinstance(interrupt_list, (list, tuple)) and interrupt_list:
+                for item in interrupt_list:
+                    if isinstance(item, dict):
+                        plan = item.get("plan", plan or result.get("plan", []))
+                        message = item.get("message", message)
+                    elif hasattr(item, 'value'):
+                        value = item.value
+                        if isinstance(value, dict):
+                            plan = value.get("plan", plan or [])
+                            message = value.get("message", message)
+            intent = result.get("intent", "")
+            # ainvoke() 返回的 state dict 包含 make_plan_node 设置的 plan
+            if not plan:
+                plan = result.get("plan", [])
+
+        # 终极兜底：从 graph checkpoint state 获取 plan
+        if not plan and config and self._graph:
+            try:
+                state = await self._graph.aget_state(config)
+                plan = state.values.get("plan", [])
+                if not plan:
+                    for task in (state.tasks or []):
+                        if hasattr(task, 'interrupts') and task.interrupts:
+                            for intr in task.interrupts:
+                                v = getattr(intr, 'value', None)
+                                if isinstance(v, dict):
+                                    plan = v.get("plan", plan or [])
+                                    message = v.get("message", message)
+                                    break
+                if not intent:
+                    intent = state.values.get("intent", "")
+            except Exception as e:
+                logger.debug(f"[ConversationAgent] 从 state 获取 plan 失败: {e}")
+
+        # 构建计划摘要
+        plan_lines = []
+        for i, s in enumerate(plan):
+            desc = s.get('description', s.get('tool', ''))
+            plan_lines.append(f"{i+1}. {desc}")
+
+        return ChatResponse(
+            session_id="",
+            message=Message(
+                role="agent",
+                content=f"{message}：\n" + "\n".join(plan_lines) if plan_lines else message,
+            ),
+            task_proposals=[
+                TaskProposal(
+                    intent=intent,
+                    title=f"执行 {len(plan)} 步计划",
+                    description="\n".join(s.get("description", "") for s in plan),
+                    params={"plan": plan, "project_id": project_id},
+                )
+            ] if plan else [],
+            novel_context=novel_context,
+        )
+
+    async def resume_with_approval(
+        self,
+        project_id: str,
+        approved: bool = True,
+        novel_context: Dict[str, Any] = None,
+    ) -> ChatResponse:
+        """用户确认/拒绝后恢复 LangGraph 图执行。
+
+        使用 Command(resume=...) 从 interrupt() 暂停点继续。
+        """
+        if self._graph is None:
+            return ChatResponse(
+                session_id="",
+                message=Message(role="agent", content="系统未就绪。"),
+            )
+
+        from langgraph.types import Command
+
+        config = {"configurable": {"thread_id": project_id}}
+        resume_value = {"approved": approved}
+
+        try:
+            result = await self._graph.ainvoke(
+                Command(resume=resume_value),
+                config,
+            )
+        except Exception as e:
+            logger.error(f"[ConversationAgent] 恢复执行失败: {e}")
+            return ChatResponse(
+                session_id="",
+                message=Message(role="agent", content=f"执行失败：{e}"),
+                novel_context=novel_context,
+            )
+
+        return ChatResponse(
+            session_id="",
+            message=Message(
+                role="agent",
+                content=result.get("final_response", "执行完成。"),
+            ),
+            novel_context=novel_context,
+        )
+
+    async def resume_with_approval_stream(
+        self,
+        project_id: str,
+        approved: bool = True,
+    ) -> AsyncIterator[Dict[str, Any]]:
+        """SSE 流式恢复图执行，逐步 yield step_start / step_done / result 事件。
+
+        调用方包裹在 StreamingResponse 里发送给前端。
+        """
+        if self._graph is None:
+            yield {"type": "error", "data": {"message": "系统未就绪。"}}
+            return
+
+        from langgraph.types import Command
+
+        config = {"configurable": {"thread_id": project_id}}
+        resume_value = {"approved": approved}
+
+        final_response = ""
+        try:
+            async for event in self._graph.astream(
+                Command(resume=resume_value),
+                config,
+                stream_mode="updates",
+            ):
+                node_name = list(event.keys())[0] if event else ""
+                node_data = event.get(node_name, {})
+
+                if node_name == "execute_step":
+                    current = node_data.get("current_step", 0)
+                    plan = node_data.get("plan", [])
+                    if current > 0 and plan:
+                        step = plan[current - 1]
+                        yield {
+                            "type": "step_done",
+                            "data": {
+                                "step": step.get("step"),
+                                "tool": step.get("tool"),
+                                "description": step.get("description"),
+                                "status": step.get("status"),
+                                "result": str(step.get("result", ""))[:300],
+                            },
+                        }
+                    if current < len(plan):
+                        next_step = plan[current]
+                        yield {
+                            "type": "step_start",
+                            "data": {
+                                "step": next_step.get("step"),
+                                "tool": next_step.get("tool"),
+                                "description": next_step.get("description"),
+                            },
+                        }
+
+                elif node_name in ("aggregate_response", "chat_reply"):
+                    final_response = node_data.get("final_response", "")
+
+        except Exception as e:
+            logger.error(f"[ConversationAgent] 流式恢复失败: {e}")
+            yield {"type": "error", "data": {"message": f"执行失败：{e}"}}
+            return
+
+        yield {
+            "type": "result",
+            "data": {"content": final_response or "执行完成。"},
+        }
+
+    async def _execute_proposal_plan(
+        self,
+        project_id: str,
+        proposal,  # TaskProposal
+        novel_context: Dict[str, Any] = None,
+    ) -> ChatResponse:
+        """直接执行 task_proposal 中的 plan（checkpoint 丢失时的后备路径）。
+
+        不依赖 LangGraph checkpoint，直接用 ReActExecutor 逐步骤执行。
+        """
+        from app.core.react_executor import get_react_executor
+
+        executor = get_react_executor()
+        if not executor:
+            return ChatResponse(
+                session_id="",
+                message=Message(role="agent", content="执行器未就绪，请稍后重试。"),
+                novel_context=novel_context,
+            )
+
+        # 提取 plan
+        params = getattr(proposal, 'params', {}) or {}
+        if isinstance(proposal, dict):
+            params = proposal.get('params', {})
+        plan = params.get("plan", [])
+
+        if not plan:
+            return ChatResponse(
+                session_id="",
+                message=Message(role="agent", content="计划为空，无法执行。"),
+                novel_context=novel_context,
+            )
+
+        # 标记提案状态
+        if hasattr(proposal, 'status'):
+            proposal.status = "executing"
+
+        # 逐步骤执行
+        results = []
+        try:
+            for i, step in enumerate(plan):
+                logger.info(f"[ConversationAgent] 直接执行 Step {i+1}/{len(plan)}: {step.get('description', '')}")
+                result = await executor.execute_step(
+                    project_id=project_id,
+                    step=step,
+                    plan_context="",
+                )
+                step["status"] = result.get("status", "error")
+                step["result"] = result.get("result", "")
+                results.append(result)
+
+            if hasattr(proposal, 'status'):
+                proposal.status = "executed"
+
+            # 构建汇总消息
+            completed = sum(1 for r in results if r.get("status") == "completed")
+            failed = sum(1 for r in results if r.get("status") == "error")
+            summary = f"执行完成：{completed}/{len(plan)} 步骤成功"
+            if failed:
+                summary += f"，{failed} 步失败"
+
+            details = "\n".join(
+                f"{i+1}. [{s.get('status', '?')}] {s.get('tool', '')}: {str(s.get('result', ''))[:200]}"
+                for i, s in enumerate(plan)
+            )
+            content = f"{summary}\n\n{details}"
+
+            return ChatResponse(
+                session_id="",
+                message=Message(role="agent", content=content),
+                novel_context=novel_context,
+            )
+        except Exception as e:
+            logger.error(f"[ConversationAgent] 直接执行失败: {e}")
+            if hasattr(proposal, 'status'):
+                proposal.status = "failed"
+            return ChatResponse(
+                session_id="",
+                message=Message(role="agent", content=f"执行失败：{e}"),
+                novel_context=novel_context,
+            )
+
+    # ── 意图翻译 ──
+
+    async def translate_intent(self, fuzzy_message: str, project_id: str) -> Dict[str, Any]:
+        """将模糊创作意图翻译为精确写作参数"""
+        novel_context = await self.assemble_context(project_id)
+
+        prompt = f"""你是故事创作意图翻译器。将用户的模糊表达翻译为精确的写作指令。
+
+## 小说信息
+- 书名：{novel_context.get('title', '未知')}
+- 题材：{novel_context.get('genre', '未知')}
+
+## 用户模糊表达
+「{fuzzy_message}」
+
+## 翻译要求
+分析用户的真实意图，输出以下结构：
+1. 核心诉求：用户真正想要什么
+2. 写作模式：适合的叙事模式（爽文/虐文/悬疑/温情等）
+3. 节奏建议：推荐的情绪节奏（Quest导向/Fire系/Constellation系）
+4. 关键场景：建议出现的场景类型
+5. 角色焦点：应该重点塑造的角色
+6. 章末钩子：建议的钩子类型（悬念/选择/反转/情感）
+7. 禁忌事项：应该避免的内容
+
+返回 JSON 格式。"""
+
+        try:
+            response = await self.llm_client.chat(
+                messages=[
+                    {"role": "system", "content": "你是创作意图翻译器，只返回JSON。"},
+                    {"role": "user", "content": prompt},
+                ],
+                temperature=0.5,
+                max_tokens=800,
+            )
+            return self._parse_json(response)
+        except Exception as e:
+            logger.error(f"意图翻译失败: {e}")
+            return {"error": str(e), "core_intent": fuzzy_message}
+
+    # ── 任务执行 ──
+
+    async def execute_task(
+        self,
+        project_id: str,
+        task: TaskProposal,
+    ) -> Dict[str, Any]:
+        """执行已确认的任务"""
+        logger.info(f"执行任务: {task.intent} - {task.title}")
+
+        try:
+            if task.intent == "request_generation":
+                if self._graph and "chapter_number" in task.params:
+                    return {
+                        "status": "pending",
+                        "message": "请通过对话 Agent 的 Plan-and-Execute 流程执行生成任务",
+                        "hint": "发送「生成第{}章」让 AI 规划并执行".format(task.params["chapter_number"]),
+                    }
+                return {"status": "error", "message": "缺少 chapter_number 参数或图未就绪"}
+
+            elif task.intent == "request_analysis":
+                chapter_number = task.params.get("chapter_number")
+                if not chapter_number:
+                    return {"status": "error", "message": "缺少 chapter_number 参数"}
+                return {
+                    "status": "pending",
+                    "message": "请通过对话 Agent 的 Plan-and-Execute 流程执行审查任务",
+                    "hint": "发送「审查第{}章」让 AI 规划并执行".format(chapter_number),
+                }
+
+            elif task.intent == "modify_setting":
+                setting_type = task.params.get("setting_type", "")
+                new_value = task.params.get("new_value", "")
+                if not setting_type:
+                    return {"status": "error", "message": "缺少 setting_type 参数"}
+
+                result = await self._modify_project_setting(project_id, setting_type, new_value, task.params)
+                return result
+
+            return {"status": "unknown", "message": f"未知任务类型: {task.intent}"}
+
+        except Exception as e:
+            logger.error(f"任务执行失败: {e}")
+            return {"status": "error", "message": str(e)}
+
+    async def _load_chapter_content(self, project_id: str, chapter_number: int) -> str:
+        """从数据库/文件加载章节内容"""
+        try:
+            if self.db:
+                from app.db.models import Chapter as ChapterModel
+                from pathlib import Path
+                with self.db.get_session() as session:
+                    chapter = session.query(ChapterModel).filter_by(
+                        project_id=project_id, chapter_number=chapter_number
+                    ).first()
+                    if chapter and chapter.file_path:
+                        file_path = Path(chapter.file_path)
+                        if file_path.exists():
+                            return file_path.read_text(encoding="utf-8")
+        except Exception as e:
+            logger.warning(f"加载章节内容失败: {e}")
+        return ""
+
+    async def _modify_project_setting(
+        self, project_id: str, setting_type: str, new_value: str, params: dict
+    ) -> Dict[str, Any]:
+        """修改项目设定"""
+        valid_settings = {
+            "genre", "world_setting", "tone", "target_audience",
+            "core_conflict", "logline", "title",
+        }
+        if setting_type not in valid_settings:
+            return {"status": "error", "message": f"不支持的设定类型: {setting_type}，支持: {', '.join(valid_settings)}"}
+
+        try:
+            if self.db:
+                from app.db.models import Project as ProjectModel
+                with self.db.get_session() as session:
+                    project = session.query(ProjectModel).filter_by(project_id=project_id).first()
+                    if not project:
+                        return {"status": "error", "message": f"项目不存在: {project_id}"}
+
+                    config = project.config or {}
+                    if setting_type == "title":
+                        project.title = new_value
+                    elif setting_type in ("genre", "world_setting", "tone", "target_audience", "core_conflict"):
+                        config[setting_type] = new_value
+                    elif setting_type == "logline":
+                        project.description = new_value
+
+                    project.config = config
+                    session.commit()
+                    logger.info(f"项目设定已更新: {setting_type} = {new_value[:50]}...")
+                    return {
+                        "status": "executed",
+                        "message": f"已更新 {setting_type}",
+                        "setting_type": setting_type,
+                        "new_value": new_value[:200],
+                    }
+
+            return {"status": "error", "message": "数据库不可用"}
+        except Exception as e:
+            logger.error(f"修改设定失败: {e}")
+            return {"status": "error", "message": str(e)}
+
+    # ── 辅助方法 ──
+
+    def _extract_task_proposals(self, text: str) -> List[TaskProposal]:
+        """从回复中提取任务提案 JSON"""
+        proposals = []
+        # 匹配 ```json ... ``` 或裸 JSON 对象
+        pattern = r'```(?:json)?\s*(\{[\s\S]*?"task_type"[\s\S]*?\})\s*```'
+        matches = re.findall(pattern, text)
+
+        for match in matches:
+            try:
+                data = json.loads(match)
+                proposal = TaskProposal(
+                    intent=data.get("task_type", "request_generation"),
+                    title=data.get("title", "任务提案"),
+                    description=data.get("description", ""),
+                    params=data.get("params", {}),
+                )
+                proposals.append(proposal)
+            except json.JSONDecodeError:
+                pass
+
+        return proposals
+
+    def _clean_response(self, text: str) -> str:
+        """清理回复中的 JSON 块和指令"""
+        # 移除 JSON 代码块
+        text = re.sub(r'```json\s*\{[\s\S]*?\}\s*```', '', text)
+        text = re.sub(r'```\s*\{[\s\S]*?"task_type"[\s\S]*?\}\s*```', '', text)
+        return text.strip()
+
+    def _parse_json(self, text: str) -> dict:
+        """从文本中提取 JSON"""
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError:
+            pass
+        # 尝试提取 JSON 块
+        match = re.search(r'\{[\s\S]*\}', text)
+        if match:
+            try:
+                return json.loads(match.group())
+            except json.JSONDecodeError:
+                pass
+        return {}
+
+    def get_permission(self, intent: str) -> str:
+        """获取意图对应的权限"""
+        return self.INTENT_DEFINITIONS.get(intent, {}).get("permission", "confirm")

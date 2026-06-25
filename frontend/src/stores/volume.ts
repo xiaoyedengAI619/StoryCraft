@@ -83,7 +83,11 @@ export const useVolumeStore = defineStore('volume', () => {
     }
   }
 
-  async function saveBeatSheet(projectId: string, volumeId: string, data: { beats: any[] }) {
+  async function saveBeatSheet(projectId: string, volumeId: string, data: {
+    core_conflict?: string; climax?: string; promise?: any;
+    catalyst?: any; crisis_chain?: any[]; mid_reversal?: any;
+    lowest_point?: any; payoff?: any;
+  }) {
     try {
       const res = await volumeApi.saveBeatSheet(projectId, volumeId, data)
       beatSheet.value = (res as any).data || res
@@ -102,7 +106,7 @@ export const useVolumeStore = defineStore('volume', () => {
     }
   }
 
-  async function saveTimeline(projectId: string, volumeId: string, data: { entries: any[] }) {
+  async function saveTimeline(projectId: string, volumeId: string, data: { timeline: any[] }) {
     try {
       const res = await volumeApi.saveTimeline(projectId, volumeId, data)
       timeline.value = (res as any).data || res

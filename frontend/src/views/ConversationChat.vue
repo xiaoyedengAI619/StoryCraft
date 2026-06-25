@@ -20,7 +20,8 @@
             <div class="message-role-label">
               {{ msg.role === 'user' ? '你' : msg.role === 'assistant' ? 'AI 顾问' : '系统' }}
             </div>
-            <div class="message-text">{{ msg.content }}</div>
+            <MarkdownRenderer v-if="msg.role === 'assistant' || msg.role === 'agent'" :content="msg.content" />
+            <div v-else class="message-text">{{ msg.content }}</div>
             <div class="message-time">{{ formatTime(msg.timestamp) }}</div>
           </div>
         </div>
@@ -112,6 +113,7 @@ import { ArrowLeft, Check, Promotion } from '@element-plus/icons-vue'
 import { useConversationStore } from '@/stores/conversation'
 import LoadingOverlay from '@/components/common/LoadingOverlay.vue'
 import EmptyState from '@/components/common/EmptyState.vue'
+import MarkdownRenderer from '@/components/writing/MarkdownRenderer.vue'
 import type { TaskProposal } from '@/types'
 
 const route = useRoute()

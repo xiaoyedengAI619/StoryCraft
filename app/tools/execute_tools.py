@@ -1,0 +1,870 @@
+"""
+执行工具（11 个，Level 2 — confirm）
+
+包装所有管线 Agent 为 @tool：
+- assemble_writing_context → ContextAgent.generate_writing_brief
+- generate_chapter_content → LLM 章节生成
+- save_chapter → ChapterGenerator
+- extract_entities → DataAgent.process_chapter
+- analyze_relationships → RelationshipAgent.process_chapter
+- review_chapter_quality → QualityAgent.analyze
+- review_genre_compliance → GenreAgent.analyze
+- generate_overall_outline → OutlineGenerator
+- generate_volume_structure → VolumeManager
+- generate_chapter_outline → 动态章纲生成
+- create_project → ProjectManager
+"""
+
+from typing import Any
+from pydantic import BaseModel, Field
+from langchain_core.tools import tool
+from loguru import logger
+
+from .registry import register_tool, TOOL_DEPENDENCIES
+from .query_tools import _svc
+
+
+def _services() -> dict[str, Any]:
+    return _svc()
+
+
+# ══════════════════════════════════════════════
+# Level 2: 执行工具（11 个）
+# ══════════════════════════════════════════════
+
+
+class CreateProjectArgs(BaseModel):
+    title: str = Field(description="项目标题")
+    genre: str = Field(default="玄幻", description="题材类型")
+    description: str = Field(default="", description="项目描述")
+    chapter_count: int = Field(default=100, description="目标章节数")
+
+
+@tool(args_schema=CreateProjectArgs)
+async def create_project(
+    title: str,
+    genre: str = "玄幻",
+    description: str = "",
+    chapter_count: int = 100,
+) -> str:
+    """创建新项目，填写基本信息和配置。
+
+    使用场景：
+    - 用户说"创建一部玄幻小说"
+    - 开始一个新写作项目
+
+    参数:
+        title: 小说标题
+        genre: 题材类型（默认玄幻）
+        description: 项目描述
+        chapter_count: 目标章节数
+    """
+    services = _services()
+    pm = services.get("project_manager")
+
+    if not pm:
+        return "错误：project_manager 未注入"
+
+    try:
+        from app.pydantic_models.project import ProjectCreateRequest, ProjectConfig
+
+        config = ProjectConfig(
+            genre=genre,
+            plot_tags=[],
+            emotion_tags=[],
+            time_setting="古代",
+            max_tokens=4000,
+            temperature=0.8,
+        )
+        request = ProjectCreateRequest(
+            title=title,
+            description=description or f"一部{genre}题材小说",
+            config=config,
+        )
+        # create_project 需要 user_id，设为 "default"
+        project = await pm.create_project("default", request)
+        return f"项目已创建：{project.project_id}\n标题：{title}\n题材：{genre}"
+
+    except Exception as e:
+        logger.error(f"创建项目失败: {e}")
+        return f"创建失败: {e}"
+
+
+@tool
+async def assemble_writing_context(
+    project_id: str,
+    chapter_number: int,
+) -> str:
+    """收集上下文，生成创作任务书（9 节）。
+
+    必须在 generate_chapter_content 之前调用。
+
+    参数:
+        project_id: 项目ID
+        chapter_number: 章节编号
+    """
+    services = _services()
+    context_agent = services.get("context_agent")
+
+    if not context_agent:
+        return "错误：context_agent 未注入"
+
+    try:
+        brief = await context_agent.generate_writing_brief(project_id, chapter_number)
+        task_brief = brief.get("task_brief", {})
+        return (
+            f"创作任务书（第 {chapter_number} 章）：\n"
+            f"核心任务：{task_brief.get('core_mission', 'N/A')}\n"
+            f"出场角色：{task_brief.get('characters', 'N/A')}\n"
+            f"场景约束：{task_brief.get('scene_constraints', 'N/A')}\n"
+            f"字数预算：{task_brief.get('word_budget', 'N/A')}"
+        )
+    except Exception as e:
+        logger.error(f"生成写作上下文失败: {e}")
+        return f"生成失败: {e}"
+
+
+class GenerateChapterArgs(BaseModel):
+    project_id: str = Field(description="项目ID")
+    chapter_number: int = Field(description="章节编号")
+    instruction: str = Field(default="", description="用户特殊指示")
+    genre: str = Field(default="玄幻", description="题材类型")
+
+
+@tool(args_schema=GenerateChapterArgs)
+async def generate_chapter_content(
+    project_id: str,
+    chapter_number: int,
+    instruction: str = "",
+    genre: str = "玄幻",
+) -> str:
+    """调用 LLM 生成章节正文。
+
+    **必须先完成前置步骤：**
+    1. 确认章纲存在（无章纲则先生成章纲）
+    2. 查询前文章节、角色、世界观设定（用 query_* / get_* 工具）
+    3. 再调用本工具
+
+    本工具内部会自动读取章纲、审查反馈、用户指令并注入 prompt。
+
+    参数:
+        project_id: 项目ID
+        chapter_number: 章节编号
+        instruction: 用户特殊指示（包含用户对本章的具体要求）
+        genre: 题材类型
+    """
+    services = _services()
+    chapter_gen = services.get("chapter_generator")
+    db = services.get("db")
+
+    if not chapter_gen:
+        return "错误：chapter_generator 未注入"
+
+    try:
+        # 读取章纲和审查反馈，通过增强 prompt 生成
+        from app.api.chapter_stream_routes import _build_generation_prompt
+
+        brief = await chapter_gen.context_agent.generate_writing_brief(project_id, chapter_number) if chapter_gen.context_agent else {}
+
+        # 收集增强上下文
+        chapter_outline = ""
+        review_feedback = ""
+        word_budget = 0
+
+        if db:
+            from app.db.models import Chapter as ChModel, ReviewMetric
+            from sqlalchemy import and_
+            with db.get_session() as s:
+                ch = s.query(ChModel).filter_by(
+                    project_id=project_id, chapter_number=chapter_number
+                ).first()
+                if ch and ch.chapter_outline:
+                    chapter_outline = str(ch.chapter_outline)
+                if chapter_number > 1:
+                    prev = s.query(ReviewMetric).join(
+                        ChModel, ReviewMetric.chapter_id == ChModel.chapter_id
+                    ).filter(and_(
+                        ChModel.project_id == project_id,
+                        ChModel.chapter_number == chapter_number - 1,
+                    )).first()
+                    if prev:
+                        scores = [v for v in [
+                            prev.consistency_score, prev.ooc_score, prev.pacing_score
+                        ] if v is not None]
+                        avg = sum(scores) / len(scores) if scores else 100
+                        if avg < 60:
+                            issues = prev.issues or []
+                            if isinstance(issues, str):
+                                issues = [issues]
+                            # 展平 issues
+                            flat_issues = []
+                            for item in (issues or [])[:3]:
+                                if isinstance(item, str):
+                                    flat_issues.append(item)
+                                elif isinstance(item, dict):
+                                    flat_issues.append(item.get('description', item.get('summary', str(item))))
+                                else:
+                                    flat_issues.append(str(item))
+                            review_feedback = f"上一章评分 {avg:.0f}/100。问题：{'；'.join(flat_issues) or '质量不达标'}"
+                s.expunge_all()
+
+        # 字数预算
+        wc = services.get("word_count_controller")
+        if wc:
+            try:
+                outline_info = brief.get("task_brief", {}).get("core_mission", {}) if brief else {}
+                result = await wc.estimate_word_count(outline_info, chapter_number)
+                word_budget = result.get("estimated", 0) if isinstance(result, dict) else 0
+            except Exception:
+                pass
+
+        # 用增强 prompt 生成
+        prompt = _build_generation_prompt(
+            brief or {"formatted_output": f"第{chapter_number}章创作任务书"},
+            chapter_outline=chapter_outline,
+            user_instruction=instruction,
+            word_budget=word_budget,
+            review_feedback=review_feedback,
+        )
+
+        llm = services.get("llm_client") or services.get("llm_adapter")
+        if llm and hasattr(llm, 'lc_model'):
+            response = await llm.lc_model.ainvoke(prompt)
+            content = response.content
+        elif llm and hasattr(llm, 'generate'):
+            content = await llm.generate(prompt)
+        else:
+            return "错误：无可用 LLM 客户端"
+
+        # 统一的保存入口
+        await chapter_gen.upsert_chapter(
+            project_id=project_id,
+            chapter_number=chapter_number,
+            title=brief.get("task_brief", {}).get("core_mission", {}).get("goal", f"第{chapter_number}章")[:50] if brief else f"第{chapter_number}章",
+            content=content,
+        )
+
+        return f"第{chapter_number}章生成完成（{len(content)} 字）"
+    except Exception as e:
+        logger.error(f"生成章节失败: {e}")
+        return f"生成失败: {e}"
+
+
+class SaveChapterArgs(BaseModel):
+    project_id: str = Field(description="项目ID")
+    chapter_number: int = Field(description="章节编号")
+    title: str = Field(default="", description="章节标题")
+    content: str = Field(description="章节正文内容")
+
+
+@tool(args_schema=SaveChapterArgs)
+async def save_chapter(
+    project_id: str,
+    chapter_number: int,
+    title: str = "",
+    content: str = "",
+) -> str:
+    """保存章节到数据库和文件系统。
+
+    参数:
+        project_id: 项目ID
+        chapter_number: 章节编号
+        title: 章节标题
+        content: 章节正文内容
+    """
+    if not content:
+        return "错误：章节内容为空"
+
+    services = _services()
+    chapter_gen = services.get("chapter_generator")
+
+    try:
+        if chapter_gen:
+            chapter_id = await chapter_gen.upsert_chapter(
+                project_id=project_id,
+                chapter_number=chapter_number,
+                title=title or f"第{chapter_number}章",
+                content=content,
+            )
+            return f"第 {chapter_number} 章已保存（chapter_id: {chapter_id}）"
+        else:
+            # 直接写文件作为 fallback
+            from pathlib import Path
+            chapter_path = Path(f"data/projects/{project_id}/chapters/chapter_{chapter_number:04d}.md")
+            chapter_path.parent.mkdir(parents=True, exist_ok=True)
+            chapter_path.write_text(content, encoding="utf-8")
+            return f"第 {chapter_number} 章已保存到 {chapter_path}"
+    except Exception as e:
+        logger.error(f"保存章节失败: {e}")
+        return f"保存失败: {e}"
+
+
+@tool
+async def extract_entities(
+    project_id: str,
+    chapter_number: int,
+    chapter_content: str,
+) -> str:
+    """从章节中提取实体、关系变更、伏笔、状态变化。
+
+    必须在 save_chapter 之后调用。
+
+    参数:
+        project_id: 项目ID
+        chapter_number: 章节编号
+        chapter_content: 章节正文内容
+    """
+    services = _services()
+    data_agent = services.get("data_agent")
+
+    if not data_agent:
+        return "错误：data_agent 未注入"
+
+    try:
+        result = await data_agent.process_chapter(
+            project_id=project_id,
+            chapter_number=chapter_number,
+            chapter_content=chapter_content,
+        )
+        return (
+            f"实体提取完成：\n"
+            f"  新实体: {result.get('entities_count', 0)} 个\n"
+            f"  伏笔种植: {result.get('foreshadowing_planted', 0)}\n"
+            f"  伏笔回收: {result.get('foreshadowing_resolved', 0)}\n"
+            f"  Strand: {result.get('strand', 'N/A')}"
+        )
+    except Exception as e:
+        logger.error(f"提取实体失败: {e}")
+        return f"提取失败: {e}"
+
+
+@tool
+async def analyze_relationships(
+    project_id: str,
+    chapter_number: int,
+    chapter_content: str,
+) -> str:
+    """分析角色互动，更新关系图。
+
+    必须在 extract_entities 之后调用。
+
+    参数:
+        project_id: 项目ID
+        chapter_number: 章节编号
+        chapter_content: 章节正文内容
+    """
+    services = _services()
+    relationship_agent = services.get("relationship_agent")
+
+    if not relationship_agent:
+        return "错误：relationship_agent 未注入"
+
+    try:
+        result = await relationship_agent.process_chapter(
+            project_id=project_id,
+            chapter_id=f"{project_id}_ch{chapter_number}",
+            chapter_number=chapter_number,
+            chapter_content=chapter_content,
+        )
+        interactions = result.get("interactions", [])
+        updated = result.get("updated", 0)
+        return f"关系分析完成：更新 {updated} 条关系，发现 {len(interactions)} 次互动"
+    except Exception as e:
+        logger.error(f"分析关系失败: {e}")
+        return f"分析失败: {e}"
+
+
+@tool
+async def review_chapter_quality(
+    project_id: str,
+    chapter_number: int,
+    chapter_content: str,
+) -> str:
+    """对章节进行六维质量审查：爽点、一致性、节奏、OOC、连续性、追读力。
+
+    评分 <60 时建议重写。
+
+    参数:
+        project_id: 项目ID
+        chapter_number: 章节编号
+        chapter_content: 章节正文内容
+    """
+    services = _services()
+    quality_agent = services.get("quality_agent")
+
+    if not quality_agent:
+        return "错误：quality_agent 未注入"
+
+    try:
+        result = await quality_agent.analyze(
+            chapter_content=chapter_content,
+            chapter_number=chapter_number,
+        )
+        scores = result.get("dimension_scores", {})
+        return (
+            f"质量审查结果（第 {chapter_number} 章）：\n"
+            f"  总分: {result.get('total_score', 0):.0f}/100\n"
+            f"  爽点: {scores.get('high_point', 0):.0f} | 一致性: {scores.get('consistency', 0):.0f}\n"
+            f"  节奏: {scores.get('pacing', 0):.0f} | OOC: {scores.get('ooc', 0):.0f}\n"
+            f"  连续性: {scores.get('continuity', 0):.0f} | 追读力: {scores.get('reader_pull', 0):.0f}\n"
+            f"  问题: {result.get('key_issues', [])}\n"
+            f"  建议: {result.get('suggestions', [])}"
+        )
+    except Exception as e:
+        logger.error(f"质量审查失败: {e}")
+        return f"审查失败: {e}"
+
+
+@tool
+async def review_genre_compliance(
+    project_id: str,
+    chapter_number: int,
+    chapter_content: str,
+    genre: str = "",
+) -> str:
+    """题材专项审查：检查章节是否符合题材惯例。
+
+    参数:
+        project_id: 项目ID
+        chapter_number: 章节编号
+        chapter_content: 章节正文内容
+        genre: 题材类型
+    """
+    services = _services()
+    genre_agent = services.get("genre_agent")
+
+    if not genre_agent:
+        return "错误：genre_agent 未注入"
+
+    try:
+        result = await genre_agent.analyze(
+            chapter_content=chapter_content,
+            genre=genre,
+            chapter_number=chapter_number,
+        )
+        if result is None:
+            return f"题材审查跳过（未指定题材或无模板）"
+        return (
+            f"题材审查（{genre}）：\n"
+            f"  评分: {result.get('genre_score', 0):.0f}/100\n"
+            f"  通过: {result.get('pass', False)}\n"
+            f"  摘要: {result.get('summary', 'N/A')}"
+        )
+    except Exception as e:
+        logger.error(f"题材审查失败: {e}")
+        return f"审查失败: {e}"
+
+
+@tool
+async def generate_overall_outline(
+    project_id: str,
+) -> str:
+    """生成总纲和世界观设定。
+
+    必须在 create_project 之后，generate_volume_structure 之前调用。
+
+    参数:
+        project_id: 项目ID
+    """
+    services = _services()
+    overall_gen = services.get("overall_outline_generator")
+    pm = services.get("project_manager")
+
+    if not pm:
+        return "错误：project_manager 未注入"
+
+    try:
+        from app.pydantic_models.project import ProjectConfig
+        project = await pm.get_project(project_id)
+        if not project:
+            return f"项目不存在: {project_id}"
+
+        config = ProjectConfig(**project.config) if isinstance(project.config, dict) else project.config
+
+        if overall_gen:
+            result = await overall_gen.generate(
+                project_id, config,
+                project_title=project.title,
+                project_desc=project.description or "",
+            )
+        else:
+            return "错误：overall_outline_generator 未注入"
+
+        return (
+            f"总纲已生成：\n"
+            f"  标题: {result.get('title', 'N/A')}\n"
+            f"  主题: {result.get('theme', 'N/A')}\n"
+            f"  核心冲突: {result.get('core_conflict', 'N/A')}\n"
+            f"  大纲ID: {result.get('outline_id', 'N/A')}"
+        )
+    except Exception as e:
+        logger.error(f"生成总纲失败: {e}")
+        return f"生成失败: {e}"
+
+
+class GenerateVolumeArgs(BaseModel):
+    project_id: str = Field(description="项目ID")
+    target_chapters: int = Field(default=100, description="目标章节数")
+
+
+@tool(args_schema=GenerateVolumeArgs)
+async def generate_volume_structure(
+    project_id: str,
+    target_chapters: int = 100,
+) -> str:
+    """设计分卷结构。
+
+    必须在 generate_overall_outline 之后调用。
+
+    参数:
+        project_id: 项目ID
+        target_chapters: 目标章节总数
+    """
+    services = _services()
+    vol_gen = services.get("volume_structure_generator")
+    volume_mgr = services.get("volume_manager")
+    pm = services.get("project_manager")
+
+    if not volume_mgr:
+        return "错误：volume_manager 未注入"
+
+    try:
+        if vol_gen:
+            overall = {"title": "未知", "theme": "", "story_arc": {}}
+
+            result = await vol_gen.generate(project_id, overall, target_chapters)
+            vols = result.get("volumes", [])
+            vol_lines = []
+            for v in vols:
+                tn = v.get("title", "")
+                s = v.get("chapter_start", 0)
+                e = v.get("chapter_end", 0)
+                vol_lines.append(f"  {tn}: 第{s}-{e}章")
+            return f"分卷结构已生成（{len(vols)} 卷）：\n" + "\n".join(vol_lines)
+        else:
+            # 回退：纯算术分卷
+            vol_size = min(15, max(8, target_chapters // 8))
+            vol_count = max(1, target_chapters // vol_size)
+            created = []
+            for i in range(vol_count):
+                start = i * vol_size + 1
+                end = min((i + 1) * vol_size, target_chapters)
+                await volume_mgr.create_volume(
+                    project_id=project_id,
+                    volume_number=i + 1,
+                    title=f"第{i+1}卷",
+                    chapter_start=start,
+                    chapter_end=end,
+                )
+                created.append(f"  卷{i+1}: 第{start}-{end}章")
+            return f"分卷结构已生成（{vol_count} 卷）：\n" + "\n".join(created)
+    except Exception as e:
+        logger.error(f"生成分卷失败: {e}")
+        return f"生成失败: {e}"
+
+
+@tool
+async def generate_chapter_outline(
+    project_id: str,
+    chapter_number: int,
+) -> str:
+    """写作前动态生成单章章纲，并自动保存到数据库。
+
+    调用后会自动将章纲存入 chapters.chapter_outline 字段，
+    后续 generate_chapter_content 会读取该章纲注入生成 prompt。
+
+    参数:
+        project_id: 项目ID
+        chapter_number: 章节编号
+    """
+    services = _services()
+    outline_gen = services.get("chapter_outline_generator")
+    db = services.get("db")
+
+    try:
+        if not outline_gen:
+            return "错误：chapter_outline_generator 未注入"
+
+        result = await outline_gen.generate(
+            project_id=project_id,
+            chapter_number=chapter_number,
+            volume_structure={"volumes": []},
+        )
+
+        # 自动保存章纲到数据库
+        saved = False
+        if db and outline_gen and hasattr(outline_gen, 'save_chapter_outline'):
+            try:
+                saved = await outline_gen.save_chapter_outline(project_id, chapter_number, result)
+            except Exception:
+                pass
+
+        return (
+            f"章纲（第 {chapter_number} 章）{' ✅ 已保存' if saved else ' ⚠️ 未保存'}：\n"
+            f"  目标: {result.get('goal', 'N/A')}\n"
+            f"  冲突: {result.get('conflict', 'N/A')}\n"
+            f"  场景: {result.get('key_scenes', [])}\n"
+            f"  POV: {result.get('pov_character', 'N/A')}\n"
+            f"  字数: {result.get('word_budget', 0)}\n"
+            f"  节奏: {result.get('pacing_label', 'quest')}"
+        )
+    except Exception as e:
+        logger.error(f"获取章纲失败: {e}")
+        return f"获取失败: {e}"
+
+
+class UpdateOutlineArgs(BaseModel):
+    project_id: str = Field(description="项目ID")
+    user_request: str = Field(description="用户要求修改的内容，如'把主题改成成长与牺牲'")
+
+
+@tool(args_schema=UpdateOutlineArgs)
+async def update_outline(
+    project_id: str,
+    user_request: str,
+) -> str:
+    """修改已生成的总纲：主题、核心冲突、故事弧线、世界观设定（力量体系、阵营、地理等）。
+
+    使用场景：
+    - 用户说"把主题改成成长与牺牲"
+    - 修改核心冲突
+    - 修改世界观设定（力量体系、阵营、地理）
+    - 调整故事弧线、人物设定
+
+    参数:
+        project_id: 项目ID
+        user_request: 用户要求修改的内容，工具会用 LLM 读取当前大纲后智能修改
+    """
+    services = _services()
+    db = services.get("db")
+
+    if not db:
+        return "错误：数据库未注入"
+
+    try:
+        from app.db.models import Outline as DBOutline
+        with db.get_session() as session:
+            outline = (
+                session.query(DBOutline)
+                .filter_by(project_id=project_id)
+                .order_by(DBOutline.created_at.desc())
+                .first()
+            )
+            if not outline:
+                return f"项目 {project_id} 还没有总纲，请先生成"
+
+            # 读取当前大纲数据
+            current = {
+                "title": outline.title or "",
+                "theme": outline.theme or "",
+                "core_conflict": outline.core_conflict or "",
+                "sections": outline.sections or [],
+            }
+
+        # 使用 LLM 智能修改大纲 JSON
+        from app.tools.query_tools import _svc as _get_services
+        svc = _get_services()
+        llm_client = svc.get("llm_client")
+        if not llm_client:
+            return "错误：LLM 客户端未注入"
+
+        from app.llm.llm_client import LLMClient
+        if not isinstance(llm_client, LLMClient):
+            llm_client = llm_client  # 兼容不同注入方式
+
+        import json as _json
+
+        prompt = f"""你是一个小说创作助手。根据用户的要求修改以下大纲 JSON。
+
+当前大纲：
+{_json.dumps(current, ensure_ascii=False, indent=2)}
+
+用户要求：{user_request}
+
+请返回修改后的完整大纲 JSON，保持相同的格式结构。
+只返回 JSON，不要其他说明文字。如果用户要求修改的字段不存在，在 sections 中合适的位置添加。
+"""
+
+        messages = [
+            {"role": "system", "content": "你是一个专业的小说创作助手，擅长修改大纲。返回纯 JSON。保持与原结构一致。"},
+            {"role": "user", "content": prompt},
+        ]
+
+        if hasattr(llm_client, 'lc_model'):
+            # LangChain 方式
+            response = await llm_client.lc_model.ainvoke(messages)
+            result_text = response.content
+        elif hasattr(llm_client, 'generate'):
+            response = await llm_client.generate(prompt, system_prompt="你是一个专业的小说创作助手。返回纯 JSON。")
+            result_text = response
+        else:
+            return "错误：不支持的 LLM 客户端类型"
+
+        # 提取 JSON（兼容 markdown 代码块 ```json ... ```）
+        import re as _re
+        result_text = result_text.strip()
+        # 先尝试取 ```json ... ``` 块内的内容
+        code_block = _re.search(r'```(?:json)?\s*([\s\S]*?)```', result_text)
+        if code_block:
+            json_str = code_block.group(1).strip()
+        else:
+            json_str = result_text
+        # 非贪婪取第一个 {...} 对象
+        json_match = _re.search(r'\{[\s\S]*?\}', json_str)
+        if not json_match:
+            return f"LLM 返回格式错误，无法解析: {result_text[:200]}"
+
+        raw_json = json_match.group()
+
+        # 修复 LLM 常见的 JSON 格式问题
+        try:
+            updated = _json.loads(raw_json)
+        except _json.JSONDecodeError:
+            # 尝试修复：去尾逗号、单引号、无引号 key
+            fixed = _re.sub(r',\s*}', '}', raw_json)  # trailing comma before }
+            fixed = _re.sub(r',\s*]', ']', fixed)     # trailing comma before ]
+            # 单引号 → 双引号（简单版，不处理嵌套）
+            fixed = _re.sub(r"(?<!\\)'", '"', fixed)
+            try:
+                updated = _json.loads(fixed)
+            except _json.JSONDecodeError:
+                logger.warning(f"[update_outline] JSON 修复失败，原始: {raw_json[:300]}")
+                return f"LLM 返回的 JSON 格式有误: {raw_json[:200]}"
+
+        # 保存回数据库——动态写入所有 LLM 返回的字段
+        with db.get_session() as session:
+            outline = (
+                session.query(DBOutline)
+                .filter_by(project_id=project_id)
+                .order_by(DBOutline.created_at.desc())
+                .first()
+            )
+            if not outline:
+                return "保存失败：大纲已被删除"
+
+            # 获取 DB 模型的所有列名
+            db_columns = {c.name for c in DBOutline.__table__.columns}
+            for k, v in updated.items():
+                if k in db_columns and k not in ("outline_id", "project_id", "created_at", "updated_at"):
+                    # 直接写入 DB 列
+                    setattr(outline, k, v)
+            session.commit()
+
+        return f"大纲已更新：{user_request}"
+    except Exception as e:
+        logger.error(f"更新大纲失败: {e}")
+        return f"更新大纲失败: {e}"
+
+
+class UpdateChapterArgs(BaseModel):
+    project_id: str = Field(description="项目ID")
+    chapter_number: int = Field(description="章节编号")
+    content: str = Field(description="新的章节正文")
+
+
+@tool(args_schema=UpdateChapterArgs)
+async def update_chapter_content(
+    project_id: str,
+    chapter_number: int,
+    content: str,
+) -> str:
+    """修改已生成章节的正文内容。会保存修改前的版本以备回退。
+
+    使用场景：
+    - 用户说"把第3章改成..."
+    - AI 审查后自动重写
+    - 手动修正章节
+
+    参数:
+        project_id: 项目ID
+        chapter_number: 章节编号
+        content: 新的章节正文
+    """
+    services = _services()
+    chapter_gen = services.get("chapter_generator")
+
+    if not chapter_gen:
+        return "错误：chapter_generator 未注入"
+
+    try:
+        chapter = await chapter_gen.get_chapter_by_number(project_id, chapter_number)
+        if not chapter:
+            return f"未找到第 {chapter_number} 章"
+
+        result = await chapter_gen.update_chapter(
+            chapter_id=chapter["chapter_id"],
+            content=content,
+        )
+        return (
+            f"第 {chapter_number} 章已更新\n"
+            f"新字数: {result.get('word_count', 0)}"
+        )
+    except Exception as e:
+        return f"更新章节失败: {e}"
+
+
+class DeleteChapterArgs(BaseModel):
+    project_id: str = Field(description="项目ID")
+    chapter_number: int = Field(description="要删除的章节编号")
+    reason: str = Field(default="", description="删除原因")
+
+
+@tool(args_schema=DeleteChapterArgs)
+async def delete_chapter(
+    project_id: str,
+    chapter_number: int,
+    reason: str = "",
+) -> str:
+    """删除指定章节。此操作不可逆！
+
+    ⚠️ 此操作需二次确认（Level 3）！
+
+    参数:
+        project_id: 项目ID
+        chapter_number: 要删除的章节编号
+        reason: 删除原因
+    """
+    services = _services()
+    chapter_gen = services.get("chapter_generator")
+
+    if not chapter_gen:
+        return "错误：chapter_generator 未注入"
+
+    try:
+        chapter = await chapter_gen.get_chapter_by_number(project_id, chapter_number)
+        if not chapter:
+            return f"未找到第 {chapter_number} 章"
+
+        deleted = await chapter_gen.delete_chapter(chapter["chapter_id"])
+        if not deleted:
+            return f"删除第 {chapter_number} 章失败"
+        return (
+            f"第 {chapter_number} 章「{chapter.get('title', '')}」已删除\n"
+            + (f"原因: {reason}" if reason else "")
+        )
+    except Exception as e:
+        return f"删除失败: {e}"
+
+
+# ── 注册所有执行工具 ──
+
+_exe_tools = [
+    ("create_project", create_project, 2),
+    ("assemble_writing_context", assemble_writing_context, 2),
+    ("generate_chapter_content", generate_chapter_content, 2),
+    ("save_chapter", save_chapter, 2),
+    ("extract_entities", extract_entities, 2),
+    ("analyze_relationships", analyze_relationships, 2),
+    ("review_chapter_quality", review_chapter_quality, 2),
+    ("review_genre_compliance", review_genre_compliance, 2),
+    ("generate_overall_outline", generate_overall_outline, 2),
+    ("generate_volume_structure", generate_volume_structure, 2),
+    ("generate_chapter_outline", generate_chapter_outline, 2),
+    ("update_outline", update_outline, 2),
+    ("update_chapter_content", update_chapter_content, 2),
+    ("delete_chapter", delete_chapter, 3),
+]
+
+for _name, _func, _level in _exe_tools:
+    register_tool(_name, _func, level=_level)
+    logger.debug(f"[ToolRegistry] 注册 Level {_level}: {_name}")

@@ -8,10 +8,10 @@ import pytest
 import asyncio
 from unittest.mock import Mock, AsyncMock, patch
 
-from app.ai_core.schemas import GenerateRequest, RAGContext, ShortMemory
-from app.ai_core.prompt_manager import PromptManager
-from app.ai_core.memory import MemoryManager
-from app.ai_core.rag_engine import RAGEngine
+from app.config.schemas import GenerateRequest, RAGContext, ShortMemory
+from app.knowledge.prompt_manager import PromptManager
+from app.core.memory import MemoryManager
+from app.rag.engine import RAGEngine
 
 
 class TestSchemas:
@@ -166,8 +166,7 @@ class TestRAGEngine:
 
 def test_import_modules():
     """测试模块导入"""
-    from app.ai_core import AIOrchestrator, GenerateRequest, GenerateResponse
-    assert AIOrchestrator is not None
+    from app.config import GenerateRequest, GenerateResponse
     assert GenerateRequest is not None
     assert GenerateResponse is not None
 

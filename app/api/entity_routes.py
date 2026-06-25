@@ -221,7 +221,7 @@ async def update_character_status(
     manager: EntityManager = Depends(get_entity_manager),
 ):
     """PUT /api/v1/projects/{project_id}/entities/{entity_id}/status"""
-    from app.models.character import CharacterStatus
+    from app.pydantic_models.character import CharacterStatus
     valid_statuses = {s.value for s in CharacterStatus}
     if req.status not in valid_statuses:
         raise HTTPException(status_code=400, detail=f"无效状态: {req.status}")

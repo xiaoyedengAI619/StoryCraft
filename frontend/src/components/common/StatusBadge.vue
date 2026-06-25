@@ -22,10 +22,10 @@ const props = withDefaults(defineProps<{
   size: 'default',
 })
 
-const label = computed(() => props.status)
+const label = computed(() => props.status || '未知')
 
 const tagType = computed(() => {
-  const s = props.status.toLowerCase()
+  const s = (props.status || '').toLowerCase()
   if (s.includes('正常') || s.includes('健康') || s.includes('活跃')) return 'success'
   if (s.includes('受伤') || s.includes('危险') || s.includes('死亡')) return 'danger'
   if (s.includes('警告') || s.includes('锁定') || s.includes('封印')) return 'warning'

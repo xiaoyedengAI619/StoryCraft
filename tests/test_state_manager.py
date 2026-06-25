@@ -5,7 +5,7 @@
 import pytest
 import asyncio
 from app.services.state_manager import StateManager
-from app.models.state_models import (
+from app.pydantic_models.state_models import (
     ProjectState,
     StrandType,
     Foreshadowing,

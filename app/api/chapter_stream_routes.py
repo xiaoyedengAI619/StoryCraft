@@ -18,7 +18,9 @@ from loguru import logger
 
 from app.services.context_agent import ContextAgent
 from app.services.data_agent import DataAgent
-from app.ai_core.llm_client import LLMClient
+from app.services.chapter_generator import ChapterGenerator
+from app.llm.llm_client import LLMClient
+from app.api.chapter_routes import get_chapter_generator
 
 
 router = APIRouter(tags=["chapters-stream"])
@@ -73,7 +75,8 @@ async def generate_chapter_stream(
     background_tasks: BackgroundTasks,
     context_agent: ContextAgent = Depends(get_context_agent),
     data_agent: DataAgent = Depends(get_data_agent),
-    llm_client: LLMClient = Depends(get_llm_client)
+    llm_client: LLMClient = Depends(get_llm_client),
+    chapter_gen: ChapterGenerator = Depends(get_chapter_generator),
 ):
     """
     流式生成章节（Phase 3: 完整 DAG 后处理管道）
@@ -107,9 +110,119 @@ async def generate_chapter_stream(
             except (ConnectionError, BrokenPipeError):
                 return
 
-            # Step 2: 流式生成章节内容
+            # Step 2: 确保章纲存在（不存在则自动生成）
+            chapter_outline_text = ""
+            review_feedback = ""
+            word_budget = 0
+            try:
+                db = getattr(req.app.state, "db", None)
+                chapter_outline_gen = getattr(req.app.state, "chapter_outline_generator", None)
+
+                # 2a. 读取已有章纲
+                existing_outline = None
+                if db:
+                    from app.db.models import Chapter as ChModel
+                    with db.get_session() as s:
+                        ch = s.query(ChModel).filter_by(
+                            project_id=project_id, chapter_number=body.chapter_number
+                        ).first()
+                        if ch and ch.chapter_outline:
+                            co = ch.chapter_outline
+                            if isinstance(co, str):
+                                try: co = json.loads(co)
+                                except: co = {}
+                            if isinstance(co, dict) and co.get("goal"):
+                                existing_outline = co
+                        s.expunge_all()
+
+                # 2b. 无章纲则自动生成
+                if not existing_outline and chapter_outline_gen:
+                    try:
+                        yield f"data: {json.dumps({'type': 'progress', 'message': f'自动生成第{body.chapter_number}章章纲...'}, ensure_ascii=False)}\n\n"
+                    except (ConnectionError, BrokenPipeError):
+                        return
+                    outline_data = await chapter_outline_gen.generate(
+                        project_id=project_id,
+                        chapter_number=body.chapter_number,
+                    )
+                    await chapter_outline_gen.save_chapter_outline(
+                        project_id, body.chapter_number, outline_data
+                    )
+                    existing_outline = outline_data
+                    logger.info(f"第{body.chapter_number}章章纲自动生成完成")
+                elif not existing_outline:
+                    logger.warning(f"第{body.chapter_number}章无章纲且生成器未初始化，使用 ContextAgent 兜底")
+
+                # 2c. 格式化章纲文本
+                if existing_outline:
+                    chapter_outline_text = (
+                        f"本章目标: {existing_outline.get('goal', '')}\n"
+                        f"核心冲突: {existing_outline.get('conflict', '')}\n"
+                        f"关键场景: {', '.join(existing_outline.get('key_scenes', []))}\n"
+                        f"主视角: {existing_outline.get('pov_character', '')}\n"
+                        f"地点: {', '.join(existing_outline.get('locations', []))}\n"
+                        f"节奏类型: {existing_outline.get('pacing_label', '')}\n"
+                        f"反派层级: {existing_outline.get('antagonist_level', '')}"
+                    )
+
+                # 2d. 查询上一章审查反馈
+                if db and body.chapter_number > 1:
+                    from app.db.models import ReviewMetric
+                    from sqlalchemy import and_ as sa_and
+                    with db.get_session() as s:
+                        prev_metric = (
+                            s.query(ReviewMetric).join(
+                                ChModel, ReviewMetric.chapter_id == ChModel.chapter_id
+                            ).filter(sa_and(
+                                ChModel.project_id == project_id,
+                                ChModel.chapter_number == body.chapter_number - 1,
+                            )).first()
+                        )
+                        if prev_metric:
+                            scores = []
+                            if prev_metric.consistency_score is not None:
+                                scores.append(prev_metric.consistency_score)
+                            if prev_metric.ooc_score is not None:
+                                scores.append(prev_metric.ooc_score)
+                            if prev_metric.pacing_score is not None:
+                                scores.append(prev_metric.pacing_score)
+                            avg = sum(scores) / len(scores) if scores else 100
+                            if avg < 60:
+                                issues = prev_metric.issues or []
+                                if isinstance(issues, str):
+                                    issues = [issues]
+                                flat_issues = []
+                                for item in (issues or [])[:3]:
+                                    if isinstance(item, str):
+                                        flat_issues.append(item)
+                                    elif isinstance(item, dict):
+                                        flat_issues.append(item.get('description', item.get('summary', str(item))))
+                                    else:
+                                        flat_issues.append(str(item))
+                                review_feedback = f"上一章质量评分 {avg:.0f}/100。主要问题：{'；'.join(flat_issues) or '质量不达标'}。请在本章中避免这些问题。"
+                        s.expunge_all()
+            except Exception as e:
+                logger.warning(f"章纲/审查准备过程异常（非致命）: {e}")
+
+            # 字数预算
+            wc = getattr(req.app.state, "word_count_controller", None)
+            if wc:
+                try:
+                    outline_info = brief.get("task_brief", brief).get("core_mission", {})
+                    result = await wc.estimate_word_count(outline_info, body.chapter_number)
+                    word_budget = result.get("estimated", 0) if isinstance(result, dict) else 0
+                except Exception:
+                    pass
+
+            # Step 3: 流式生成章节内容
             logger.info("开始流式生成章节内容...")
-            generation_prompt = _build_generation_prompt(brief)
+            generation_prompt = _build_generation_prompt(
+                body.chapter_number,
+                brief, chapter_outline_text,
+                user_instruction=body.user_instruction or "",
+                word_budget=word_budget,
+                review_feedback=review_feedback,
+            )
 
             full_content = ""
             chunk_count = 0
@@ -131,34 +244,17 @@ async def generate_chapter_stream(
             except (ConnectionError, BrokenPipeError):
                 return
 
-            chapter_id = f"chapter_{uuid.uuid4().hex[:8]}"
-            project_dir = Path(f"./projects/{project_id}/chapters")
-            project_dir.mkdir(parents=True, exist_ok=True)
-            file_path = project_dir / f"chapter_{body.chapter_number:04d}.md"
             title = brief["task_brief"]["core_mission"]["goal"][:50]
 
-            with open(file_path, "w", encoding="utf-8") as f:
-                f.write(f"# {title}\n\n")
-                f.write(full_content)
+            # Step 4: 统一保存（upsert）
+            chapter_id = await chapter_gen.upsert_chapter(
+                project_id=project_id,
+                chapter_number=body.chapter_number,
+                title=title,
+                content=full_content,
+            )
 
-            # 获取 db 和 agent 引用
-            db = getattr(req.app.state, "db", None)
-            if db:
-                from app.db.models import Chapter
-                with db.get_session() as session:
-                    chapter = Chapter(
-                        chapter_id=chapter_id,
-                        project_id=project_id,
-                        chapter_number=body.chapter_number,
-                        title=title,
-                        status="completed",
-                        word_count=len(full_content),
-                        file_path=str(file_path),
-                        created_at=datetime.now()
-                    )
-                    session.add(chapter)
-
-            # Step 4: 执行后处理管道（DataAgent + RelationshipAgent + QualityAgent + GenreAgent + Linter）
+            # Step 5: 执行后处理管道（DataAgent + RelationshipAgent + QualityAgent + GenreAgent + Linter）
             post_result = await _run_post_processing(
                 req=req,
                 project_id=project_id,
@@ -202,23 +298,55 @@ async def generate_chapter_stream(
     )
 
 
-def _build_generation_prompt(brief: dict) -> str:
+def _build_generation_prompt(
+    chapter_number: int,
+    brief: dict,
+    chapter_outline: str = "",
+    user_instruction: str = "",
+    word_budget: int = 0,
+    review_feedback: str = "",
+) -> str:
     """构建生成 Prompt"""
-    # 使用格式化后的写作简报
     formatted_brief = brief.get("formatted_output", "")
 
-    prompt = f"""你是一位专业的小说作家。请根据以下写作简报，生成一章小说内容。
+    sections: list[str] = [formatted_brief]
 
-{formatted_brief}
+    if chapter_outline:
+        sections.append(f"""
+**章纲要求（必须严格遵循）：**
+{chapter_outline[:2000]}
+""")
 
-**要求：**
-1. 严格遵循写作简报中的所有要求
-2. 字数控制在 3000-5000 字
-3. 保持人物一致性
-4. 推进剧情
+    if user_instruction:
+        sections.append(f"""
+**用户特别指令：**
+{user_instruction}
+""")
+
+    if review_feedback:
+        sections.append(f"""
+**上一章审查反馈（必须改进）：**
+{review_feedback}
+""")
+
+    word_range = "3000-5000"
+    if word_budget > 0:
+        word_range = f"{max(1000, word_budget - 500)}-{word_budget + 500}"
+
+    prompt = f"""你是一位专业的小说作家。你现在正在创作**第 {chapter_number} 章**。
+
+请严格根据以下写作简报和章纲要求，生成这一章的完整小说内容。
+
+{''.join(sections)}
+
+**创作要求：**
+1. 严格遵循上述写作简报和章纲中的所有约束{'以及用户特别指令' if user_instruction else ''}{'，特别关注审查反馈中的问题并加以改进' if review_feedback else ''}
+2. 字数严格控制在 {word_range} 字以内
+3. 保持人物性格和世界观设定的一致性
+4. 本章内容必须推进主线剧情，章末留下悬念或钩子
 5. 只返回章节正文，不要有任何额外说明
 
-**开始创作：**
+**开始创作第 {chapter_number} 章：**
 """
 
     return prompt
@@ -273,7 +401,6 @@ async def _run_post_processing(
     }
 
     app_state = req.app.state
-    orchestrator = getattr(app_state, "orchestrator", None)
     data_agent = getattr(app_state, "data_agent", None)
     relationship_agent = getattr(app_state, "relationship_agent", None)
     quality_agent = getattr(app_state, "quality_agent", None)

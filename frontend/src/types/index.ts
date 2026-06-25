@@ -239,6 +239,8 @@ export interface Volume {
   volume_number: number
   title: string
   description?: string
+  chapter_start?: number
+  chapter_end?: number
   created_at: string
   updated_at: string
 }
@@ -247,6 +249,8 @@ export interface VolumeCreateRequest {
   volume_number: number
   title: string
   description?: string
+  chapter_start: number
+  chapter_end: number
 }
 
 export interface BeatSheet {
@@ -666,6 +670,11 @@ export type SSEEventType =
   | 'result'
   | 'done'
   | 'error'
+  | 'intent'
+  | 'plan'
+  | 'step_start'
+  | 'step_done'
+  | 'approval'
 
 export interface SSEEvent<T = any> {
   type: SSEEventType

@@ -1,0 +1,765 @@
+"""
+Plan-and-Execute 引擎 — LangGraph StateGraph
+
+核心流程:
+  classify_intent → 路由 → make_plan → validate_plan → request_approval → execute_step → aggregate_response
+              │               │
+              │               └─ discuss → chat_reply
+              └─ query → execute_step (快速通道)
+
+thread_id = project_id: 每个项目一个 checkpoint 恢复链
+"""
+
+from typing import TypedDict, Annotated, Any
+import operator
+from loguru import logger
+from langgraph.graph import StateGraph, END
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.types import interrupt, Command
+
+from app.tools.registry import TOOL_REGISTRY, TOOL_DEPENDENCIES
+
+# ── 全局 LLM 适配器（启动时注入）──
+
+_plan_llm = None  # LLMAdapter 实例
+
+
+def set_plan_llm(llm_adapter) -> None:
+    """注入 LLM 适配器，供 graph nodes 使用"""
+    global _plan_llm
+    _plan_llm = llm_adapter
+    logger.info("[PlanExecute] LLM 适配器已注入")
+
+
+def _get_llm():
+    """获取注入的 LLM 适配器"""
+    if _plan_llm is None:
+        raise RuntimeError("Plan LLM 未注入——请在启动时调用 set_plan_llm()")
+    return _plan_llm
+
+# ── 意图枚举 ──
+
+INTENT_DISCUSS = "discuss"
+INTENT_QUERY = "query"
+INTENT_SUGGEST = "suggest_intent"
+INTENT_REQUEST_GENERATION = "request_generation"
+INTENT_REQUEST_ANALYSIS = "request_analysis"
+INTENT_MODIFY_SETTING = "modify_setting"
+
+# 需要 Plan+Approval 的意图
+INTENT_NEEDS_PLAN = {
+    INTENT_SUGGEST,
+    INTENT_REQUEST_GENERATION,
+    INTENT_REQUEST_ANALYSIS,
+    INTENT_MODIFY_SETTING,
+}
+
+# ── State 定义 ──
+
+
+class PlanExecuteState(TypedDict, total=False):
+    """Plan-and-Execute 全局状态"""
+    # 基本
+    project_id: str
+    user_message: str
+    # 意图
+    intent: str
+    permission_level: str  # auto / confirm / forbidden
+    plan: list[dict[str, Any]]  # [{step, tool, args, status, result}]
+    current_step: int
+    plan_valid: bool
+    plan_retry_count: int
+    is_fast_path: bool
+    # 对话
+    messages: Annotated[list, operator.add]
+    # 交互
+    needs_user_approval: bool
+    user_approved: bool | None
+    user_rejection_reason: str
+    # 重写
+    rewrite_count: int
+    # 结果
+    final_response: str
+    structured_data: dict[str, Any]
+    # 项目上下文（由 ConversationAgent 注入）
+    novel_context: dict[str, Any]
+
+
+# ── 路由函数 ──
+
+def route_by_intent(state: PlanExecuteState) -> str:
+    """意图分类后的路由"""
+    intent = state.get("intent", INTENT_DISCUSS)
+    if intent == INTENT_DISCUSS:
+        return "discuss"
+    if intent == INTENT_QUERY:
+        return "query"  # 快速通道
+    if intent in INTENT_NEEDS_PLAN:
+        return "needs_plan"
+    return "discuss"  # 默认
+
+
+MAX_PLAN_RETRIES = 2
+
+
+def route_validation(state: PlanExecuteState) -> str:
+    """计划校验后路由"""
+    if state.get("plan_valid"):
+        return "approved"
+    if state.get("plan_retry_count", 0) >= MAX_PLAN_RETRIES:
+        return "give_up"
+    return "rejected"
+
+
+def route_approval(state: PlanExecuteState) -> str:
+    """用户确认后路由"""
+    if state.get("user_approved"):
+        return "approved"
+    if state.get("user_rejection_reason"):
+        return "rejected"
+    # 自动执行（Level 1 工具）
+    plan = state.get("plan", [])
+    if plan and all(
+        step.get("permission_level", 1) == 1
+        for step in plan
+    ):
+        return "auto"
+    # 需要确认
+    return "awaiting_approval"
+
+
+def route_next_step(state: PlanExecuteState) -> str:
+    """执行步骤后的路由——含审查不合格自动重写逻辑"""
+    plan = state.get("plan", [])
+    current = state.get("current_step", 0)
+
+    # 检查是否有步骤失败
+    for step in plan:
+        if step.get("status") == "error":
+            return "error"
+
+    # 所有步骤完成，检查审查分数
+    if current >= len(plan):
+        rewrite_count = state.get("rewrite_count", 0)
+        if rewrite_count < 2:  # 最多自动重写 2 次
+            review_score = _extract_review_score(plan)
+            if review_score is not None and review_score < 60:
+                logger.info(f"[PlanExecute] 审查分数 {review_score:.0f} < 60，追加第 {rewrite_count + 1} 次重写")
+                rewrite_steps = _build_rewrite_steps(plan, rewrite_count + 1)
+                return _inject_rewrite(state, plan, rewrite_steps, rewrite_count + 1)
+        return "done"
+
+    return "next"
+
+
+def _extract_review_score(plan: list) -> float | None:
+    """从审查步骤结果中提取总分"""
+    for step in plan:
+        if step.get("tool") == "review_chapter_quality" and step.get("status") == "completed":
+            result = step.get("result", "")
+            # 尝试从结果文本中提取总分
+            import re
+            match = re.search(r"总分[:\s]*(\d+\.?\d*)", str(result))
+            if match:
+                return float(match.group(1))
+            match = re.search(r"total_score[:\s]*(\d+\.?\d*)", str(result), re.IGNORECASE)
+            if match:
+                return float(match.group(1))
+    return None
+
+
+def _build_rewrite_steps(plan: list, rewrite_num: int) -> list[dict]:
+    """构建重写步骤：查询前文 → 生成 → 保存 → 审查"""
+    chapter_number = None
+    project_id = ""
+    for step in plan:
+        if step.get("tool") == "generate_chapter_content":
+            chapter_number = step.get("args", {}).get("chapter_number")
+            project_id = step.get("args", {}).get("project_id", "")
+            break
+
+    return [
+        {
+            "step": 0,  # 由 _inject_rewrite 重新编号
+            "tool": "query_previous_chapters",
+            "description": f"重写第{rewrite_num}轮：查询当前章节上下文",
+            "args": {"project_id": project_id, "chapter_range": f"{chapter_number}-{chapter_number}"},
+            "status": "pending",
+            "permission_level": 1,
+        },
+        {
+            "step": 0,
+            "tool": "generate_chapter_content",
+            "description": f"重写第{rewrite_num}轮：重新生成章节（修正审查问题）",
+            "args": {"project_id": project_id, "chapter_number": chapter_number,
+                     "instruction": "修正审查中发现的质量问题，提升爽点、一致性、节奏"},
+            "status": "pending",
+            "permission_level": 2,
+        },
+        {
+            "step": 0,
+            "tool": "review_chapter_quality",
+            "description": f"重写第{rewrite_num}轮：质量复查",
+            "args": {"project_id": project_id, "chapter_number": chapter_number},
+            "status": "pending",
+            "permission_level": 2,
+        },
+    ]
+
+
+def _inject_rewrite(state: PlanExecuteState, plan: list, rewrite_steps: list[dict], rewrite_count: int) -> str:
+    """将重写步骤注入计划并返回 'next' 继续执行"""
+    next_step = len(plan) + 1
+    for i, s in enumerate(rewrite_steps):
+        s["step"] = next_step + i
+    plan.extend(rewrite_steps)
+    state["rewrite_count"] = rewrite_count
+    logger.info(f"[PlanExecute] 注入 {len(rewrite_steps)} 个重写步骤 (rewrite_count={rewrite_count})")
+    return "next"
+
+
+# ── 节点实现 ──
+
+
+def _classify_by_keywords(user_msg: str) -> str:
+    """基于关键词启发式的意图分类（LLM 失败/低置信度时的回退）"""
+    msg = user_msg.lower()
+    if any(kw in msg for kw in ["查", "看", "怎样", "是什么", "有哪些", "多少", "状态"]):
+        return INTENT_QUERY
+    if any(kw in msg for kw in ["写", "生成", "创建", "重写"]):
+        return INTENT_REQUEST_GENERATION
+    if any(kw in msg for kw in ["审查", "分析", "检查", "诊断"]):
+        return INTENT_REQUEST_ANALYSIS
+    if any(kw in msg for kw in ["改", "修改", "更新", "删除", "设置", "调整"]):
+        return INTENT_MODIFY_SETTING
+    return INTENT_DISCUSS
+
+
+# 强信号关键词：即使 LLM 高置信度分类为 discuss，也要覆盖
+_STRONG_INTENT_KEYWORDS = {
+    INTENT_MODIFY_SETTING: ["改", "修改", "更新", "删除", "设置", "调整", "换成"],
+    INTENT_REQUEST_GENERATION: ["生成第", "写第", "创建第", "重写第", "帮我写", "帮我生成"],
+    INTENT_REQUEST_ANALYSIS: ["审查", "诊断"],
+    INTENT_QUERY: ["查一下", "帮我查", "查询"],
+    INTENT_SUGGEST: ["让主角", "我想要", "我希望", "帮我构思", "帮我想", "可以怎么", "怎么才能", "能不能让", "可不可以让", "该怎么", "不够爽"],
+}
+
+
+async def classify_intent_node(state: PlanExecuteState) -> dict:
+    """意图分类节点——先强关键词，再 LLM"""
+    user_msg = state.get("user_message", "")
+    msg_lower = user_msg.lower().strip()
+
+    # ── 第一优先级：强关键词直接命中 → 跳过 LLM ──
+    for override_intent, keywords in _STRONG_INTENT_KEYWORDS.items():
+        if any(kw in msg_lower for kw in keywords):
+            logger.info(f"[PlanExecute] 强关键词直接命中: → {override_intent}")
+            return {"intent": override_intent, "is_fast_path": override_intent == INTENT_QUERY}
+
+    # ── 第二优先级：LLM 分类 ──
+    try:
+        from app.llm.structured_output import IntentClassification as IC
+
+        llm = _get_llm()
+        structured_llm = llm.lc_model.with_structured_output(IC)
+
+        result: IC = await structured_llm.ainvoke([
+            ("system", """你是小说创作助手的意图分类器。分析用户消息，判断意图类型：
+
+- query: 查询信息（查看角色、设定、章节状态等）
+- discuss: 讨论创作思路、征求意见
+- suggest_intent: 模糊表达创作意图，需要翻译为具体指令
+- request_generation: 请求生成/修改章节内容
+- request_analysis: 请求审查/分析章节
+- modify_setting: 修改大纲/设定/角色
+
+低置信度 (<0.7) 时默认归类为 discuss。"""),
+            ("user", user_msg),
+        ])
+
+        intent = (result.intent or "").strip()
+        if result.confidence < 0.7:
+            logger.warning(f"[PlanExecute] LLM 意图置信度低 ({result.confidence:.2f})，回退关键词")
+            intent = _classify_by_keywords(user_msg)
+    except Exception as e:
+        logger.warning(f"[PlanExecute] LLM 意图分类失败，回退关键词: {e}")
+        intent = _classify_by_keywords(user_msg)
+
+    logger.info(f"[PlanExecute] 意图: {intent}")
+
+    return {"intent": intent, "is_fast_path": intent == INTENT_QUERY}
+
+
+async def make_plan_node(state: PlanExecuteState) -> dict:
+    """制定执行计划——LLM 驱动，感知工具注册表"""
+    intent = state.get("intent", "")
+    user_msg = state.get("user_message", "")
+    project_id = state.get("project_id", "")
+
+    # 构建工具清单（供 LLM 参考）
+    tools_desc = []
+    for name, info in TOOL_REGISTRY.items():
+        level = info["level"]
+        tool_obj = info["tool"]
+        doc = (tool_obj.description or "").split("\n")[0][:100]
+        deps = TOOL_DEPENDENCIES.get(name, {})
+        reqs = deps.get("requires", [])
+        tools_desc.append(f"- {name} (L{level}): {doc}")
+        if reqs:
+            tools_desc.append(f"  依赖: {', '.join(reqs)}")
+
+    tools_list = "\n".join(tools_desc)
+
+    try:
+        from app.llm.structured_output import ExecutionPlan as EP
+
+        llm = _get_llm()
+        structured_llm = llm.lc_model.with_structured_output(EP)
+
+        result: EP = await structured_llm.ainvoke([
+            ("system", f"""你是小说创作助手的任务规划器。根据用户意图和可用工具，生成执行计划。
+
+## 可用工具
+{tools_list}
+
+## 工作流规则
+
+### 大纲生成
+1. generate_overall_outline → 总纲
+2. generate_volume_structure → 分卷
+
+### 章节生成（写第N章）
+1. get_outline → 确认章纲是否存在
+   - 无章纲：先生成 generate_chapter_outline，展示给用户确认后再继续
+2. query_previous_chapters + query_character → 收集上下文（合并为 1 步）
+3. generate_chapter_content → 生成正文
+4. save_chapter + extract_entities + review_chapter_quality → 后处理（合并为 1 步）
+
+### 规划规则
+1. 查询操作全部合并为 1 步，描述写"收集创作上下文"即可
+2. 显示给用户的 description 要简洁，不要列工具名，不要写技术细节
+3. 硬约束：展示给用户看的总步数 ≤ 4。内部可多调工具但只展示概要步骤
+4. 参数缺失时 args 写空或默认值
+5. 每个 step: step(序号), tool(第一个调用的工具名), description(用户可理解的简洁描述), args(参数dict), permission_level(1或2)
+6. needs_approval: 有 Level 2 工具时为 True
+7. 不要让用户看到内部实现细节（如 query_xxx、数据库查询），用自然语言描述
+
+返回 JSON 格式的执行计划。"""),
+            ("user", f"项目ID: {project_id}\n意图: {intent}\n用户消息: {user_msg}\n\n请生成执行计划。"),
+        ])
+
+        logger.info(f"[PlanExecute] LLM 生成计划: {len(result.steps)} 步, needs_approval={result.needs_approval}")
+
+        return {
+            "plan": result.steps,
+            "current_step": 0,
+            "plan_valid": len(result.steps) > 0,
+            "plan_retry_count": state.get("plan_retry_count", 0),
+        }
+
+    except Exception as e:
+        logger.warning(f"[PlanExecute] LLM 计划生成失败，使用默认计划: {e}")
+
+        # 回退计划
+        plan = [{
+            "step": 1,
+            "tool": "query_previous_chapters",
+            "description": "查询前文内容",
+            "args": {"project_id": project_id},
+            "status": "pending",
+            "permission_level": 1,
+        }]
+        return {
+            "plan": plan,
+            "current_step": 0,
+            "plan_valid": True,
+            "plan_retry_count": state.get("plan_retry_count", 0),
+        }
+
+
+async def validate_plan_node(state: PlanExecuteState) -> dict:
+    """校验计划合理性（5 项检查，对齐 ARCHITECTURE_REDESIGN.md §3 validate_plan）
+
+    检查项:
+    1. 工具是否存在
+    2. 权限级别是否匹配
+    3. 破坏性操作（Level 3）是否在最后
+    4. 大纲序列依赖（volume_structure 依赖 overall_outline，chapter_outline 依赖 volume_structure）
+    5. 生成类工具缺少前置查询提示
+    """
+    from app.tools.registry import TOOL_REGISTRY
+
+    plan = state.get("plan", [])
+    retry_count = state.get("plan_retry_count", 0)
+    MAX_PLAN_RETRIES = 2
+
+    if not plan:
+        return {"plan_valid": False, "plan_retry_count": retry_count + 1}
+
+    if retry_count >= MAX_PLAN_RETRIES:
+        logger.warning(f"[ValidatePlan] 计划已重试 {retry_count} 次，放弃")
+        return {
+            "plan_valid": False,
+            "plan_retry_count": retry_count + 1,
+            "final_response": f"已尝试 {MAX_PLAN_RETRIES} 次制定计划均未通过校验，请澄清需求后重试。",
+        }
+
+    issues = []
+
+    for i, step in enumerate(plan):
+        tool_name = step.get("tool", "")
+        tool_info = TOOL_REGISTRY.get(tool_name)
+
+        # 检查 1：工具是否存在
+        if not tool_info:
+            issues.append(f"Step {i+1}: 工具 '{tool_name}' 不存在")
+            continue
+
+        # 检查 2：权限是否匹配
+        required_level = tool_info.get("level", 1)
+        if required_level > step.get("permission_level", 1):
+            issues.append(
+                f"Step {i+1}: '{tool_name}' 需要 Level {required_level}，"
+                f"但计划仅允许 Level {step.get('permission_level', 1)}"
+            )
+
+        # 检查 3：破坏性操作是否在最后
+        if required_level == 3 and i < len(plan) - 1:
+            issues.append(f"Step {i+1}: 破坏性操作 '{tool_name}' 必须在计划最后一步")
+
+        # 检查 4：大纲序列依赖
+        if tool_name == "generate_volume_structure":
+            if not any(s.get("tool") == "generate_overall_outline" for s in plan[:i]):
+                issues.append(f"Step {i+1}: 'generate_volume_structure' 依赖 'generate_overall_outline'")
+        if tool_name == "generate_chapter_outline":
+            if not any(s.get("tool") == "generate_volume_structure" for s in plan[:i]):
+                issues.append(f"Step {i+1}: 'generate_chapter_outline' 依赖 'generate_volume_structure'")
+
+        # 检查 5：生成类工具缺少前置查询（建议，非强制）
+        if tool_name == "generate_chapter_content":
+            if not any(s.get("tool") in ("query_previous_chapters", "query_character") for s in plan[:i]):
+                logger.info(f"[ValidatePlan] 建议: generate_chapter_content 前先查询前文/角色")
+
+    if issues:
+        critical = [i for i in issues if "不存在" in i or "权限" in i or "依赖" in i or "破坏性" in i]
+        if critical:
+            logger.warning(f"[ValidatePlan] 计划被拒 (重试{retry_count+1}次): {critical}")
+            return {
+                "plan_valid": False,
+                "plan_retry_count": retry_count + 1,
+                "messages": [{"role": "system", "content": f"计划校验失败: {'; '.join(critical)}"}],
+            }
+        logger.info(f"[ValidatePlan] 计划有建议: {issues}")
+
+    return {"plan_valid": True, "plan_retry_count": 0}
+
+
+async def request_approval_node(state: PlanExecuteState) -> dict:
+    """用户确认节点——Level 1 自动批准，Level 2+ 暂停等待用户确认
+
+    使用 LangGraph interrupt() 暂停图执行。
+    恢复时通过 Command(resume={"user_approved": True/False}) 继续。
+    """
+    plan = state.get("plan", [])
+
+    # Level 1 全部工具：自动批准，无需暂停
+    if plan and all(step.get("permission_level", 1) <= 1 for step in plan):
+        return {"user_approved": True, "needs_user_approval": False}
+
+    # Level 2+ 工具：暂停，等待用户确认
+    plan_summary = []
+    for s in plan:
+        level = s.get("permission_level", 1)
+        desc = s.get("description", "")
+        tool = s.get("tool", "")
+        if level > 1:
+            plan_summary.append(f"  [{tool}] {desc} (需确认)")
+
+    # 调用 LangGraph interrupt 暂停执行
+    approval_request = {
+        "message": f"以下 {len(plan)} 个步骤需要确认后执行",
+        "plan": plan,
+        "summary": plan_summary,
+    }
+    user_decision = interrupt(approval_request)
+
+    # 用户恢复执行时，user_decision 为 Command(resume=value) 中的 value
+    if isinstance(user_decision, dict) and user_decision.get("approved"):
+        return {"user_approved": True, "needs_user_approval": False}
+    return {
+        "user_approved": False,
+        "needs_user_approval": False,
+        "user_rejection_reason": "用户拒绝执行",
+    }
+
+
+async def execute_step_node(state: PlanExecuteState) -> dict:
+    """执行当前步骤——调用 ReActExecutor 真正执行工具"""
+    from app.core.react_executor import get_react_executor
+
+    plan = state.get("plan", [])
+    current = state.get("current_step", 0)
+
+    # ── 无计划时的快速通道：直接 ReAct 查询 ──
+    if not plan or current >= len(plan):
+        intent = state.get("intent", "")
+        executor = get_react_executor()
+        if executor and intent in (INTENT_QUERY, INTENT_DISCUSS):
+            logger.info(f"[PlanExecute] 无计划快速通道 (intent={intent})，ReAct 直接查询")
+            result = await executor._execute_with_react(
+                project_id=state.get("project_id", ""),
+                step={
+                    "description": state.get("user_message", ""),
+                    "permission_level": 1,
+                },
+                plan_context="",
+            )
+            plan = [{
+                "step": 1, "tool": "", "description": state.get("user_message", ""),
+                "status": result.get("status", "completed"),
+                "result": result.get("result", ""),
+                "tool_calls": result.get("tool_calls", []),
+                "permission_level": 1,
+            }]
+            return {"plan": plan, "current_step": 1}
+        logger.warning(f"[PlanExecute] 无执行步骤 (current={current}, plan_len={len(plan)})")
+        return {}
+
+    step = plan[current]
+    logger.info(f"[PlanExecute] 执行 Step {current + 1}/{len(plan)}: {step.get('description', '')}")
+
+    executor = get_react_executor()
+    if not executor:
+        logger.warning("[PlanExecute] ReActExecutor 未初始化，标记步骤为完成")
+        step["status"] = "completed"
+        step["result"] = f"[无执行器] {step.get('description', '')}"
+        return {"current_step": current + 1, "plan": plan}
+
+    # 构建计划上下文（已完成步骤的摘要）
+    completed_context = ""
+    for i, s in enumerate(plan[:current]):
+        if s.get("status") == "completed":
+            completed_context += f"\nStep {i + 1} 结果: {s.get('result', '')[:200]}"
+
+    plan_context = f"计划共 {len(plan)} 步，当前执行第 {current + 1} 步。{completed_context}"
+
+    try:
+        result = await executor.execute_step(
+            project_id=state.get("project_id", ""),
+            step=step,
+            plan_context=plan_context,
+        )
+
+        step["status"] = result.get("status", "error")
+        step["result"] = result.get("result", "")
+        if result.get("tool_calls"):
+            step["tool_calls"] = result["tool_calls"]
+            logger.info(f"[PlanExecute] 工具调用: {result['tool_calls']}")
+    except Exception as e:
+        logger.error(f"[PlanExecute] Step {current + 1} 执行异常: {e}")
+        step["status"] = "error"
+        step["result"] = f"执行异常: {e}"
+
+    return {
+        "current_step": current + 1,
+        "plan": plan,
+    }
+
+
+async def aggregate_response_node(state: PlanExecuteState) -> dict:
+    """汇总执行结果——LLM 生成可读摘要"""
+    plan = state.get("plan", [])
+    completed = [s for s in plan if s.get("status") == "completed"]
+    failed = [s for s in plan if s.get("status") == "error"]
+
+    # 收集步骤结果
+    results_text = ""
+    for s in plan:
+        status_icon = {"completed": "✅", "error": "❌", "pending": "⏳"}.get(s.get("status", ""), "")
+        results_text += f"\n{status_icon} Step {s.get('step', '?')}: {s.get('description', '')}"
+        if s.get("result"):
+            results_text += f"\n  结果: {str(s['result'])[:300]}"
+
+    try:
+        llm = _get_llm()
+        response = await llm.lc_model.ainvoke([
+            ("system", "你是 StoryCraft 的 AI 创作顾问。根据工具执行结果，向作者汇报完成情况。用自然的对话语气，简洁明了。指出关键信息和下一步建议。"),
+            ("user", f"执行完成：{len(completed)}/{len(plan)} 步成功{'' if not failed else f'，{len(failed)} 步失败'}。\n详细结果:{results_text}"),
+        ])
+        summary = response.content
+    except Exception as e:
+        logger.warning(f"[PlanExecute] LLM 汇总生成失败: {e}")
+        summary = f"执行完成：{len(completed)}/{len(plan)} 步骤成功。"
+
+    logger.info(f"[PlanExecute] 汇总: {len(completed)}/{len(plan)} 成功")
+
+    return {
+        "final_response": summary,
+        "structured_data": {
+            "total_steps": len(plan),
+            "completed_steps": len(completed),
+            "failed_steps": len(failed),
+            "steps": plan,
+        },
+    }
+
+
+async def chat_reply_node(state: PlanExecuteState) -> dict:
+    """讨论回复——LLM + Level 1 查询工具，可实时查项目数据"""
+    user_msg = state.get("user_message", "")
+    project_id = state.get("project_id", "")
+    novel_ctx = state.get("novel_context", {})
+
+    # 构建项目上下文（不暴露内部 ID 给用户）
+    ctx_parts = []
+    if novel_ctx.get("title"):
+        ctx_parts.append(f"书名: {novel_ctx['title']}")
+    if novel_ctx.get("genre"):
+        ctx_parts.append(f"题材: {novel_ctx['genre']}")
+    if novel_ctx.get("outline_summary"):
+        ctx_parts.append(f"大纲概要: {novel_ctx['outline_summary'][:300]}")
+    chars = novel_ctx.get("characters", [])
+    if chars:
+        char_names = ", ".join(c.get("name", "") for c in chars[:8])
+        ctx_parts.append(f"角色: {char_names}")
+    chapters = novel_ctx.get("recent_chapters", [])
+    if chapters:
+        ch_summary = ", ".join(f"第{ch['number']}章「{ch['title']}」" for ch in chapters[-3:])
+        ctx_parts.append(f"最近章节: {ch_summary}")
+
+    system_prompt = (
+        "你是 StoryCraft 的 AI 创作顾问。用中文与作者讨论创作思路，提供灵感和建议。\n"
+        "你有查询工具可以主动查阅项目数据（角色、设定、章节等），讨论时先查数据再回答。\n"
+        "保持专业但自然的对话风格，回答要简洁有建设性。\n\n"
+        f"当前项目信息:\n" + "\n".join(ctx_parts)
+    )
+
+    try:
+        from app.core.react_executor import get_react_executor
+
+        executor = get_react_executor()
+        if executor:
+            # 使用 ReAct Agent + Level 1 工具进行有查询能力的讨论
+            agent = executor._build_agent(permission_level=1)
+            result = await agent.ainvoke({
+                "messages": [
+                    ("system", system_prompt),
+                    ("user", user_msg),
+                ]
+            })
+            messages = result.get("messages", [])
+            reply = ""
+            for msg in reversed(messages):
+                if hasattr(msg, "content") and msg.content and not hasattr(msg, "tool_calls"):
+                    reply = msg.content
+                    break
+            if not reply and messages:
+                reply = str(messages[-1].content) if hasattr(messages[-1], "content") else str(messages[-1])
+        else:
+            llm = _get_llm()
+            response = await llm.lc_model.ainvoke([
+                ("system", system_prompt),
+                ("user", user_msg),
+            ])
+            reply = response.content
+    except Exception as e:
+        logger.warning(f"[PlanExecute] 讨论回复失败: {e}")
+        reply = f"抱歉，处理消息时出错：{e}"
+
+    return {"final_response": reply}
+
+
+# ── 图构建 ──
+
+
+def get_checkpointer():
+    """获取 checkpoint 持久化存储。
+
+    langgraph 1.x + langgraph-checkpoint-sqlite 3.x 中 from_conn_string
+    已是异步上下文管理器，无法在同步的 graph.compile() 中直接使用。
+    此处使用 MemorySaver（内存态），等价于原回退路径。
+    """
+    from langgraph.checkpoint.memory import InMemorySaver
+    cp = InMemorySaver()
+    logger.info(f"[PlanExecute] 使用 InMemorySaver checkpointer: {type(cp).__module__}.{type(cp).__name__}")
+    return cp
+
+
+def build_conversation_graph() -> StateGraph:
+    """构建 ConversationAgent 主图"""
+    graph = StateGraph(PlanExecuteState)
+
+    # 节点
+    graph.add_node("classify_intent", classify_intent_node)
+    graph.add_node("make_plan", make_plan_node)
+    graph.add_node("validate_plan", validate_plan_node)
+    graph.add_node("request_approval", request_approval_node)
+    graph.add_node("execute_step", execute_step_node)
+    graph.add_node("aggregate_response", aggregate_response_node)
+    graph.add_node("chat_reply", chat_reply_node)
+
+    # 入口
+    graph.set_entry_point("classify_intent")
+
+    # 意图路由
+    graph.add_conditional_edges(
+        "classify_intent",
+        route_by_intent,
+        {
+            "discuss": "chat_reply",
+            "query": "execute_step",        # 快速通道
+            "needs_plan": "make_plan",
+        }
+    )
+
+    # make_plan → validate_plan → request_approval
+    graph.add_edge("make_plan", "validate_plan")
+    graph.add_conditional_edges(
+        "validate_plan",
+        route_validation,
+        {
+            "approved": "request_approval",
+            "rejected": "make_plan",
+            "give_up": "chat_reply",
+        }
+    )
+    graph.add_conditional_edges(
+        "request_approval",
+        route_approval,
+        {
+            "approved": "execute_step",
+            "rejected": "chat_reply",
+            "auto": "execute_step",
+            "awaiting_approval": END,
+        }
+    )
+
+    # 执行循环
+    graph.add_conditional_edges(
+        "execute_step",
+        route_next_step,
+        {
+            "next": "execute_step",
+            "done": "aggregate_response",
+            "error": "chat_reply",
+        }
+    )
+
+    graph.add_edge("aggregate_response", END)
+    graph.add_edge("chat_reply", END)
+
+    return graph.compile(checkpointer=get_checkpointer())
+
+
+# ── 全局图实例 ──
+
+_conversation_graph = None
+
+
+def get_conversation_graph() -> StateGraph:
+    """获取全局 ConversationAgent 图（单例）"""
+    global _conversation_graph
+    if _conversation_graph is None:
+        _conversation_graph = build_conversation_graph()
+        logger.info("[PlanExecute] ConversationAgent 图已构建")
+    return _conversation_graph

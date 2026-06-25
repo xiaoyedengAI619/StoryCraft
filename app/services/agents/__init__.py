@@ -1,10 +1,10 @@
 """
-AI Agent 包
-包含审查、关系分析、对话等 Agent
+Agent 包 — 向后兼容重导出
+所有 Agent 已迁移到 app.agents/，此处保留兼容。
 """
 
-from app.services.agents.quality_agent import QualityAgent
-from app.services.agents.genre_agent import GenreAgent
-from app.services.agents.relationship_agent import RelationshipAgent
+from app.agents.quality import QualityAgent
+from app.agents.genre import GenreAgent
+from app.agents.relationship import RelationshipAgent
 
 __all__ = ["QualityAgent", "GenreAgent", "RelationshipAgent"]

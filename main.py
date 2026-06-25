@@ -15,26 +15,27 @@ from app.services.entity_manager import EntityManager
 from app.services.state_manager import StateManager
 from app.services.context_agent import ContextAgent
 from app.services.data_agent import DataAgent
-from app.services.outline_generator import OutlineGenerator
 from app.services.status_tracker import StatusTracker
 from app.services.word_count_controller import WordCountController
 from app.services.chapter_generator import ChapterGenerator
-from app.services.chapter_review_service import ChapterReviewService
 from app.services.volume_manager import VolumeManager
 from app.services.setting_manager import SettingManager
-from app.services.agents.quality_agent import QualityAgent
-from app.services.agents.genre_agent import GenreAgent
-from app.services.agents.relationship_agent import RelationshipAgent
-from app.services.agents.conversation_agent import ConversationAgent
-from app.services.agents.story_diagnostics_agent import StoryDiagnosticsAgent
+from app.agents.quality import QualityAgent
+from app.agents.genre import GenreAgent
+from app.agents.relationship import RelationshipAgent
+from app.agents.conversation import ConversationAgent
+from app.agents.diagnostics import StoryDiagnosticsAgent
+from app.services.overall_outline_generator import OverallOutlineGenerator
+from app.services.volume_structure_generator import VolumeStructureGenerator
+from app.services.chapter_outline_generator import ChapterOutlineGenerator
 from app.core.chapter_linter import ChapterLinter  # noqa: E402
-from app.ai_core.rag_engine import RAGEngine
-from app.ai_core.llm_client import LLMClient
-from app.ai_core.prompt_indexer import PromptIndexer
-from app.ai_core.prompt_retriever import PromptRetriever
-from app.core.orchestrator import DAGOrchestrator
-from app.ai_core.tools import ToolRegistry
-from app.ai_core.community_detection import LouvainCommunityDetector
+from app.rag.engine import RAGEngine
+from app.llm.llm_client import LLMClient
+from app.rag.prompt_indexer import PromptIndexer
+from app.rag.prompt_retriever import PromptRetriever
+from app.rag.reference_indexer import ReferenceIndexer
+from app.rag.reference_retriever import ReferenceRetriever
+from app.knowledge.community_detection import LouvainCommunityDetector
 
 
 @asynccontextmanager
@@ -45,6 +46,10 @@ async def lifespan(app: FastAPI):
 
     # 初始化数据库
     app.state.db = DatabaseManager("./data/storycraft.db")
+
+    # 注入 DB 到会话路由（SQLite 持久化）
+    from app.api.conversation_routes import set_db_manager
+    set_db_manager(app.state.db)
 
     # 初始化 RAG 引擎
     app.state.rag_engine = RAGEngine(
@@ -64,17 +69,11 @@ async def lifespan(app: FastAPI):
     app.state.volume_manager = VolumeManager(app.state.db)
     app.state.setting_manager = SettingManager(app.state.db)
 
-    # §10: 初始化字数控制器（必须在 OutlineGenerator 之前）
+    # §10: 初始化字数控制器
     app.state.word_count_controller = WordCountController(llm_client=app.state.llm_client)
 
     # §11: 初始化角色状态追踪器（必须在 DataAgent 之前）
     app.state.status_tracker = StatusTracker(llm_client=app.state.llm_client)
-
-    app.state.outline_generator = OutlineGenerator(
-        db_manager=app.state.db,
-        llm_client=app.state.llm_client,
-        word_count_controller=app.state.word_count_controller,
-    )
 
     app.state.context_agent = ContextAgent(
         db_manager=app.state.db,
@@ -94,9 +93,6 @@ async def lifespan(app: FastAPI):
         llm_client=app.state.llm_client,
         status_tracker=app.state.status_tracker,
     )
-
-    # Phase 3: 初始化 DAG 编排引擎
-    app.state.orchestrator = DAGOrchestrator()
 
     # Phase 1: 初始化审查 Agent（QualityAgent + GenreAgent 替代 6 次独立 checker）
     app.state.quality_agent = QualityAgent(llm_client=app.state.llm_client)
@@ -126,15 +122,13 @@ async def lifespan(app: FastAPI):
         rag_engine=app.state.rag_engine,
     )
 
-    # 初始化章节生成器（Phase 3: DAG 编排模式，注入所有 Agent + P1 Lint/诊断）
+    # 初始化章节生成器
     app.state.chapter_generator = ChapterGenerator(
         db_manager=app.state.db,
         context_agent=app.state.context_agent,
         data_agent=app.state.data_agent,
-        outline_generator=app.state.outline_generator,
         llm_client=app.state.llm_client,
         relationship_agent=app.state.relationship_agent,
-        orchestrator=app.state.orchestrator,
         quality_agent=app.state.quality_agent,
         genre_agent=app.state.genre_agent,
         entity_manager=app.state.entity_manager,
@@ -145,24 +139,6 @@ async def lifespan(app: FastAPI):
         volume_manager=app.state.volume_manager,
     )
 
-    # 初始化章节审查服务（Phase 3: DAG 编排模式）
-    app.state.chapter_review_service = ChapterReviewService(
-        llm_client=app.state.llm_client,
-        entity_manager=app.state.entity_manager,
-        state_manager=app.state.state_manager,
-        quality_agent=app.state.quality_agent,
-        genre_agent=app.state.genre_agent,
-        orchestrator=app.state.orchestrator,
-    )
-
-    # Phase 3: 注册大纲生成 DAG 管道
-    from app.core.pipeline_definitions import build_outline_pipeline
-    outline_pipeline = build_outline_pipeline(
-        outline_generator=app.state.outline_generator,
-        project_manager=app.state.project_manager,
-    )
-    app.state.orchestrator.register("outline_generation", outline_pipeline)
-
     # Phase 4: 初始化对话 Agent（多轮创作讨论 + 意图翻译 + 任务委派）
     app.state.conversation_agent = ConversationAgent(
         llm_client=app.state.llm_client,
@@ -170,7 +146,6 @@ async def lifespan(app: FastAPI):
         entity_manager=app.state.entity_manager,
         state_manager=app.state.state_manager,
         project_manager=app.state.project_manager,
-        orchestrator=app.state.orchestrator,
         context_agent=app.state.context_agent,
     )
 
@@ -181,13 +156,10 @@ async def lifespan(app: FastAPI):
     )
     app.state.prompt_retriever = PromptRetriever(indexer=app.state.prompt_indexer)
 
-    # 初始化 Function Calling 工具注册表（接入数据库 + RAG 引擎）
-    app.state.tool_registry = ToolRegistry(
-        db_manager=app.state.db,
-        rag_engine=app.state.rag_engine,
-        entity_manager=app.state.entity_manager,
-    )
-    logger.info(f"ToolRegistry 初始化完成: {len(app.state.tool_registry.tool_schemas)} 个工具")
+    # Phase C: 初始化参考资料库（索引器 + 检索器）
+    app.state.reference_indexer = ReferenceIndexer(rag_engine=app.state.rag_engine)
+    app.state.reference_retriever = ReferenceRetriever(rag_engine=app.state.rag_engine, indexer=app.state.reference_indexer)
+    logger.info("[Phase C] 参考资料库索引器+检索器已初始化")
 
     # 首次启动时构建 prompt 索引（或强制重建）
     try:
@@ -196,7 +168,85 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.warning(f"Prompt 索引构建失败（非致命）: {e}")
 
-    logger.success("✅ StoryCraft 应用初始化完成")
+    # ── Phase C: 三层大纲生成器（Layer 1/2/3）──
+    app.state.overall_outline_generator = OverallOutlineGenerator(
+        llm_client=app.state.llm_client,
+        db_manager=app.state.db,
+    )
+    app.state.volume_structure_generator = VolumeStructureGenerator(
+        llm_client=app.state.llm_client,
+        db_manager=app.state.db,
+        volume_manager=app.state.volume_manager,
+    )
+    app.state.chapter_outline_generator = ChapterOutlineGenerator(
+        llm_client=app.state.llm_client,
+        db_manager=app.state.db,
+        rag_engine=app.state.rag_engine,
+        context_agent=app.state.context_agent,
+    )
+    logger.info("[Phase C] 三层大纲生成器已初始化")
+
+    # ── Phase B: LangGraph Plan-and-Execute 基础设施注入 ──
+    from app.llm.client import LLMAdapter
+    from app.core.plan_execute import set_plan_llm, get_conversation_graph
+    from app.core.react_executor import ReActExecutor, set_react_executor
+    from app.core.memory import MemoryManager, set_memory_manager
+    from app.tools.query_tools import set_services
+
+    # 1. LLM 适配器
+    app.state.llm_adapter = LLMAdapter(
+        api_key=app.state.llm_client.api_key,
+        base_url=app.state.llm_client.base_url,
+    )
+    set_plan_llm(app.state.llm_adapter)
+    logger.info("[Phase B] LLMAdapter 已注入")
+
+    # 2. 工具层服务注入
+    set_services({
+        "entity_manager": app.state.entity_manager,
+        "setting_manager": app.state.setting_manager,
+        "state_manager": app.state.state_manager,
+        "project_manager": app.state.project_manager,
+        "chapter_generator": app.state.chapter_generator,
+        "context_agent": app.state.context_agent,
+        "data_agent": app.state.data_agent,
+        "relationship_agent": app.state.relationship_agent,
+        "quality_agent": app.state.quality_agent,
+        "genre_agent": app.state.genre_agent,
+        "diagnostics_agent": app.state.diagnostics_agent,
+        "volume_manager": app.state.volume_manager,
+        "llm_client": app.state.llm_client,
+        "rag_engine": app.state.rag_engine,
+        "db_manager": app.state.db,
+        "db": app.state.db,
+        "overall_outline_generator": app.state.overall_outline_generator,
+        "volume_structure_generator": app.state.volume_structure_generator,
+        "chapter_outline_generator": app.state.chapter_outline_generator,
+        "reference_indexer": app.state.reference_indexer,
+        "reference_retriever": app.state.reference_retriever,
+    })
+    logger.info("[Phase B] 工具层服务已注入")
+
+    # 3. ReAct 执行器
+    app.state.react_executor = ReActExecutor(app.state.llm_adapter)
+    set_react_executor(app.state.react_executor)
+    logger.info("[Phase B] ReActExecutor 已注入")
+
+    # 4. 三层记忆管理器
+    app.state.memory_manager = MemoryManager(
+        chroma_client=app.state.rag_engine.chroma_client if app.state.rag_engine else None,
+        db_manager=app.state.db,
+        llm=app.state.llm_adapter,
+    )
+    set_memory_manager(app.state.memory_manager)
+    logger.info("[Phase B] MemoryManager 已注入")
+
+    # 5. ConversationAgent 注入 LangGraph 图
+    app.state.conversation_graph = get_conversation_graph()
+    app.state.conversation_agent.set_graph(app.state.conversation_graph)
+    logger.info("[Phase B] ConversationAgent ← LangGraph 图已注入")
+
+    logger.success("StoryCraft 应用初始化完成")
 
     yield
 
@@ -230,6 +280,7 @@ from app.api import (
     chapter_stream_routes, project_routes, chapter_routes,
     outline_routes, state_routes, entity_routes, review_routes,
     conversation_routes, volume_routes, setting_routes,
+    reference_routes,
 )
 
 # 项目级路由（前缀已内置 /api/v1/projects）
@@ -244,6 +295,9 @@ app.include_router(outline_routes.router, prefix="/api/v1/projects/{project_id}"
 app.include_router(state_routes.router, prefix="/api/v1/projects/{project_id}")
 app.include_router(setting_routes.router, prefix="/api/v1/projects/{project_id}")
 app.include_router(review_routes.router, prefix="/api/v1/projects/{project_id}")
+
+# 参考资料上传/管理路由
+app.include_router(reference_routes.router, prefix="/api/v1/projects/{project_id}")
 
 # 对话路由（前缀已内置 /api/v1/conversations，直接使用）
 app.include_router(conversation_routes.router)
@@ -267,8 +321,7 @@ async def health():
         "database": "connected",
         "rag_engine": "ready",
         "llm_client": "ready",
-        "orchestrator": "ready",
-        "pipelines": 3,  # chapter_generation + chapter_review + outline_generation
+        "langgraph": "ready",
     }
 
 

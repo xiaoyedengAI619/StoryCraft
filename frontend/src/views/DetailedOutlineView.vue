@@ -161,11 +161,12 @@ async function handleGenerate() {
           progress.value = 100
           message.value = '细纲生成完成！'
           generating.value = false
-          if ((data as any).detailed_outline) {
+          if ((data as any).detailed_outline && Array.isArray((data as any).detailed_outline) && (data as any).detailed_outline.length > 0) {
             outlineStore.detailedOutline = (data as any).detailed_outline
+            ElMessage.success('细纲生成成功！')
+          } else {
+            ElMessage.warning('细纲生成完成但内容为空，请重试')
           }
-          ElMessage.success('细纲生成成功！')
-          outlineStore.fetchDetailedOutline(projectId)
           break
         case 'error':
           generating.value = false

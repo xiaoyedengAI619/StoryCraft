@@ -11,7 +11,7 @@ export const outlineApi = {
     return api.get(`/projects/${projectId}/outline`)
   },
 
-  updateOutline(projectId: string, data: { content: string }): Promise<OutlineResponse> {
+  updateOutline(projectId: string, data: { outline: Record<string, any>; chapters: Array<{ chapter_number: number; title: string; word_count?: number }> }): Promise<OutlineResponse> {
     return api.put(`/projects/${projectId}/outline`, data)
   },
 

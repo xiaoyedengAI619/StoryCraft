@@ -15,8 +15,8 @@ import re
 from typing import Dict, Any, Optional
 from loguru import logger
 
-from app.ai_core.llm_client import LLMClient
-from app.models.state_models import (
+from app.llm.llm_client import LLMClient
+from app.pydantic_models.state_models import (
     HookType,
     HookStrength,
     CoolPointType,

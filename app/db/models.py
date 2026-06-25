@@ -2,7 +2,7 @@
 SQLite 数据库模型定义
 使用 SQLAlchemy ORM
 """
-from sqlalchemy import Column, String, Integer, Float, DateTime, JSON, Text, ForeignKey, UniqueConstraint
+from sqlalchemy import Column, String, Integer, Float, DateTime, JSON, Text, ForeignKey, UniqueConstraint, Boolean
 from sqlalchemy.orm import relationship, declarative_base
 from datetime import datetime
 
@@ -91,6 +91,7 @@ class Chapter(Base):
     word_count = Column(Integer, default=0)
     file_path = Column(String(500))  # 正文文件路径
     summary = Column(Text)  # 章节摘要
+    chapter_outline = Column(JSON)  # 章纲: {goal, conflict, key_scenes, pov_character, ...}
     content_hash = Column(String(64), default="")  # P3: SHA256 内容哈希，用于缓存跳过
     volume_id = Column(String(50), ForeignKey('volumes.volume_id'), nullable=True, index=True)
     created_at = Column(DateTime, default=datetime.now)
@@ -138,6 +139,9 @@ class Entity(Base):
     description = Column(Text)
     attributes = Column(JSON)  # 实体属性
     first_appearance_chapter = Column(Integer)
+    last_appearance_chapter = Column(Integer, default=0)  # 最近一次出场
+    is_hot = Column(Boolean, default=False)  # 是否为当前热点实体
+    status = Column(String(50), default="active")  # active/missing/dead/destroyed/archived
     created_at = Column(DateTime, default=datetime.now)
 
     # 关系
@@ -338,3 +342,120 @@ class WorldSetting(Base):
 
     # 关系
     project = relationship("Project", back_populates="world_setting", uselist=False)
+
+
+class WorldRule(Base):
+    """世界硬规则表 — 带作用域和过期条件"""
+    __tablename__ = 'world_rules'
+
+    rule_id = Column(String(50), primary_key=True)
+    project_id = Column(String(50), ForeignKey('projects.project_id'), nullable=False, index=True)
+    content = Column(Text, nullable=False)          # 规则内容
+    consequence = Column(Text, default="")           # 违反后果
+    scope = Column(String(20), default="global")     # global / volume / chapter
+    scope_ref = Column(String(100), default="")      # 作用域引用（卷号/章号）
+    is_active = Column(Boolean, default=True)        # 是否当前生效
+    created_at = Column(DateTime, default=datetime.now)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+
+# ══════════════════════════════════════════════
+# Phase D 补充表（ARCHITECTURE_REDESIGN.md §4.4）
+# ══════════════════════════════════════════════
+
+class BeatSheet(Base):
+    """节拍表 — 每卷核心冲突/高潮/钩子"""
+    __tablename__ = 'beat_sheets'
+
+    beat_id = Column(String(50), primary_key=True)
+    project_id = Column(String(50), ForeignKey('projects.project_id'), nullable=False, index=True)
+    volume_id = Column(String(50), ForeignKey('volumes.volume_id'), nullable=True)
+    volume_number = Column(Integer, default=0)
+    core_task = Column(Text, default="")
+    core_conflict = Column(Text, default="")
+    climax = Column(Text, default="")
+    stinger = Column(Text, default="")
+    beat_data = Column(JSON, default=dict)
+    created_at = Column(DateTime, default=datetime.now)
+
+
+class ChapterVersion(Base):
+    """章节版本历史 — 回退追踪"""
+    __tablename__ = 'chapter_versions'
+
+    version_id = Column(String(50), primary_key=True)
+    chapter_id = Column(String(50), ForeignKey('chapters.chapter_id'), nullable=False, index=True)
+    project_id = Column(String(50), ForeignKey('projects.project_id'), nullable=False)
+    chapter_number = Column(Integer, nullable=False)
+    version_number = Column(Integer, default=1)
+    content = Column(Text, default="")
+    word_count = Column(Integer, default=0)
+    change_summary = Column(Text, default="")
+    created_at = Column(DateTime, default=datetime.now)
+
+
+class UserPreference(Base):
+    """用户偏好配置 — 写作风格/节奏/爽点权重"""
+    __tablename__ = 'user_preferences'
+
+    pref_id = Column(String(50), primary_key=True)
+    user_id = Column(String(50), nullable=False, index=True)
+    project_id = Column(String(50), ForeignKey('projects.project_id'), nullable=True)
+    default_genre = Column(String(50), default="")
+    style_priority = Column(JSON, default=dict)
+    # {"pacing": 1.0, "shuang": 1.0, "consistency": 1.0,
+    #  "character_depth": 1.0, "dialogue_ratio": 1.0}
+    pacing_preference = Column(String(50), default="medium")  # slow/medium/fast
+    temperature = Column(Float, default=0.8)
+    max_chapter_words = Column(Integer, default=5000)
+    created_at = Column(DateTime, default=datetime.now)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+    __table_args__ = (
+        UniqueConstraint('user_id', 'project_id', name='uq_user_project_pref'),
+    )
+
+
+class ConversationSessionDB(Base):
+    """对话会话（SQLite 持久化）"""
+    __tablename__ = 'conversation_sessions'
+
+    session_id = Column(String(50), primary_key=True)
+    project_id = Column(String(50), ForeignKey('projects.project_id'), nullable=False, index=True)
+    title = Column(String(200), default='新对话')
+    novel_context = Column(JSON, default=dict)
+    created_at = Column(DateTime, default=datetime.now)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+    is_active = Column(Boolean, default=True)
+
+    messages = relationship('ConversationMessageDB', back_populates='session',
+                            cascade='all, delete-orphan', order_by='ConversationMessageDB.timestamp')
+
+
+class ConversationMessageDB(Base):
+    """对话消息（SQLite 持久化）"""
+    __tablename__ = 'conversation_messages'
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    session_id = Column(String(50), ForeignKey('conversation_sessions.session_id'), nullable=False, index=True)
+    role = Column(String(20), nullable=False)  # user / agent / system
+    content = Column(Text, nullable=False)
+    timestamp = Column(DateTime, default=datetime.now)
+    metadata_ = Column('metadata', JSON, default=dict)
+
+    session = relationship('ConversationSessionDB', back_populates='messages')
+
+
+class UserFeedbackLog(Base):
+    """用户反馈记录 — 好评/差评/修改指令提炼摘要"""
+    __tablename__ = 'user_feedback_logs'
+
+    feedback_id = Column(String(50), primary_key=True)
+    user_id = Column(String(50), nullable=False, index=True)
+    project_id = Column(String(50), ForeignKey('projects.project_id'), nullable=True)
+    session_id = Column(String(50), default="")
+    feedback_type = Column(String(50), nullable=False)  # positive/negative/correction/suggestion
+    original_message = Column(Text, default="")
+    refined_instruction = Column(Text, default="")
+    affected_tool = Column(String(100), default="")
+    created_at = Column(DateTime, default=datetime.now)

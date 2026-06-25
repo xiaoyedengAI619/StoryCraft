@@ -1,6 +1,6 @@
 """
 数据库管理器
-负责数据库连接、会话管理和初始化
+负责数据库连接、会话管理和初始化（通过 Alembic 迁移）
 """
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker, Session
@@ -15,96 +15,62 @@ class DatabaseManager:
     """数据库管理器"""
 
     def __init__(self, db_path: str = "./data/storycraft.db"):
-        """
-        初始化数据库管理器
-
-        Args:
-            db_path: 数据库文件路径
-        """
         self.db_path = db_path
 
-        # 确保数据目录存在
         db_file = Path(db_path)
         db_file.parent.mkdir(parents=True, exist_ok=True)
 
-        # 创建数据库引擎
         self.engine = create_engine(
             f"sqlite:///{db_path}",
-            echo=False,  # 设置为 True 可以看到 SQL 日志
-            connect_args={"check_same_thread": False}  # SQLite 多线程支持
+            echo=False,
+            connect_args={"check_same_thread": False}
         )
 
-        # 创建所有表
+        # 创建所有表（新数据库）
         Base.metadata.create_all(self.engine)
+
+        # 运行 Alembic 迁移（幂等，已应用的自动跳过）
+        self._run_alembic_migrations()
+
         logger.info(f"数据库初始化完成: {db_path}")
 
-        # Phase 2 自动迁移：为新字段做兼容处理
-        self._migrate_phase2()
-        # P3 自动迁移：SHA256 缓存
-        self._migrate_p3()
-        # 卷级结构迁移：为 chapters 表新增 volume_id
-        self._migrate_volume_chapter()
-
-        # 创建会话工厂
         self.SessionLocal = sessionmaker(
             autocommit=False,
             autoflush=False,
             bind=self.engine
         )
 
-    def _migrate_phase2(self):
-        """
-        Phase 2 数据库迁移：为 relationships 表新增情感/互动/阶段字段
-        SQLite ALTER TABLE 在列已存在时会抛错，try/except 安全处理
-        """
-        phase2_columns = [
-            ("mutual_emotion", "TEXT"),
-            ("interaction_summary", "TEXT"),
-            ("evolution_stage", "VARCHAR(50)"),
-            ("last_interaction_chapter", "INTEGER"),
-        ]
-        with self.engine.connect() as conn:
-            for col_name, col_type in phase2_columns:
-                try:
-                    conn.execute(
-                        f"ALTER TABLE relationships ADD COLUMN {col_name} {col_type}"
-                    )
-                    conn.commit()
-                    logger.info(f"数据库迁移: relationships.{col_name} 添加成功")
-                except Exception:
-                    # 列已存在，跳过
-                    pass
+    def _run_alembic_migrations(self):
+        """运行 Alembic 迁移到最新版本"""
+        try:
+            from alembic.config import Config
+            from alembic import command
+            import os
 
-    def _migrate_p3(self):
-        """P3 数据库迁移：为 chapters 表新增 content_hash 字段（SHA256 缓存）"""
-        with self.engine.connect() as conn:
-            try:
-                conn.execute(
-                    "ALTER TABLE chapters ADD COLUMN content_hash VARCHAR(64) DEFAULT ''"
-                )
-                conn.commit()
-                logger.info("数据库迁移: chapters.content_hash 添加成功")
-            except Exception:
-                pass
+            alembic_ini = os.path.join(
+                os.path.dirname(os.path.dirname(os.path.dirname(__file__))),
+                "alembic.ini"
+            )
+            if not os.path.exists(alembic_ini):
+                logger.warning("[Alembic] alembic.ini 未找到，跳过迁移")
+                return
 
-    def _migrate_volume_chapter(self):
-        """卷级结构迁移：为 chapters 表新增 volume_id 字段"""
-        with self.engine.connect() as conn:
-            try:
-                conn.execute(
-                    "ALTER TABLE chapters ADD COLUMN volume_id VARCHAR(50)"
-                )
-                conn.commit()
-                logger.info("数据库迁移: chapters.volume_id 添加成功")
-            except Exception:
-                pass
-            try:
-                conn.execute(
-                    "CREATE INDEX IF NOT EXISTS ix_chapters_volume_id ON chapters(volume_id)"
-                )
-                conn.commit()
-            except Exception:
-                pass
+            alembic_cfg = Config(alembic_ini)
+            # 覆盖 DB URL（支持自定义路径）
+            alembic_cfg.set_main_option(
+                "sqlalchemy.url",
+                f"sqlite:///{os.path.abspath(self.db_path)}"
+            )
+            # 禁用 alembic 自己的日志输出
+            alembic_cfg.set_section_option("logger_alembic", "level", "WARNING")
+            alembic_cfg.set_section_option("logger_sqlalchemy", "level", "WARNING")
+
+            with self.engine.connect() as conn:
+                alembic_cfg.attributes['connection'] = conn
+                command.upgrade(alembic_cfg, "head")
+            logger.info("[Alembic] 数据库迁移完成")
+        except Exception as e:
+            logger.warning(f"[Alembic] 迁移跳过: {e}")
 
     @contextmanager
     def get_session(self) -> Session:

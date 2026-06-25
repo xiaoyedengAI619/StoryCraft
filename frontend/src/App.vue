@@ -1,6 +1,6 @@
 <template>
-  <el-config-provider :locale="locale" :theme="isDark ? 'dark' : 'light'">
-    <div class="app-shell">
+  <el-config-provider :locale="locale">
+    <div class="app-shell" :class="isDark ? 'dark' : ''">
       <AppSidebar />
       <div class="app-main">
         <AppHeader />

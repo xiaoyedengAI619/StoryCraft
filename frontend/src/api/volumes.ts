@@ -31,7 +31,11 @@ export const volumeApi = {
     return api.get(`/projects/${projectId}/volumes/${volumeId}/beats`)
   },
 
-  saveBeatSheet(projectId: string, volumeId: string, data: { beats: any[] }): Promise<BeatSheetResponse> {
+  saveBeatSheet(projectId: string, volumeId: string, data: {
+    core_conflict?: string; climax?: string; promise?: any;
+    catalyst?: any; crisis_chain?: any[]; mid_reversal?: any;
+    lowest_point?: any; payoff?: any;
+  }): Promise<BeatSheetResponse> {
     return api.put(`/projects/${projectId}/volumes/${volumeId}/beats`, data)
   },
 
@@ -40,7 +44,7 @@ export const volumeApi = {
     return api.get(`/projects/${projectId}/volumes/${volumeId}/timeline`)
   },
 
-  saveTimeline(projectId: string, volumeId: string, data: { entries: any[] }): Promise<TimelineResponse> {
+  saveTimeline(projectId: string, volumeId: string, data: { timeline: any[] }): Promise<TimelineResponse> {
     return api.put(`/projects/${projectId}/volumes/${volumeId}/timeline`, data)
   },
 

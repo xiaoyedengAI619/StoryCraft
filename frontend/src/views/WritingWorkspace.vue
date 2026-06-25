@@ -1,462 +1,359 @@
 <template>
-  <div class="writing-workspace">
-    <!-- 左侧边栏：章节列表 -->
-    <ChapterSidebar
-      :chapters="chapterStore.chapters"
-      :currentChapterNum="currentChapterNum"
-      @select="handleChapterSelect"
-      @reorder="handleReorder"
-      @addChapter="showAddChapterDialog = true"
-    />
+  <div class="writing-page">
+    <!-- 左侧：章节列表 -->
+    <aside class="ww-sidebar">
+      <ChapterList
+        :chapters="chapterStore.chapters"
+        :active-num="currentChapterNum"
+        @select="handleChapterSelect"
+      />
+      <div class="ww-sidebar-footer">
+        <el-button size="small" text @click="showAddChapterDialog = true" :icon="'Plus'">
+          添加章节
+        </el-button>
+      </div>
+    </aside>
 
     <!-- 中央编辑区 -->
-    <div class="editor-area">
+    <main class="ww-main">
       <!-- 工具栏 -->
-      <div class="toolbar">
+      <div class="ww-toolbar">
         <div class="toolbar-left">
           <el-button
             :type="hasUnsavedChanges ? 'primary' : 'default'"
             size="small"
-            :loading="autoSave.saving"
+            :loading="manualSaving"
             @click="handleManualSave"
             :icon="'Upload'"
           >
-            <template v-if="autoSave.saving">保存中...</template>
+            <template v-if="manualSaving">保存中...</template>
             <template v-else-if="hasUnsavedChanges">保存 *</template>
             <template v-else>已保存</template>
           </el-button>
-          <span v-if="autoSave.lastSaved" class="save-time">
-            {{ formatSaveTime(autoSave.lastSaved as any) }}
-          </span>
+          <span v-if="autoSaveLastTime" class="save-time">{{ formatSaveTime(autoSaveLastTime) }}</span>
         </div>
 
         <div class="toolbar-center">
           <span class="chapter-label">
             {{ currentChapterNum > 0 ? `第 ${currentChapterNum} 章` : '未选择章节' }}
           </span>
-          <span v-if="wordCount > 0" class="word-count">
-            {{ wordCount.toLocaleString() }} 字
+          <span v-if="wordCount > 0" class="word-count">{{ wordCount.toLocaleString() }} 字</span>
+          <span v-if="chapterStore.currentChapter?.title" class="chapter-name">
+            — {{ chapterStore.currentChapter.title }}
           </span>
         </div>
 
         <div class="toolbar-right">
           <el-button
-            type="primary"
             size="small"
-            :loading="chapterStore.generating"
-            :disabled="!currentChapterNum || chapterStore.generating"
-            @click="openPreGenDialog"
-            :icon="'MagicStick'"
+            @click="router.push('/project/' + projectId + '/outline')"
           >
-            {{ chapterStore.generating ? '生成中...' : 'AI 生成' }}
+            大纲
           </el-button>
           <el-button
             size="small"
-            :icon="briefPanelVisible ? 'ArrowRight' : 'ArrowLeft'"
-            @click="toggleBriefPanel"
-            :title="briefPanelVisible ? '收起简报面板' : '展开简报面板'"
+            :disabled="!currentChapterNum"
+            @click="router.push('/project/' + projectId + '/chapter-outline/' + currentChapterNum)"
           >
+            章纲
+          </el-button>
+          <el-button
+            type="primary"
+            size="small"
+            :loading="isGenerating"
+            :disabled="!currentChapterNum || isGenerating"
+            @click="openPreGenDialog"
+            :icon="'MagicStick'"
+          >
+            {{ isGenerating ? '生成中...' : 'AI 生成' }}
           </el-button>
         </div>
       </div>
 
+      <!-- 生成进度 -->
+      <AgentThinkingIndicator
+        v-if="isGenerating"
+        state="generating"
+        tool-name="章节正文"
+        :elapsed="genState.elapsed"
+        class="ww-thinking"
+      />
+
       <!-- 编辑器 -->
-      <div class="editor-container">
-        <MarkdownEditor
-          v-model="editorContent"
-        />
+      <div class="ww-editor">
+        <MarkdownEditor v-model="editorContent" />
       </div>
 
-      <!-- 生成流式展示 -->
-      <div v-if="chapterStore.generating && streamingText" class="streaming-overlay">
-        <SseStreamRenderer
-          :text="streamingText"
-          :isStreaming="chapterStore.generating"
-        />
+      <!-- 流式生成展示 -->
+      <div v-if="isGenerating && streamText" class="ww-stream">
+        <SseStreamRenderer :text="streamText" :is-streaming="isGenerating" />
       </div>
 
-      <!-- 底部标签页：审查/问题/实体 -->
-      <div class="bottom-panel">
+      <!-- 底部标签 -->
+      <div class="ww-bottom">
         <el-tabs v-model="bottomTab" class="bottom-tabs">
-          <el-tab-pane label="内容" name="content">
-            <div class="bottom-panel-body" v-if="chapterStore.currentChapter">
-              <div class="info-row">
-                <span class="info-label">标题</span>
-                <el-input
-                  v-model="chapterTitle"
-                  size="small"
-                  placeholder="章节标题"
-                  @blur="handleTitleChange"
-                />
-              </div>
-              <div class="info-row">
+          <el-tab-pane label="章节信息" name="info">
+            <div class="info-grid" v-if="chapterStore.currentChapter">
+              <div class="info-item">
                 <span class="info-label">字数</span>
                 <span>{{ wordCount.toLocaleString() }} 字</span>
               </div>
-              <div class="info-row">
+              <div class="info-item">
                 <span class="info-label">状态</span>
                 <el-tag size="small">{{ statusLabel }}</el-tag>
               </div>
-              <div class="info-row" v-if="chapterStore.currentChapter.user_instruction">
-                <span class="info-label">用户指令</span>
+              <div class="info-item" v-if="chapterStore.currentChapter.user_instruction">
+                <span class="info-label">指令</span>
                 <span class="info-value">{{ chapterStore.currentChapter.user_instruction }}</span>
               </div>
             </div>
-            <div v-else class="bottom-empty">未选择章节</div>
           </el-tab-pane>
 
           <el-tab-pane label="审查" name="review">
-            <div class="bottom-panel-body" v-if="reviewStore.reviewResult">
-              <div class="review-overall">
-                <span class="review-score-label">综合评分</span>
-                <el-progress
-                  :percentage="reviewScore"
-                  :color="reviewScoreColor"
-                  :stroke-width="8"
-                />
+            <div v-if="reviewStore.reviewResult" class="review-info">
+              <div class="review-score">
+                <span>综合评分</span>
+                <el-progress :percentage="reviewScore" :color="reviewScoreColor" :stroke-width="6" />
               </div>
-              <div
-                v-for="dim in reviewStore.reviewResult.dimensions"
-                :key="dim.name"
-                class="review-dimension"
-              >
+              <div v-for="dim in reviewStore.reviewResult.dimensions" :key="dim.name" class="review-dim">
                 <span class="dim-label">{{ dim.label }}</span>
+                <el-progress :percentage="Math.round((dim.score / dim.max_score) * 100)" :stroke-width="4" :show-text="false" />
                 <span class="dim-score">{{ dim.score }}/{{ dim.max_score }}</span>
               </div>
-              <el-button
-                size="small"
-                text
-                type="primary"
-                :loading="reviewStore.reviewing"
-                @click="handleReview"
-              >
-                重新审查
-              </el-button>
             </div>
-            <div class="bottom-empty" v-else-if="!reviewStore.loading">
-              <el-button size="small" text @click="handleReview" :loading="reviewStore.reviewing">
-                开始审查
-              </el-button>
+            <div v-else class="review-empty">
+              <span>暂无审查结果</span>
+              <el-button size="small" text @click="handleReview" :loading="reviewStore.loading">执行审查</el-button>
             </div>
-            <div v-else class="bottom-empty" v-loading="true"></div>
           </el-tab-pane>
 
-          <el-tab-pane label="问题" name="issues">
-            <div class="bottom-panel-body" v-if="reviewStore.reviewResult?.issues?.length">
-              <div
-                v-for="issue in reviewStore.reviewResult.issues"
-                :key="issue.issue_id"
-                class="issue-item"
-              >
-                <el-tag
-                  :type="issue.type === 'error' ? 'danger' : issue.type === 'warning' ? 'warning' : 'info'"
-                  size="small"
-                  class="issue-tag"
-                >
-                  {{ issue.type === 'error' ? '错误' : issue.type === 'warning' ? '警告' : '建议' }}
-                </el-tag>
-                <span class="issue-desc">{{ issue.description }}</span>
-              </div>
-            </div>
-            <div class="bottom-empty" v-else-if="reviewStore.reviewResult">
-              无问题
-            </div>
-            <div class="bottom-empty" v-else>请先执行审查</div>
-          </el-tab-pane>
-
-          <el-tab-pane label="实体" name="entities">
-            <div class="bottom-panel-body" v-if="entityStore.entities.length > 0">
-              <div class="entity-list-compact">
-                <div
-                  v-for="entity in entityStore.entities.slice(0, 20)"
-                  :key="entity.entity_id"
-                  class="entity-chip"
-                >
-                  <el-tag :type="entityTypeColor(entity.type)" size="small">
-                    {{ entity.name }}
-                  </el-tag>
-                </div>
-              </div>
-              <div v-if="entityStore.entities.length > 20" class="entity-more">
-                还有 {{ entityStore.entities.length - 20 }} 个实体...
-              </div>
-            </div>
-            <div class="bottom-empty" v-else-if="!entityStore.loading">
-              暂无实体
-            </div>
-            <div v-else class="bottom-empty" v-loading="true"></div>
+          <el-tab-pane label="Agent 日志" name="agent">
+            <ToolCallTrace :calls="agentCalls" />
           </el-tab-pane>
         </el-tabs>
       </div>
-    </div>
+    </main>
 
-    <!-- 右侧简报面板 -->
-    <BriefPanel
-      :brief="chapterStore.brief"
-      :visible="briefPanelVisible"
-      @hide="briefPanelVisible = false"
-    />
+    <!-- 浮动AI -->
+    <FloatingAIChat />
 
-    <!-- 生成前置面板 -->
-    <el-dialog
-      v-model="showPreGenDialog"
-      title="AI 生成设置"
-      width="520px"
-      :close-on-click-modal="false"
-    >
-      <div class="pre-gen-form">
-        <div class="pre-gen-info">
-          <el-icon :size="16"><InfoFilled /></el-icon>
-          <span>将为第 {{ currentChapterNum }} 章生成内容</span>
-        </div>
-        <el-form label-position="top">
-          <el-form-item label="用户指令（可选）">
-            <el-input
-              v-model="userInstruction"
-              type="textarea"
-              :rows="4"
-              :placeholder="'给 AI 的额外指令，例如：这一章要有战斗场面，突出主角的成长...'"
-              maxlength="500"
-              show-word-limit
-            />
-          </el-form-item>
-        </el-form>
+    <!-- 生成对话框 -->
+    <el-dialog v-model="showPreGenDialog" title="AI 生成设置" width="500px" :close-on-click-modal="false">
+      <div class="pre-gen-info">
+        将为第 {{ currentChapterNum }} 章生成内容
       </div>
+      <el-form label-position="top" class="pre-gen-form">
+        <el-form-item label="用户指令（可选）">
+          <el-input
+            v-model="userInstruction"
+            type="textarea"
+            :rows="4"
+            placeholder="例如：这一章要有战斗场面，突出主角的成长..."
+            maxlength="500"
+            show-word-limit
+          />
+        </el-form-item>
+      </el-form>
       <template #footer>
         <el-button @click="showPreGenDialog = false">取消</el-button>
-        <el-button type="primary" @click="handleGenerate" :loading="chapterStore.generating">
-          开始生成
-        </el-button>
+        <el-button type="primary" @click="handleGenerate" :loading="isGenerating">开始生成</el-button>
       </template>
     </el-dialog>
 
     <!-- 添加章节对话框 -->
-    <el-dialog
-      v-model="showAddChapterDialog"
-      title="添加章节"
-      width="400px"
-    >
+    <el-dialog v-model="showAddChapterDialog" title="添加章节" width="400px">
       <el-form label-position="top">
         <el-form-item label="章节标题">
-          <el-input v-model="newChapterTitle" placeholder="可选" />
+          <el-input v-model="newChapterTitle" placeholder="可选，留空自动生成" />
         </el-form-item>
       </el-form>
       <template #footer>
         <el-button @click="showAddChapterDialog = false">取消</el-button>
-        <el-button type="primary" @click="handleAddChapter" :loading="chapterStore.loading">
-          添加
-        </el-button>
+        <el-button type="primary" @click="handleAddChapter" :loading="chapterStore.loading">添加</el-button>
       </template>
     </el-dialog>
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, computed, watch, onMounted, onUnmounted, nextTick } from 'vue'
+import { ref, computed, watch, onMounted, nextTick } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import type { Chapter, WritingBrief } from '@/types'
 import { useChapterStore } from '@/stores/chapter'
 import { useProjectStore } from '@/stores/project'
 import { useReviewStore } from '@/stores/review'
 import { useEntityStore } from '@/stores/entity'
-import { useSSE } from '@/composables/useSSE'
-import { useAutoSave } from '@/composables/useAutoSave'
-import ChapterSidebar from '@/components/writing/ChapterSidebar.vue'
+import { useGeneration } from '@/composables/useGeneration'
+import { useUndoRedo } from '@/composables/useUndoRedo'
+import ChapterList from '@/components/writing/ChapterList.vue'
 import MarkdownEditor from '@/components/writing/MarkdownEditor.vue'
-import BriefPanel from '@/components/writing/BriefPanel.vue'
 import SseStreamRenderer from '@/components/writing/SseStreamRenderer.vue'
+import AgentThinkingIndicator from '@/components/chat/AgentThinkingIndicator.vue'
+import ToolCallTrace from '@/components/chat/ToolCallTrace.vue'
+import FloatingAIChat from '@/components/chat/FloatingAIChat.vue'
+import type { ToolCall } from '@/components/chat/ToolCallTrace.vue'
 
 const route = useRoute()
 const router = useRouter()
-
 const chapterStore = useChapterStore()
 const projectStore = useProjectStore()
 const reviewStore = useReviewStore()
 const entityStore = useEntityStore()
-const { connect, disconnect } = useSSE()
+const { getState, startGeneration } = useGeneration()
 
-// 路由参数
 const projectId = computed(() => route.params.id as string)
 const routeChapterNum = computed(() => {
   const num = route.params.chapterNum
   return num ? parseInt(num as string, 10) : 0
 })
 
-// 当前章节号
-const currentChapterNum = ref<number>(0)
+const currentChapterNum = ref(0)
 const editorContent = ref('')
 const chapterTitle = ref('')
-
-// UI 状态
-const briefPanelVisible = ref(true)
+const manualSaving = ref(false)
+const bottomTab = ref('info')
+const briefPanelVisible = ref(false)
 const showPreGenDialog = ref(false)
 const showAddChapterDialog = ref(false)
 const userInstruction = ref('')
-const streamingText = ref('')
-const bottomTab = ref('content')
 const newChapterTitle = ref('')
+const agentCalls = ref<ToolCall[]>([])
 
-// 自动保存
-const autoSave = useAutoSave(
+// 全局生成状态（切换章节不丢失）
+const genState = computed(() => getState(projectId.value, currentChapterNum.value))
+const streamText = computed(() => genState.value?.streamingText || '')
+const isGenerating = computed(() => genState.value?.status === 'generating')
+
+// 撤销/重做（正文编辑器，去抖：停输入 1 秒后才推栈）
+const undoRedo = useUndoRedo(
   () => editorContent.value,
-  async (content: string) => {
-    if (!currentChapterNum.value) return
-    await chapterStore.saveContent(projectId.value, currentChapterNum.value, content, chapterTitle.value)
-  },
-  3000,
+  (val) => { editorContent.value = val },
 )
+let undoDebounce: ReturnType<typeof setTimeout> | null = null
+let lastPushedContent = ''
+let autoSaveDebounce: ReturnType<typeof setTimeout> | null = null
+const autoSaveLastContent = ref<string | null>(null)
+const autoSaveLastTime = ref<string | null>(null)
+const hasUnsavedChanges = computed(() => editorContent.value !== autoSaveLastContent.value)
 
-const hasUnsavedChanges = computed(() => {
-  return editorContent.value !== chapterStore.savedContent
+watch(editorContent, (newVal) => {
+  if (undoDebounce) clearTimeout(undoDebounce)
+  undoDebounce = setTimeout(() => {
+    if (newVal !== lastPushedContent) {
+      undoRedo.pushState()
+      lastPushedContent = newVal
+    }
+  }, 1000)
+  // 自动保存：生成中不触发（由 done 回调统一保存），避免覆盖正在流式输出的内容
+  if (autoSaveDebounce) clearTimeout(autoSaveDebounce)
+  autoSaveDebounce = setTimeout(async () => {
+    if (!currentChapterNum.value || !newVal || genState.value?.status === 'generating') return
+    try {
+      await chapterStore.saveContent(projectId.value, currentChapterNum.value, newVal, chapterTitle.value)
+      autoSaveLastContent.value = newVal
+      autoSaveLastTime.value = new Date().toISOString()
+    } catch {}
+  }, 3000)
 })
 
-// 字数统计
 const wordCount = computed(() => {
   const text = editorContent.value || ''
-  // 中文字符 + 英文单词
-  const chineseChars = (text.match(/[\u4e00-\u9fff]/g) || []).length
-  const englishWords = (text.match(/[a-zA-Z]+/g) || []).length
-  return chineseChars + englishWords
+  return (text.match(/[一-鿿]/g) || []).length + (text.match(/[a-zA-Z]+/g) || []).length
 })
 
-// 审查评分
 const reviewScore = computed(() => {
   if (!reviewStore.reviewResult?.overall_score) return 0
   return Math.round(reviewStore.reviewResult.overall_score * 100)
 })
 
 const reviewScoreColor = computed(() => {
-  const s = reviewScore.value
-  if (s >= 80) return 'var(--sc-success)'
-  if (s >= 60) return 'var(--sc-warning)'
+  if (reviewScore.value >= 80) return 'var(--sc-success)'
+  if (reviewScore.value >= 60) return 'var(--sc-warning)'
   return 'var(--sc-danger)'
 })
 
 const statusLabel = computed(() => {
-  const status = chapterStore.currentChapter?.status
-  const map: Record<string, string> = {
-    draft: '草稿',
-    writing: '写作中',
-    completed: '已完成',
-    reviewed: '已审查',
-  }
-  return map[status || ''] || status || '未知'
+  const map: Record<string, string> = { draft: '草稿', writing: '写作中', completed: '已完成', reviewed: '已审查' }
+  return map[chapterStore.currentChapter?.status || ''] || '未知'
 })
-
-function entityTypeColor(type: string) {
-  const map: Record<string, '' | 'primary' | 'success' | 'warning' | 'danger' | 'info'> = {
-    character: 'primary',
-    location: 'success',
-    item: 'warning',
-    faction: 'danger',
-  }
-  return map[type] || 'info'
-}
 
 function formatSaveTime(dateLike: string | null): string {
   if (!dateLike) return ''
   try {
     const d = new Date(dateLike)
-    if (isNaN(d.getTime())) return dateLike
-    return d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
-  } catch {
-    return dateLike
-  }
+    return isNaN(d.getTime()) ? dateLike : d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
+  } catch { return dateLike }
 }
 
-// 初始化
 async function init() {
   const pid = projectId.value
   if (!pid) return
-
   try {
     await projectStore.fetchProject(pid)
     await chapterStore.fetchChapters(pid)
     await entityStore.fetchEntities(pid)
-
     const chapters = chapterStore.chapters
-    if (routeChapterNum.value > 0) {
-      currentChapterNum.value = routeChapterNum.value
-    } else if (chapters.length > 0) {
-      currentChapterNum.value = chapters[0].chapter_number
-    }
-
-    if (currentChapterNum.value > 0) {
-      await loadChapter(currentChapterNum.value)
-    }
+    currentChapterNum.value = routeChapterNum.value > 0 ? routeChapterNum.value : chapters[0]?.chapter_number || 0
+    if (currentChapterNum.value > 0) await loadChapter(currentChapterNum.value)
   } catch (e: any) {
     ElMessage.error('初始化失败: ' + e.message)
   }
 }
 
-async function loadChapter(chapterNum: number) {
+async function loadChapter(num: number) {
   try {
-    await chapterStore.fetchChapter(projectId.value, chapterNum)
-    editorContent.value = chapterStore.content
+    await chapterStore.fetchChapter(projectId.value, num)
+    editorContent.value = chapterStore.content || ''
     chapterTitle.value = chapterStore.currentChapter?.title || ''
-    autoSave.reset()
-
-    // 加载审查
-    reviewStore.fetchReview(projectId.value, chapterNum)
+    autoSaveLastContent.value = chapterStore.content || ''
+    reviewStore.fetchReview(projectId.value, num).catch(() => {})
   } catch (e: any) {
+    // 章节不存在 → 自动创建占位
+    if (e?.message?.includes('不存在')) {
+      try {
+        await chapterStore.createChapter(projectId.value, { chapter_number: num, title: `第 ${num} 章` })
+        editorContent.value = ''
+        chapterTitle.value = `第 ${num} 章`
+        autoSaveLastContent.value = ''
+      } catch {}
+      return
+    }
     ElMessage.error('加载章节失败: ' + e.message)
   }
 }
 
-// 章节切换
-function handleChapterSelect(chapterNum: number) {
-  if (chapterNum === currentChapterNum.value) return
-  currentChapterNum.value = chapterNum
-  router.push(`/project/${projectId.value}/write/${chapterNum}`)
-  loadChapter(chapterNum)
-}
-
-// 排序
-async function handleReorder(newOrder: number[]) {
-  if (!projectId.value) return
-  try {
-    const api = await import('@/api/chapters')
-    await api.chapterApi.reorder(projectId.value, { chapter_order: newOrder })
-    ElMessage.success('排序已保存')
-  } catch (e: any) {
-    ElMessage.error('排序失败: ' + e.message)
+function handleChapterSelect(num: number) {
+  if (num === currentChapterNum.value) return
+  // 提示后台生成状态
+  const prevState = getState(projectId.value, num)
+  if (prevState.status === 'generating') {
+    ElMessage.info(`第 ${num} 章正在生成中，切换后可继续查看进度`)
   }
+  currentChapterNum.value = num
+  router.push(`/project/${projectId.value}/write/${num}`)
+  loadChapter(num)
 }
 
-// 手动保存
 async function handleManualSave() {
   if (!currentChapterNum.value) return
+  manualSaving.value = true
   try {
     await chapterStore.saveContent(projectId.value, currentChapterNum.value, editorContent.value, chapterTitle.value)
-    autoSave.lastSaved.value = editorContent.value
+    autoSaveLastContent.value = editorContent.value
+    autoSaveLastTime.value = new Date().toISOString()
     ElMessage.success('保存成功')
   } catch (e: any) {
     ElMessage.error('保存失败: ' + e.message)
+  } finally {
+    manualSaving.value = false
   }
 }
 
-// 标题修改
-async function handleTitleChange() {
-  if (!currentChapterNum.value) return
-  try {
-    await chapterStore.saveContent(projectId.value, currentChapterNum.value, editorContent.value, chapterTitle.value)
-  } catch {
-    // 静默失败，自动保存会重试
-  }
-}
-
-// 添加章节
 async function handleAddChapter() {
   const nextNum = chapterStore.chapters.length > 0
-    ? Math.max(...chapterStore.chapters.map(c => c.chapter_number)) + 1
-    : 1
-
+    ? Math.max(...chapterStore.chapters.map(c => c.chapter_number)) + 1 : 1
   try {
-    await chapterStore.createChapter(projectId.value, {
-      chapter_number: nextNum,
-      title: newChapterTitle.value || `第 ${nextNum} 章`,
-    })
+    await chapterStore.createChapter(projectId.value, { chapter_number: nextNum, title: newChapterTitle.value || `第 ${nextNum} 章` })
     showAddChapterDialog.value = false
     newChapterTitle.value = ''
     ElMessage.success('章节已添加')
@@ -466,129 +363,89 @@ async function handleAddChapter() {
   }
 }
 
-// 审查
 async function handleReview() {
   if (!currentChapterNum.value) return
   try {
-    await reviewStore.reviewChapter(projectId.value, currentChapterNum.value, {
-      content: chapterStore.content,
-      context: '',
-    })
+    await reviewStore.reviewChapter(projectId.value, currentChapterNum.value, { content: chapterStore.content, context: '' })
     ElMessage.success('审查完成')
   } catch (e: any) {
     ElMessage.error('审查失败: ' + e.message)
   }
 }
 
-// 简报面板开关
-function toggleBriefPanel() {
-  briefPanelVisible.value = !briefPanelVisible.value
-}
-
-// 前置生成面板
 function openPreGenDialog() {
   userInstruction.value = ''
   showPreGenDialog.value = true
 }
 
-// 生成流程
 async function handleGenerate() {
   showPreGenDialog.value = false
-  chapterStore.setGenerating(true)
-  streamingText.value = ''
+  const genChapterNum = currentChapterNum.value
+  agentCalls.value = []
 
-  const project = projectStore.currentProject
-
-  try {
-    await connect({
+  await startGeneration(
+    projectId.value,
+    genChapterNum,
+    `第 ${genChapterNum} 章`,
+    {
       url: `/api/v1/projects/${projectId.value}/chapters/generate/stream`,
-      method: 'POST',
       body: {
-        chapter_number: currentChapterNum.value,
-        genre: project?.genre || '',
+        project_id: projectId.value,
+        chapter_number: genChapterNum,
         user_instruction: userInstruction.value,
-        current_context: editorContent.value || undefined,
       },
-      onMessage: (eventType, data) => {
-        switch (eventType) {
-          case 'brief':
-            chapterStore.setBrief(data as WritingBrief)
-            break
-          case 'content':
-            if (typeof data === 'string') {
-              streamingText.value += data
-              editorContent.value += data
-            }
-            break
-          case 'post_processing':
-            streamingText.value += '\n\n[后处理中...]\n'
-            break
-          case 'result':
-            chapterStore.setPostResult(data)
-            streamingText.value += '\n[后处理完成]\n'
-            break
-          case 'done':
-            chapterStore.setGenerating(false)
-            if (data?.word_count) {
-              ElMessage.success(`生成完成，共 ${data.word_count} 字`)
-            }
-            break
-          case 'error':
-            chapterStore.setGenerating(false)
-            ElMessage.error(data?.error || '生成失败')
-            break
+      onEvent: (eventType, data) => {
+        if (eventType === 'post_processing') {
+          agentCalls.value.push({
+            tool_name: (data as any).tool || 'data_agent',
+            permission: 'auto',
+            status: 'done',
+            result: typeof data === 'string' ? data : JSON.stringify(data),
+          })
+          return true
         }
+        return false
       },
-      onError: (err) => {
-        chapterStore.setGenerating(false)
-        ElMessage.error('生成连接失败: ' + err.message)
+      onDone: async (_result, fullText) => {
+        if (currentChapterNum.value === genChapterNum && fullText) {
+          editorContent.value = fullText
+          autoSaveLastContent.value = fullText
+        }
+        if (fullText) {
+          await chapterStore.saveContent(projectId.value, genChapterNum, fullText, undefined)
+        }
+        await chapterStore.fetchChapters(projectId.value)
       },
-      onComplete: () => {
-        chapterStore.setGenerating(false)
-        autoSave.trigger()
-      },
-    })
-  } catch (e: any) {
-    chapterStore.setGenerating(false)
-    ElMessage.error('生成失败: ' + e.message)
-  }
+    },
+  )
 }
 
-// 监听 editorContent 变化触发自动保存
-watch(editorContent, () => {
-  if (chapterStore.generating) return
-  autoSave.trigger()
-})
-
-// 键盘快捷键 Ctrl+S
-function handleKeydown(e: KeyboardEvent) {
-  if ((e.ctrlKey || e.metaKey) && e.key === 's') {
-    e.preventDefault()
-    handleManualSave()
-  }
-}
-
-onMounted(() => {
-  init()
-  document.addEventListener('keydown', handleKeydown)
-})
-
-onUnmounted(() => {
-  disconnect()
-  document.removeEventListener('keydown', handleKeydown)
-  autoSave.cancel()
-})
+onMounted(init)
+// 注意：不在这里 disconnect，生成由 useGeneration 全局管理，页面切换不中断
 </script>
 
 <style scoped>
-.writing-workspace {
+.writing-page {
   display: flex;
   height: 100%;
-  overflow: hidden;
 }
 
-/* 中央编辑区 */
-.editor-area {
+/* 左侧栏 */
+.ww-sidebar {
+  width: 220px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.ww-sidebar-footer {
+  padding: var(--sc-space-xs) var(--sc-space-md);
+  border-top: 1px solid var(--sc-border);
+  background: var(--sc-bg-elevated);
+}
+
+/* 中间 */
+.ww-main {
   flex: 1;
   display: flex;
   flex-direction: column;
@@ -596,220 +453,145 @@ onUnmounted(() => {
   overflow: hidden;
 }
 
-/* 工具栏 */
-.toolbar {
+.ww-toolbar {
   display: flex;
-  align-items: center;
   justify-content: space-between;
-  padding: 0 var(--sc-space-md);
-  height: 44px;
+  align-items: center;
+  padding: var(--sc-space-sm) var(--sc-space-lg);
+  border-bottom: 1px solid var(--sc-border);
   flex-shrink: 0;
-  background: var(--sc-bg-elevated);
-  border-bottom: 1px solid var(--sc-border-light);
-  gap: var(--sc-space-md);
 }
 
-.toolbar-left {
-  display: flex;
-  align-items: center;
-  gap: var(--sc-space-sm);
-  min-width: 160px;
-}
+.toolbar-left { display: flex; align-items: center; gap: var(--sc-space-xs); }
+.toolbar-center { display: flex; align-items: center; gap: var(--sc-space-xs); }
+.toolbar-right { display: flex; gap: var(--sc-space-xs); }
 
 .save-time {
   font-size: var(--sc-font-size-small);
   color: var(--sc-text-disabled);
-  white-space: nowrap;
-}
-
-.toolbar-center {
-  display: flex;
-  align-items: center;
-  gap: var(--sc-space-md);
 }
 
 .chapter-label {
-  font-size: var(--sc-font-size-caption);
   font-weight: 600;
   color: var(--sc-text-primary);
 }
 
 .word-count {
   font-size: var(--sc-font-size-small);
+  color: var(--sc-text-secondary);
+}
+
+.chapter-name {
+  font-size: var(--sc-font-size-small);
   color: var(--sc-text-disabled);
 }
 
-.toolbar-right {
-  display: flex;
-  align-items: center;
-  gap: var(--sc-space-sm);
-  min-width: 160px;
-  justify-content: flex-end;
+.ww-thinking {
+  padding: var(--sc-space-xs) var(--sc-space-lg);
+  flex-shrink: 0;
 }
 
-/* 编辑器容器 */
-.editor-container {
+.ww-editor {
   flex: 1;
-  overflow: hidden;
-  position: relative;
+  min-height: 0;
+  overflow-y: auto;
 }
 
-.streaming-overlay {
-  position: absolute;
-  bottom: 0;
-  left: 0;
-  right: 0;
-  z-index: 10;
-  pointer-events: none;
+.ww-stream {
+  padding: var(--sc-space-md) var(--sc-space-lg);
+  border-top: 1px solid var(--sc-border);
+  background: var(--sc-bg-hover);
+  max-height: 200px;
+  overflow-y: auto;
+  flex-shrink: 0;
 }
 
 /* 底部面板 */
-.bottom-panel {
-  height: 200px;
-  flex-shrink: 0;
+.ww-bottom {
   border-top: 1px solid var(--sc-border);
-  background: var(--sc-bg-elevated);
+  flex-shrink: 0;
+  max-height: 220px;
+  overflow-y: auto;
 }
 
 .bottom-tabs {
-  height: 100%;
-  display: flex;
-  flex-direction: column;
-}
-
-.bottom-tabs :deep(.el-tabs__header) {
-  margin: 0;
   padding: 0 var(--sc-space-md);
-  border-bottom: 1px solid var(--sc-border-light);
 }
 
-.bottom-tabs :deep(.el-tabs__nav-wrap::after) {
-  display: none;
-}
-
-.bottom-tabs :deep(.el-tabs__item) {
-  color: var(--sc-text-secondary);
-  font-size: var(--sc-font-size-caption);
-  height: 32px;
-  line-height: 32px;
-}
-
-.bottom-tabs :deep(.el-tabs__content) {
-  flex: 1;
-  overflow-y: auto;
-  padding: 0;
-}
-
-.bottom-panel-body {
-  padding: var(--sc-space-md);
-  overflow-y: auto;
-  max-height: 156px;
-}
-
-.bottom-empty {
+.info-grid {
   display: flex;
-  align-items: center;
-  justify-content: center;
-  height: 100%;
-  color: var(--sc-text-disabled);
-  font-size: var(--sc-font-size-caption);
-  padding: var(--sc-space-md);
+  gap: var(--sc-space-lg);
+  padding: var(--sc-space-sm) 0;
+  flex-wrap: wrap;
 }
 
-/* 内容信息 */
-.info-row {
+.info-item {
   display: flex;
+  gap: var(--sc-space-xs);
   align-items: center;
-  gap: var(--sc-space-sm);
-  margin-bottom: var(--sc-space-xs);
   font-size: var(--sc-font-size-caption);
 }
 
 .info-label {
   color: var(--sc-text-disabled);
-  min-width: 60px;
-  flex-shrink: 0;
+  min-width: 36px;
 }
 
 .info-value {
   color: var(--sc-text-secondary);
-  word-break: break-word;
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* 审查 */
-.review-overall {
-  margin-bottom: var(--sc-space-md);
+.review-info {
+  padding: var(--sc-space-sm) 0;
 }
 
-.review-score-label {
-  display: block;
-  font-size: var(--sc-font-size-caption);
-  color: var(--sc-text-disabled);
-  margin-bottom: var(--sc-space-xs);
-}
-
-.review-dimension {
+.review-score {
   display: flex;
-  justify-content: space-between;
-  padding: 2px 0;
-  font-size: var(--sc-font-size-caption);
-  color: var(--sc-text-secondary);
+  align-items: center;
+  gap: var(--sc-space-md);
+  margin-bottom: var(--sc-space-sm);
+}
+
+.review-dim {
+  display: flex;
+  align-items: center;
+  gap: var(--sc-space-sm);
+  margin-bottom: var(--sc-space-xs);
 }
 
 .dim-label {
+  font-size: var(--sc-font-size-small);
   color: var(--sc-text-secondary);
+  min-width: 50px;
 }
 
 .dim-score {
-  color: var(--sc-text-primary);
-  font-weight: 500;
-}
-
-/* 问题列表 */
-.issue-item {
-  display: flex;
-  align-items: flex-start;
-  gap: var(--sc-space-sm);
-  margin-bottom: var(--sc-space-xs);
-  font-size: var(--sc-font-size-caption);
-}
-
-.issue-tag {
-  flex-shrink: 0;
-}
-
-.issue-desc {
-  color: var(--sc-text-secondary);
-  flex: 1;
-}
-
-/* 实体列表 */
-.entity-list-compact {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--sc-space-xs);
-}
-
-.entity-more {
-  margin-top: var(--sc-space-sm);
+  font-family: var(--sc-font-mono);
   font-size: var(--sc-font-size-small);
   color: var(--sc-text-disabled);
 }
 
-/* 前置生成面板 */
-.pre-gen-form {
-  padding: var(--sc-space-sm) 0;
-}
-
-.pre-gen-info {
+.review-empty {
   display: flex;
   align-items: center;
   gap: var(--sc-space-sm);
-  padding: var(--sc-space-sm) var(--sc-space-md);
-  background: var(--sc-primary-bg);
-  border-radius: var(--sc-radius-sm);
-  margin-bottom: var(--sc-space-md);
-  color: var(--sc-primary-light);
+  padding: var(--sc-space-sm) 0;
+  color: var(--sc-text-disabled);
   font-size: var(--sc-font-size-caption);
+}
+
+.pre-gen-info {
+  color: var(--sc-text-secondary);
+  font-size: var(--sc-font-size-caption);
+  margin-bottom: var(--sc-space-sm);
+}
+
+.pre-gen-form {
+  margin-top: var(--sc-space-sm);
 }
 </style>

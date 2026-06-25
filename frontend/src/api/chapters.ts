@@ -21,7 +21,7 @@ export const chapterApi = {
   },
 
   // 按章节号保存
-  save(projectId: string, chapterNumber: number, data: { content: string; title?: string }): Promise<ChapterDetailResponse> {
+  save(projectId: string, chapterNumber: number, data: { content?: string; title?: string; chapter_outline?: string }): Promise<ChapterDetailResponse> {
     return api.put(`/projects/${projectId}/chapters/${chapterNumber}`, data)
   },
 

@@ -46,6 +46,7 @@ export const useChapterStore = defineStore('chapter', () => {
   }
 
   async function saveContent(projectId: string, chapterNumber: number, newContent: string, title?: string) {
+    if (!chapterNumber || !projectId) return
     try {
       const res = await chapterApi.save(projectId, chapterNumber, {
         content: newContent,

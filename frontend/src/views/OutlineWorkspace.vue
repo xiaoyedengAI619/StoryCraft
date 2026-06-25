@@ -1,185 +1,156 @@
 <template>
-  <div class="sc-page">
-    <div class="sc-page-header">
-      <h1 class="sc-page-title">大纲</h1>
-      <el-button type="primary" @click="$router.push(`/project/${projectId}/detailed-outline`)">
-        前往细纲
-      </el-button>
-    </div>
+  <div class="outline-page">
+    <!-- 左侧：全文结构树 -->
+    <aside class="ol-sidebar">
+      <OutlineTree
+        :volumes="volumeStore.volumes"
+        :chapters="allChapters"
+        @node-click="handleTreeClick"
+      />
+    </aside>
 
-    <div class="outline-layout">
-      <!-- 左：大纲编辑 -->
-      <div class="panel panel-main">
-        <el-card shadow="hover">
-          <template #header>
-            <div class="panel-header">
-              <span>大纲内容</span>
-              <div class="panel-actions">
-                <el-button
-                  type="primary"
-                  :disabled="!outlineStore.outline"
-                  :loading="saving"
-                  size="small"
-                  @click="handleSaveOutline"
-                >
-                  保存
-                </el-button>
-                <el-button
-                  type="success"
-                  :disabled="outlineStore.generating"
-                  :loading="outlineStore.generating"
-                  size="small"
-                  @click="handleGenerateOutline"
-                >
-                  {{ outlineStore.generating ? '生成中...' : '生成大纲' }}
-                </el-button>
-              </div>
-            </div>
-          </template>
+    <!-- 中间：大纲内容 -->
+    <main class="ol-main">
+      <div class="ol-toolbar">
+        <h2 class="ol-page-title">大纲工作区</h2>
+        <div class="ol-actions">
+          <el-button
+            type="primary"
+            size="small"
+            :loading="outlineStore.generating"
+            @click="handleGenerateOutline"
+          >
+            {{ outlineStore.generating ? '生成中...' : 'AI 生成大纲' }}
+          </el-button>
+          <el-button
+            size="small"
+            :disabled="!outlineStore.outline"
+            :loading="saving"
+            @click="handleSaveOutline"
+          >
+            保存
+          </el-button>
+          <el-button
+            size="small"
+            type="success"
+            :icon="'Edit'"
+            @click="router.push('/project/' + projectId + '/write')"
+          >
+            去写作
+          </el-button>
+        </div>
+      </div>
 
-          <LoadingOverlay :visible="outlineStore.loading" text="加载大纲中..." />
+      <!-- 生成进度 -->
+      <div v-if="outlineStore.generating" class="ol-progress">
+        <AgentThinkingIndicator
+          state="generating"
+          :tool-name="'generate_overall_outline'"
+          :elapsed="elapsed"
+        />
+      </div>
 
-          <div v-if="outlineStore.generating" class="progress-section">
-            <el-progress
-              :percentage="outlineStore.generationProgress"
-              :stroke-width="8"
+      <!-- 大纲内容 -->
+      <div class="ol-content" v-if="!outlineStore.loading">
+        <el-tabs v-model="viewMode" class="ol-tabs">
+          <el-tab-pane label="编辑" name="edit">
+            <el-input
+              v-model="outlineContent"
+              type="textarea"
+              :rows="28"
+              placeholder="在此编写大纲内容，或点击「AI 生成大纲」自动生成..."
+              resize="vertical"
             />
-            <p class="progress-message">{{ outlineStore.generationMessage }}</p>
-          </div>
-
-          <div v-if="!outlineStore.loading && !outlineStore.outline && !outlineStore.generating" class="panel-empty">
-            <EmptyState description="暂无大纲数据，点击「生成大纲」开始" />
-          </div>
-
-          <el-input
-            v-if="outlineStore.outline"
-            v-model="outlineContent"
-            type="textarea"
-            :rows="24"
-            placeholder="在此编辑大纲内容..."
-            resize="vertical"
-          />
-        </el-card>
+          </el-tab-pane>
+          <el-tab-pane label="预览" name="preview">
+            <MarkdownRenderer :content="outlineContent" />
+          </el-tab-pane>
+        </el-tabs>
       </div>
 
-      <!-- 右：章节预算 -->
-      <div class="panel panel-side">
-        <el-card shadow="hover">
-          <template #header>
-            <div class="panel-header">
-              <span>章节预算</span>
-              <el-button type="text" size="small" @click="handleRefreshBudget">刷新</el-button>
-            </div>
-          </template>
+      <LoadingOverlay v-else :visible="true" text="加载大纲中..." />
+    </main>
 
-          <LoadingOverlay :visible="budgetLoading" text="加载节奏预算..." />
-
-          <div v-if="!budgetLoading && hasBudget" class="budget-section">
-            <div class="budget-summary">
-              <el-tag type="info" size="large">
-                总计字数：{{ rhythmBudget?.total_words || 0 }}
-              </el-tag>
-            </div>
-
-            <el-table
-              :data="rhythmBudget?.chapters || []"
-              size="small"
-              max-height="500"
-              stripe
-            >
-              <el-table-column prop="chapter_number" label="章节" width="70" />
-              <el-table-column prop="target_words" label="字数" width="80" />
-              <el-table-column prop="rhythm_label" label="节奏" width="100">
-                <template #default="{ row }">
-                  <el-tag :type="rhythmTagType(row.rhythm_label)" size="small">
-                    {{ rhythmLabelMap[row.rhythm_label] || row.rhythm_label }}
-                  </el-tag>
-                </template>
-              </el-table-column>
-              <el-table-column prop="key_scenes" label="关键场景">
-                <template #default="{ row }">
-                  <p
-                    v-for="(scene, idx) in row.key_scenes"
-                    :key="idx"
-                    class="scene-item"
-                  >
-                    {{ scene }}
-                  </p>
-                </template>
-              </el-table-column>
-            </el-table>
-          </div>
-
-          <div v-if="!budgetLoading && !hasBudget" class="panel-empty">
-            <EmptyState description="暂无节奏预算数据" />
-          </div>
-        </el-card>
-      </div>
-    </div>
+    <!-- 浮动AI -->
+    <FloatingAIChat />
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { ref, onMounted, onUnmounted, nextTick, watch, computed } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { useOutlineStore } from '@/stores/outline'
+import { useVolumeStore } from '@/stores/volume'
+import { useChapterStore } from '@/stores/chapter'
 import { useSSE } from '@/composables/useSSE'
+import { outlineToMarkdown } from '@/utils/outlineFormatter'
+import { useUndoRedo } from '@/composables/useUndoRedo'
+import OutlineTree from '@/components/outline/OutlineTree.vue'
+import MarkdownRenderer from '@/components/writing/MarkdownRenderer.vue'
+import AgentThinkingIndicator from '@/components/chat/AgentThinkingIndicator.vue'
 import LoadingOverlay from '@/components/common/LoadingOverlay.vue'
-import EmptyState from '@/components/common/EmptyState.vue'
+import FloatingAIChat from '@/components/chat/FloatingAIChat.vue'
 
 const route = useRoute()
+const router = useRouter()
 const projectId = route.params.id as string
 const outlineStore = useOutlineStore()
+const volumeStore = useVolumeStore()
+const chapterStore = useChapterStore()
 const { connect } = useSSE()
 
+const viewMode = ref<'edit' | 'preview'>('preview')
 const outlineContent = ref('')
 const saving = ref(false)
-const budgetLoading = ref(false)
+const elapsed = ref(0)
+let elapsedTimer: ReturnType<typeof setInterval> | null = null
+let autoSaveTimer: ReturnType<typeof setTimeout> | null = null
 
-const rhythmBudget = computed(() => outlineStore.rhythmBudget)
-const hasBudget = computed(() => {
-  return rhythmBudget.value && (rhythmBudget.value as any).chapters?.length > 0
+// 撤销/重做 + 自动保存
+let ignoreChange = false
+const undoRedo = useUndoRedo(
+  () => outlineContent.value,
+  (val) => { ignoreChange = true; outlineContent.value = val; nextTick(() => { ignoreChange = false }) },
+)
+watch(outlineContent, (newVal) => {
+  if (ignoreChange) return
+  undoRedo.pushState()
+  if (autoSaveTimer) clearTimeout(autoSaveTimer)
+  autoSaveTimer = setTimeout(async () => {
+    try { await outlineStore.saveOutline(projectId, newVal) } catch {}
+  }, 2000)
 })
 
-const rhythmLabelMap: Record<string, string> = {
-  setup: '铺垫',
-  build: '发展',
-  climax: '高潮',
-  resolution: '收尾',
-}
-
-function rhythmTagType(label: string): string {
-  const types: Record<string, string> = {
-    setup: 'info',
-    build: '',
-    climax: 'danger',
-    resolution: 'success',
-  }
-  return types[label] || 'info'
-}
+const allChapters = computed(() => chapterStore.chapters || [])
 
 onMounted(async () => {
-  await Promise.all([
-    outlineStore.fetchOutline(projectId),
-    outlineStore.fetchRhythmBudget(projectId),
-  ])
-  if (outlineStore.outline) {
-    outlineContent.value = (outlineStore.outline as any).content || ''
-  }
+  try {
+    await Promise.all([
+      outlineStore.fetchOutline(projectId),
+      volumeStore.fetchVolumes(projectId),
+      chapterStore.fetchChapters(projectId),
+    ])
+    if (outlineStore.outline) {
+      outlineContent.value = outlineToMarkdown(outlineStore.outline)
+    }
+  } catch {}
 })
 
 watch(() => outlineStore.outline, (val) => {
   if (val) {
-    outlineContent.value = (val as any).content || ''
+    outlineContent.value = outlineToMarkdown(val)
   }
 })
 
-async function handleSaveOutline() {
-  if (!outlineContent.value.trim()) {
-    ElMessage.warning('大纲内容不能为空')
-    return
+function handleTreeClick(node: any) {
+  if (node.type === 'chapter' && node.chapterNumber) {
+    // 跳转到章纲页
+    window.open(`/project/${projectId}/chapter-outline/${node.chapterNumber}`, '_self')
   }
+}
+
+async function handleSaveOutline() {
   saving.value = true
   try {
     await outlineStore.saveOutline(projectId, outlineContent.value)
@@ -193,16 +164,14 @@ async function handleSaveOutline() {
 
 async function handleGenerateOutline() {
   try {
-    await ElMessageBox.confirm(
-      '生成大纲将覆盖当前大纲内容，确定继续？',
-      '确认生成',
-      { confirmButtonText: '确定', cancelButtonText: '取消', type: 'warning' }
-    )
-  } catch {
-    return
-  }
+    await ElMessageBox.confirm('生成大纲将覆盖当前内容，确定继续？', '确认生成', {
+      confirmButtonText: '确定', cancelButtonText: '取消', type: 'warning',
+    })
+  } catch { return }
 
   outlineStore.setGenerating(true)
+  elapsed.value = 0
+  elapsedTimer = setInterval(() => { elapsed.value += 100 }, 100)
 
   await connect({
     url: `/api/v1/projects/${projectId}/outline/generate`,
@@ -210,114 +179,104 @@ async function handleGenerateOutline() {
     body: { user_input: '' },
     onMessage: (eventType: string, data: any) => {
       switch (eventType) {
-        case 'start':
-          outlineStore.updateProgress(5, (data as any).message || '正在初始化...')
-          break
         case 'progress':
-          outlineStore.updateProgress(
-            (data as any).progress || 0,
-            (data as any).message || '生成中...'
-          )
+          outlineStore.updateProgress((data as any).progress || 0, (data as any).message || '生成中...')
           break
         case 'complete':
-          outlineStore.updateProgress(100, '生成完成！')
           outlineStore.setGenerating(false)
-          if ((data as any).outline) {
-            const generated = (data as any).outline
-            if (!generated.content && generated.sections) {
-              generated.content = JSON.stringify(generated.sections, null, 2)
-            }
-            outlineStore.outline = generated
-            outlineContent.value = generated.content || ''
+          if (elapsedTimer) { clearInterval(elapsedTimer); elapsedTimer = null }
+          if ((data as any).outline && ((data as any).outline.title || ((data as any).outline.theme))) {
+            const o = (data as any).outline
+            outlineContent.value = outlineToMarkdown(o)
+            outlineStore.outline = o
+            ElMessage.success('大纲生成成功！')
+          } else {
+            ElMessage.warning('大纲生成完成但内容为空，请重试')
           }
-          ElMessage.success('大纲生成成功！')
-          outlineStore.fetchRhythmBudget(projectId)
           break
         case 'error':
           outlineStore.setGenerating(false)
+          if (elapsedTimer) { clearInterval(elapsedTimer); elapsedTimer = null }
           ElMessage.error('生成失败：' + ((data as any).message || '未知错误'))
           break
       }
     },
-    onError: (err: Error) => {
+    onError: () => {
       outlineStore.setGenerating(false)
-      ElMessage.error('SSE 连接错误：' + err.message)
-    },
-    onComplete: () => {
-      outlineStore.setGenerating(false)
+      if (elapsedTimer) { clearInterval(elapsedTimer); elapsedTimer = null }
     },
   })
-}
-
-async function handleRefreshBudget() {
-  budgetLoading.value = true
-  try {
-    await outlineStore.fetchRhythmBudget(projectId)
-  } catch (e: any) {
-    ElMessage.error('加载预算失败：' + (e.message || '未知错误'))
-  } finally {
-    budgetLoading.value = false
-  }
 }
 </script>
 
 <style scoped>
-.outline-layout {
-  display: grid;
-  grid-template-columns: 3fr 2fr;
-  gap: var(--sc-space-lg);
+.outline-page {
+  display: flex;
+  height: 100%;
 }
 
-.panel-main {
+/* 左侧栏 */
+.ol-sidebar {
+  width: 240px;
+  flex-shrink: 0;
+  border-right: 1px solid var(--sc-border);
+  background: var(--sc-bg-elevated);
+  overflow-y: auto;
+}
+
+/* 中间 */
+.ol-main {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
   min-width: 0;
+  padding: var(--sc-space-md) var(--sc-space-lg);
+  overflow-y: auto;
 }
 
-.panel-side {
-  min-width: 0;
-}
-
-.panel-header {
+.ol-toolbar {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  margin-bottom: var(--sc-space-md);
+  flex-shrink: 0;
 }
 
-.panel-actions {
+.ol-page-title {
+  font-size: var(--sc-font-size-h2);
+  color: var(--sc-text-primary);
+  margin: 0;
+}
+
+.ol-actions {
   display: flex;
   gap: var(--sc-space-xs);
 }
 
-.panel-empty {
-  padding: var(--sc-space-lg) 0;
-}
-
-.progress-section {
+.ol-progress {
   margin-bottom: var(--sc-space-md);
+  flex-shrink: 0;
 }
 
-.progress-message {
-  text-align: center;
-  color: var(--sc-text-secondary);
-  font-size: 0.85rem;
-  margin-top: var(--sc-space-sm);
+.ol-content {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
 }
 
-.budget-section {
+.ol-tabs {
+  height: 100%;
   display: flex;
   flex-direction: column;
-  gap: var(--sc-space-md);
 }
 
-.budget-summary {
-  text-align: center;
-}
-
-.scene-item {
-  margin: 2px 0;
-  font-size: 0.8rem;
-  color: var(--sc-text-secondary);
-  white-space: nowrap;
+.ol-tabs :deep(.el-tabs__content) {
+  flex: 1;
   overflow: hidden;
-  text-overflow: ellipsis;
+}
+
+.ol-tabs :deep(.el-tab-pane) {
+  height: 100%;
+  overflow-y: auto;
 }
 </style>

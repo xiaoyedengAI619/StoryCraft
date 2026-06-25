@@ -13,8 +13,8 @@ import uuid
 from typing import List, Optional, Dict
 from loguru import logger
 
-from app.models.character import Character, CharacterRole
-from app.ai_core.rag_engine import RAGEngine
+from app.pydantic_models.character import Character, CharacterRole
+from app.rag.engine import RAGEngine
 
 
 class CharacterManager:
@@ -29,7 +29,7 @@ class CharacterManager:
     4. 关注点分离：API 层负责请求/响应，服务层负责业务逻辑
     """
 
-    def __init__(self, rag_engine: RAGEngine, redis_client=None):
+    def __init__(self, rag_engine: RAGEngine):
         """
         初始化人物管理器
 
@@ -39,7 +39,6 @@ class CharacterManager:
         - 降低耦合度
         """
         self.rag_engine = rag_engine
-        self.redis_client = redis_client
         logger.info("人物管理器初始化完成")
 
     async def create_character(
@@ -71,10 +70,6 @@ class CharacterManager:
                 character_text,
                 character.model_dump()
             )
-
-            # 缓存到 Redis（可选）
-            if self.redis_client:
-                await self._cache_character(project_id, character)
 
             logger.info(
                 f"人物创建成功 (character_id={character.character_id}, "
@@ -161,50 +156,13 @@ class CharacterManager:
             logger.error(f"存储到 ChromaDB 失败: {e}")
             raise
 
-    async def _cache_character(self, project_id: str, character: Character):
-        """
-        缓存人物到 Redis
-
-        面试考点：缓存策略
-        - 为什么用 Redis？快速读取，减少数据库压力
-        - 缓存过期时间：平衡内存使用和性能
-        """
-        try:
-            key = f"project:{project_id}:character:{character.character_id}"
-            value = character.model_dump_json()
-            await self.redis_client.setex(
-                key,
-                3600,  # 1小时过期
-                value
-            )
-            logger.debug(f"已缓存人物: {key}")
-        except Exception as e:
-            logger.warning(f"缓存人物失败（非致命错误）: {e}")
-
     async def get_character(
         self,
         project_id: str,
         character_id: str
     ) -> Optional[Character]:
-        """
-        获取人物
-
-        面试考点：缓存穿透、缓存击穿、缓存雪崩
-        - 先查 Redis（快）
-        - 再查 ChromaDB（慢）
-        - 查到后回写 Redis
-        """
+        """获取人物"""
         try:
-            # 1. 尝试从 Redis 获取
-            if self.redis_client:
-                cached = await self._get_cached_character(
-                    project_id,
-                    character_id
-                )
-                if cached:
-                    return cached
-
-            # 2. 从 ChromaDB 获取
             collection_name = f"project_{project_id}_characters"
             collection = self.rag_engine.chroma_client.get_collection(
                 name=collection_name
@@ -216,32 +174,10 @@ class CharacterManager:
                 return None
 
             character_data = result["metadatas"][0]
-            character = Character(**character_data)
-
-            # 3. 回写 Redis
-            if self.redis_client:
-                await self._cache_character(project_id, character)
-
-            return character
+            return Character(**character_data)
 
         except Exception as e:
             logger.error(f"获取人物失败: {e}")
-            return None
-
-    async def _get_cached_character(
-        self,
-        project_id: str,
-        character_id: str
-    ) -> Optional[Character]:
-        """从 Redis 获取缓存的人物"""
-        try:
-            key = f"project:{project_id}:character:{character_id}"
-            cached = await self.redis_client.get(key)
-            if cached:
-                return Character.model_validate_json(cached)
-            return None
-        except Exception as e:
-            logger.warning(f"获取缓存失败: {e}")
             return None
 
     async def list_characters(
@@ -331,10 +267,7 @@ class CharacterManager:
                 metadatas=[updated_character.model_dump()]
             )
 
-            # 5. 更新 Redis 缓存
-            if self.redis_client:
-                await self._cache_character(project_id, updated_character)
-
+            # 5. 更新完成
             logger.info(f"人物更新成功: {character_id}")
             return updated_character
 
@@ -356,11 +289,7 @@ class CharacterManager:
             )
             collection.delete(ids=[character_id])
 
-            # 2. 从 Redis 删除
-            if self.redis_client:
-                key = f"project:{project_id}:character:{character_id}"
-                await self.redis_client.delete(key)
-
+            # 2. 删除完成
             logger.info(f"人物删除成功: {character_id}")
             return True
 

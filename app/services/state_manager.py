@@ -13,7 +13,7 @@ import asyncio
 from typing import List, Optional
 from loguru import logger
 
-from app.models.state_models import (
+from app.pydantic_models.state_models import (
     ProjectState,
     StrandType,
     StrandRecord,

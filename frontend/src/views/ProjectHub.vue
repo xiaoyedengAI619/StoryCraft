@@ -89,6 +89,7 @@
         <div class="sc-quick-actions">
           <el-button type="primary" :icon="Edit" @click="goToWrite">开始写作</el-button>
           <el-button :icon="Document" @click="goToOutline">大纲</el-button>
+          <el-button :icon="Tickets" @click="goToChapterOutline">章纲</el-button>
           <el-button :icon="Document" @click="goToDetailedOutline">细纲</el-button>
           <el-button :icon="User" @click="goToCharacters">角色管理</el-button>
           <el-button :icon="Monitor" @click="goToDiagnostics">诊断面板</el-button>
@@ -107,7 +108,7 @@
 <script setup lang="ts">
 import { ref, computed, onMounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { Loading, Edit, Document, User, Monitor } from '@element-plus/icons-vue'
+import { Loading, Edit, Document, Tickets, User, Monitor } from '@element-plus/icons-vue'
 import { useProjectStore } from '@/stores/project'
 import { useStateStore } from '@/stores/state'
 import { useChapterStore } from '@/stores/chapter'
@@ -202,6 +203,9 @@ function goToWrite() {
 }
 function goToOutline() {
   router.push(`/project/${route.params.id}/outline`)
+}
+function goToChapterOutline() {
+  router.push(`/project/${route.params.id}/chapter-outline`)
 }
 function goToDetailedOutline() {
   router.push(`/project/${route.params.id}/detailed-outline`)

@@ -35,6 +35,21 @@ class SettingManager:
             logger.error(f"获取世界观设定失败: {e}")
             return None
 
+    @staticmethod
+    def _normalize_list(val) -> List[str]:
+        """确保列表内元素都是字符串，防止 AI 返回对象数组"""
+        if not val:
+            return []
+        result = []
+        for v in val:
+            if isinstance(v, str):
+                result.append(v)
+            elif isinstance(v, dict):
+                result.append(v.get("name", v.get("title", str(v)[:50])))
+            else:
+                result.append(str(v) if v else "")
+        return result
+
     async def create_or_update_world_setting(
         self,
         project_id: str,
@@ -57,11 +72,11 @@ class SettingManager:
                     if "power_system" in data:
                         setting.power_system = data["power_system"]
                     if "factions" in data:
-                        setting.factions = data["factions"]
+                        setting.factions = self._normalize_list(data["factions"])
                     if "locations" in data:
-                        setting.locations = data["locations"]
+                        setting.locations = self._normalize_list(data["locations"])
                     if "hard_rules" in data:
-                        setting.hard_rules = data["hard_rules"]
+                        setting.hard_rules = self._normalize_list(data["hard_rules"])
                     setting.updated_at = datetime.now()
                 else:
                     # 创建
@@ -71,9 +86,9 @@ class SettingManager:
                         world_name=data.get("world_name", ""),
                         world_description=data.get("world_description", ""),
                         power_system=data.get("power_system", []),
-                        factions=data.get("factions", []),
-                        locations=data.get("locations", []),
-                        hard_rules=data.get("hard_rules", []),
+                        factions=self._normalize_list(data.get("factions", [])),
+                        locations=self._normalize_list(data.get("locations", [])),
+                        hard_rules=self._normalize_list(data.get("hard_rules", [])),
                     )
                     session.add(setting)
                 session.commit()
@@ -139,8 +154,16 @@ class SettingManager:
                 if not setting or not setting.power_system:
                     return ""
 
+                power = setting.power_system
+                # 兼容 JSON 字符串（旧数据可能未解析）
+                if isinstance(power, str):
+                    import json
+                    power = json.loads(power)
+                if not isinstance(power, list):
+                    return ""
+
                 lines = ["## 力量体系约束"]
-                for realm in (setting.power_system or []):
+                for realm in power:
                     name = realm.get("realm", "?")
                     desc = realm.get("description", "")
                     abilities = realm.get("abilities", [])

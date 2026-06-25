@@ -7,9 +7,10 @@ import json
 import os
 from pathlib import Path
 from fastapi import APIRouter, HTTPException, Request, Depends, Body
+from fastapi.responses import StreamingResponse
 from loguru import logger
 
-from app.models.conversation_models import (
+from app.pydantic_models.conversation_models import (
     ConversationSession,
     CreateConversationRequest,
     ChatRequest,
@@ -36,9 +37,52 @@ def _session_path(session_id: str) -> Path:
     return _SESSIONS_DIR / f"{session_id}.json"
 
 
+# DB 引用（启动时注入，由 main.py lifespan 调用 set_db_manager）
+_db_mgr = None
+
+
+def set_db_manager(db_mgr):
+    global _db_mgr
+    _db_mgr = db_mgr
+
+
 def _load_sessions():
-    """启动时从磁盘加载所有会话"""
+    """启动时从 SQLite（优先）或 JSON 加载所有会话"""
     global _sessions
+    count = 0
+
+    # 优先从 SQLite 加载
+    if _db_mgr:
+        try:
+            from app.db.models import ConversationSessionDB, ConversationMessageDB
+            with _db_mgr.get_session() as session:
+                rows = session.query(ConversationSessionDB).filter_by(is_active=True).all()
+                for row in rows:
+                    try:
+                        cs = ConversationSession(
+                            session_id=row.session_id,
+                            project_id=row.project_id,
+                            title=row.title,
+                            novel_context=row.novel_context or {},
+                            created_at=row.created_at,
+                            updated_at=row.updated_at,
+                            messages=[Message(
+                                role=m.role, content=m.content,
+                                timestamp=str(m.timestamp), metadata=m.metadata_ or {},
+                            ) for m in (row.messages or [])],
+                        )
+                        _sessions[row.session_id] = cs
+                        count += 1
+                    except Exception as e:
+                        logger.warning(f"加载会话 {row.session_id} 失败: {e}")
+                session.expunge_all()
+            if count > 0:
+                logger.info(f"已从 SQLite 加载 {count} 个持久化会话")
+                return
+        except Exception as e:
+            logger.warning(f"从 SQLite 加载会话失败，回退 JSON: {e}")
+
+    # JSON 回退
     _SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
     index_file = _sessions_file()
     if not index_file.exists():
@@ -52,18 +96,48 @@ def _load_sessions():
                 with open(sp, "r", encoding="utf-8") as f:
                     data = json.load(f)
                 _sessions[sid] = ConversationSession(**data)
-        logger.info(f"已加载 {len(_sessions)} 个持久化会话")
+                count += 1
+        logger.info(f"已从 JSON 加载 {count} 个持久化会话")
     except Exception as e:
         logger.warning(f"加载持久化会话失败: {e}")
 
 
 def _save_session(session: ConversationSession):
-    """保存单个会话到磁盘"""
+    """保存会话到 SQLite（优先），失败回退 JSON"""
+    if _db_mgr:
+        try:
+            from app.db.models import ConversationSessionDB, ConversationMessageDB
+            from datetime import datetime as dt
+            with _db_mgr.get_session() as s:
+                row = s.query(ConversationSessionDB).filter_by(session_id=session.session_id).first()
+                if not row:
+                    row = ConversationSessionDB(
+                        session_id=session.session_id,
+                        project_id=session.project_id,
+                        created_at=session.created_at if hasattr(session, 'created_at') else dt.now(),
+                    )
+                    s.add(row)
+                row.title = session.title
+                row.novel_context = session.novel_context
+                row.updated_at = dt.now()
+                s.query(ConversationMessageDB).filter_by(session_id=session.session_id).delete()
+                for msg in session.messages[-session.max_messages:]:
+                    row.messages.append(ConversationMessageDB(
+                        session_id=session.session_id,
+                        role=msg.role, content=msg.content,
+                        timestamp=msg.timestamp if hasattr(msg, 'timestamp') else dt.now(),
+                        metadata_=getattr(msg, 'metadata', {}) or {},
+                    ))
+                s.commit()
+            return
+        except Exception as e:
+            logger.warning(f"SQLite 持久化失败，回退 JSON: {e}")
+
+    # JSON 回退
     _SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
     try:
         with open(_session_path(session.session_id), "w", encoding="utf-8") as f:
             json.dump(session.model_dump(mode="json"), f, ensure_ascii=False, default=str)
-        # 更新索引
         index_file = _sessions_file()
         session_ids = []
         if index_file.exists():
@@ -74,7 +148,7 @@ def _save_session(session: ConversationSession):
         with open(index_file, "w", encoding="utf-8") as f:
             json.dump(session_ids, f)
     except Exception as e:
-        logger.warning(f"持久化会话失败: {e}")
+        logger.warning(f"JSON 持久化会话失败: {e}")
 
 
 def _delete_session_file(session_id: str):
@@ -154,7 +228,7 @@ async def send_message(
     req: ChatRequest,
     agent=Depends(get_conversation_agent),
 ):
-    """发送消息"""
+    """发送消息（LangGraph Plan-and-Execute + ReAct）"""
     session = _sessions.get(session_id)
     if not session:
         raise HTTPException(status_code=404, detail="对话不存在")
@@ -164,24 +238,28 @@ async def send_message(
         user_msg = Message(role="user", content=req.message)
         session.messages.append(user_msg)
 
-        # Agent 生成回复
-        response: ChatResponse = await agent.chat(
+        # 首次对话自动用第一句用户消息做标题
+        if session.title == "新对话" and len(session.messages) == 1:
+            session.title = req.message.strip()[:30]
+
+        # Agent 使用 LangGraph 图处理
+        # 传递 pending task_proposals 作为 checkpoint 丢失时的后备
+        response: ChatResponse = await agent.chat_via_graph(
             project_id=session.project_id,
             user_message=req.message,
-            history=session.messages[:-1],  # 不含刚添加的这条
+            history=session.messages[:-1],
             novel_context=session.novel_context,
+            pending_proposals=session.task_proposals,
         )
 
-        # 记录 Agent 回复
         response.session_id = session_id
         session.messages.append(response.message)
         session.novel_context = response.novel_context or session.novel_context
 
-        # 如果有任务提案，记录
+        # 如果有任务提案（计划等待确认），记录
         for proposal in response.task_proposals:
             session.task_proposals.append(proposal)
 
-        # 控制消息数量
         if len(session.messages) > session.max_messages:
             session.messages = session.messages[-session.max_messages:]
 
@@ -213,6 +291,228 @@ async def send_message(
     except Exception as e:
         logger.error(f"对话失败: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/{session_id}/chat/stream")
+async def send_message_stream(
+    session_id: str,
+    req: ChatRequest,
+    agent=Depends(get_conversation_agent),
+):
+    """SSE 流式发送消息（LangGraph Plan-and-Execute 实时流）
+
+    事件类型:
+    - intent: 意图分类完成
+    - plan: AI 制定了执行计划
+    - step_start: 开始执行步骤
+    - step_done: 步骤执行完成
+    - approval: 等待用户确认（Human-in-the-Loop）
+    - result: 最终汇总结果
+    - error: 错误
+    - done: 流结束
+    """
+    session = _sessions.get(session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="对话不存在")
+
+    async def event_stream():
+        try:
+            # 记录用户消息
+            user_msg = Message(role="user", content=req.message)
+            session.messages.append(user_msg)
+
+            # 1. 发送意图分类事件
+            intent = await agent.classify_intent(req.message, session.messages[:-1])
+            yield f"data: {json.dumps({'type': 'intent', 'data': {'intent': intent.intent, 'confidence': intent.confidence}}, ensure_ascii=False)}\n\n"
+
+            # 2. 如果图可用，流式执行
+            if agent._graph is not None:
+                novel_context = session.novel_context
+                if not novel_context or not novel_context.get("title"):
+                    novel_context = await agent.assemble_context(session.project_id)
+
+                config = {"configurable": {"thread_id": session.project_id}}
+                graph_input = {
+                    "project_id": session.project_id,
+                    "user_message": req.message,
+                    "messages": [],
+                    "novel_context": novel_context,
+                }
+
+                # 注入历史消息
+                for msg in session.messages[-10:]:
+                    role = "assistant" if msg.role == "agent" else msg.role
+                    graph_input["messages"].append(
+                        ("user" if role == "user" else "assistant", msg.content[:500])
+                    )
+
+                final_response = ""
+                task_proposals = []
+
+                # 使用 astream 获取每个节点的输出
+                async for event in agent._graph.astream(graph_input, config, stream_mode="updates"):
+                    node_name = list(event.keys())[0] if event else ""
+                    node_data = event.get(node_name, {})
+
+                    if node_name == "classify_intent":
+                        yield f"data: {json.dumps({'type': 'intent', 'data': node_data}, ensure_ascii=False)}\n\n"
+
+                    elif node_name == "make_plan":
+                        plan = node_data.get("plan", [])
+                        yield f"data: {json.dumps({'type': 'plan', 'data': {'steps': [{'step': s.get('step'), 'tool': s.get('tool'), 'description': s.get('description'), 'permission_level': s.get('permission_level')} for s in plan], 'needs_approval': any(s.get('permission_level', 1) > 1 for s in plan)}}, ensure_ascii=False)}\n\n"
+
+                    elif node_name == "execute_step":
+                        current = node_data.get("current_step", 0)
+                        plan = node_data.get("plan", [])
+                        if current > 0 and plan:
+                            step = plan[current - 1]
+                            yield f"data: {json.dumps({'type': 'step_done', 'data': {'step': step.get('step'), 'tool': step.get('tool'), 'description': step.get('description'), 'status': step.get('status'), 'result': str(step.get('result', ''))[:500]}}, ensure_ascii=False)}\n\n"
+                        if current < len(plan):
+                            next_step = plan[current]
+                            yield f"data: {json.dumps({'type': 'step_start', 'data': {'step': next_step.get('step'), 'tool': next_step.get('tool'), 'description': next_step.get('description')}}, ensure_ascii=False)}\n\n"
+
+                    elif node_name == "aggregate_response":
+                        final_response = node_data.get("final_response", "")
+                        yield f"data: {json.dumps({'type': 'result', 'data': {'content': final_response}}, ensure_ascii=False)}\n\n"
+
+                    elif node_name == "chat_reply":
+                        final_response = node_data.get("final_response", "")
+                        yield f"data: {json.dumps({'type': 'result', 'data': {'content': final_response}}, ensure_ascii=False)}\n\n"
+
+                # 流结束后检查是否有 pending interrupt（interrupt() 导致流提前结束）
+                if not final_response:
+                    try:
+                        state = await agent._graph.aget_state(config)
+                        pending_plan = state.values.get("plan", [])
+                        has_interrupt = any(
+                            hasattr(t, 'interrupts') and t.interrupts
+                            for t in (state.tasks or [])
+                        )
+                        if has_interrupt and pending_plan:
+                            task_proposals = [{
+                                "intent": state.values.get("intent", ""),
+                                "title": f"执行 {len(pending_plan)} 步计划",
+                                "description": "\n".join(s.get("description", "") for s in pending_plan),
+                                "params": {"plan": pending_plan, "project_id": session.project_id},
+                                "status": "pending",
+                                "permission": "confirm",
+                            }]
+                            approval_msg = "以下操作需要确认后执行：\n" + "\n".join(
+                                f"{i+1}. {s.get('description', '')}" for i, s in enumerate(pending_plan)
+                            )
+                            yield f"data: {json.dumps({'type': 'approval', 'data': {'message': approval_msg, 'plan': [{'description': s.get('description'), 'tool': s.get('tool')} for s in pending_plan], 'task_proposals': task_proposals}}, ensure_ascii=False)}\n\n"
+                            # 保存 task_proposals 到 session
+                            from app.pydantic_models.conversation_models import TaskProposal as TP
+                            for tp in task_proposals:
+                                session.task_proposals.append(TP(
+                                    intent=tp["intent"],
+                                    title=tp["title"],
+                                    description=tp["description"],
+                                    params=tp["params"],
+                                ))
+                            ai_msg = Message(role="agent", content=approval_msg)
+                            session.messages.append(ai_msg)
+                            _save_session(session)
+                    except Exception as e:
+                        logger.warning(f"SSE interrupt 检测失败: {e}")
+
+                # 记录 AI 回复
+                if final_response:
+                    ai_msg = Message(role="agent", content=final_response)
+                    session.messages.append(ai_msg)
+                    _save_session(session)
+
+            else:
+                # 回退：无图时用普通 chat
+                novel_context = session.novel_context
+                if not novel_context or not novel_context.get("title"):
+                    novel_context = await agent.assemble_context(session.project_id)
+
+                response = await agent.chat(
+                    project_id=session.project_id,
+                    user_message=req.message,
+                    history=session.messages[:-1],
+                    novel_context=novel_context,
+                )
+                session.messages.append(response.message)
+                _save_session(session)
+                yield f"data: {json.dumps({'type': 'result', 'data': {'content': response.message.content}}, ensure_ascii=False)}\n\n"
+
+            yield f"data: {json.dumps({'type': 'done', 'data': {}}, ensure_ascii=False)}\n\n"
+
+        except Exception as e:
+            logger.error(f"SSE 流式对话失败: {e}")
+            yield f"data: {json.dumps({'type': 'error', 'data': {'message': str(e)}}, ensure_ascii=False)}\n\n"
+
+    return StreamingResponse(event_stream(), media_type="text/event-stream")
+
+
+@router.post("/{session_id}/resume")
+async def resume_graph(
+    session_id: str,
+    agent=Depends(get_conversation_agent),
+    approved: bool = Body(True, embed=True),
+):
+    """恢复 LangGraph 图执行（Human-in-the-Loop 确认后）
+
+    当 chat 返回 task_proposals 时，用户确认后调用此端点继续执行。
+    """
+    session = _sessions.get(session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="对话不存在")
+
+    try:
+        response: ChatResponse = await agent.resume_with_approval(
+            project_id=session.project_id,
+            approved=approved,
+            novel_context=session.novel_context,
+        )
+
+        response.session_id = session_id
+        session.messages.append(response.message)
+        session.novel_context = response.novel_context or session.novel_context
+        _save_session(session)
+
+        return {
+            "success": True,
+            "data": {
+                "session_id": session_id,
+                "message": {
+                    "role": response.message.role,
+                    "content": response.message.content,
+                    "timestamp": str(response.message.timestamp),
+                },
+            },
+        }
+    except Exception as e:
+        logger.error(f"恢复执行失败: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/{session_id}/resume/stream")
+async def resume_graph_stream(
+    session_id: str,
+    agent=Depends(get_conversation_agent),
+    approved: bool = Body(True, embed=True),
+):
+    """SSE 流式恢复图执行，前端实时看到步骤进度"""
+    session = _sessions.get(session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="对话不存在")
+
+    async def event_stream():
+        async for event in agent.resume_with_approval_stream(
+            project_id=session.project_id,
+            approved=approved,
+        ):
+            yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+
+            if event["type"] == "result":
+                ai_msg = Message(role="agent", content=event["data"]["content"])
+                session.messages.append(ai_msg)
+                _save_session(session)
+
+    return StreamingResponse(event_stream(), media_type="text/event-stream")
 
 
 @router.post("/{session_id}/tasks/{task_id}/execute")
@@ -248,7 +548,57 @@ async def execute_task(
         # 更新状态
         proposal.status = "approved"
 
-        # 执行任务
+        # 优先检查是否有 pending interrupt，如有则恢复图执行
+        if agent._graph is not None:
+            try:
+                config = {"configurable": {"thread_id": session.project_id}}
+                state = await agent._graph.aget_state(config)
+                for task in (state.tasks or []):
+                    if hasattr(task, 'interrupts') and task.interrupts:
+                        logger.info(f"[execute_task] 检测到 pending interrupt，恢复图执行")
+                        response = await agent.resume_with_approval(
+                            project_id=session.project_id,
+                            approved=True,
+                            novel_context=session.novel_context,
+                        )
+                        proposal.status = "executed"
+                        proposal.result = {"message": response.message.content}
+                        _save_session(session)
+                        return {
+                            "success": True,
+                            "data": {
+                                "task_id": task_id,
+                                "status": "executed",
+                                "message": response.message.content,
+                            },
+                        }
+            except Exception as e:
+                logger.warning(f"[execute_task] 检查 interrupt 失败，回退 resume_with_approval: {e}")
+
+        # 没有挂起的 interrupt，尝试直接恢复图执行
+        if agent._graph is not None:
+            try:
+                logger.info(f"[execute_task] 直接调用 resume_with_approval 恢复图执行")
+                response = await agent.resume_with_approval(
+                    project_id=session.project_id,
+                    approved=True,
+                    novel_context=session.novel_context,
+                )
+                proposal.status = "executed"
+                proposal.result = {"message": response.message.content}
+                _save_session(session)
+                return {
+                    "success": True,
+                    "data": {
+                        "task_id": task_id,
+                        "status": "executed",
+                        "message": response.message.content,
+                    },
+                }
+            except Exception as e2:
+                logger.warning(f"[execute_task] resume_with_approval 也失败，走普通执行: {e2}")
+
+        # 最终回退：普通任务执行
         result = await agent.execute_task(
             project_id=session.project_id,
             task=proposal,
@@ -310,18 +660,22 @@ async def get_history(session_id: str):
 
 @router.get("/projects/{project_id}")
 async def list_conversations(project_id: str):
-    """列出项目下的所有对话"""
-    project_sessions = [
-        {
-            "session_id": s.session_id,
-            "title": s.title,
-            "message_count": len(s.messages),
-            "created_at": str(s.created_at),
-            "updated_at": str(s.updated_at),
-        }
-        for s in _sessions.values()
-        if s.project_id == project_id
-    ]
+    """列出项目下的所有对话（最新在前）"""
+    project_sessions = sorted(
+        [
+            {
+                "session_id": s.session_id,
+                "title": s.title,
+                "message_count": len(s.messages),
+                "created_at": str(s.created_at),
+                "updated_at": str(s.updated_at),
+            }
+            for s in _sessions.values()
+            if s.project_id == project_id
+        ],
+        key=lambda x: str(x["updated_at"]) or str(x["created_at"]),
+        reverse=True,
+    )
 
     return {
         "success": True,

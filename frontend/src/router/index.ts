@@ -1,5 +1,6 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import type { RouteRecordRaw } from 'vue-router'
+import { useAppStore } from '@/stores/app'
 
 const routes: RouteRecordRaw[] = [
   {
@@ -73,6 +74,18 @@ const routes: RouteRecordRaw[] = [
     name: 'DetailedOutline',
     component: () => import('@/views/DetailedOutlineView.vue'),
     meta: { title: '细纲' },
+  },
+  {
+    path: '/project/:id/chapter-outline',
+    name: 'ChapterOutline',
+    component: () => import('@/views/ChapterOutlineView.vue'),
+    meta: { title: '章纲' },
+  },
+  {
+    path: '/project/:id/chapter-outline/:chapterNum',
+    name: 'ChapterOutlineChapter',
+    component: () => import('@/views/ChapterOutlineView.vue'),
+    meta: { title: '章纲' },
   },
   {
     path: '/project/:id/volumes',
@@ -157,6 +170,17 @@ const routes: RouteRecordRaw[] = [
 const router = createRouter({
   history: createWebHistory(),
   routes,
+})
+
+// 自动设置 currentProjectId（确保侧边栏项目导航始终可见）
+router.beforeEach((to) => {
+  const id = to.params.id as string
+  if (id) {
+    const appStore = useAppStore()
+    if (appStore.currentProjectId !== id) {
+      appStore.setCurrentProject(id)
+    }
+  }
 })
 
 export default router

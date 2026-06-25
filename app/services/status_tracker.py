@@ -8,7 +8,7 @@ from typing import Dict, Any, List, Optional
 from datetime import datetime
 from loguru import logger
 
-from app.models.character import CharacterStatus, StatusChange
+from app.pydantic_models.character import CharacterStatus, StatusChange
 
 
 class StatusTracker:

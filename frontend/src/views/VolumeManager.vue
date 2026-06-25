@@ -104,6 +104,20 @@
             show-word-limit
           />
         </el-form-item>
+        <el-form-item label="起始章节" prop="chapter_start">
+          <el-input-number
+            v-model="formData.chapter_start"
+            :min="1"
+            placeholder="起始章节号"
+          />
+        </el-form-item>
+        <el-form-item label="结束章节" prop="chapter_end">
+          <el-input-number
+            v-model="formData.chapter_end"
+            :min="1"
+            placeholder="结束章节号"
+          />
+        </el-form-item>
       </el-form>
       <template #footer>
         <el-button @click="dialogVisible = false">取消</el-button>
@@ -145,6 +159,8 @@ const formData = reactive({
   volume_number: 1,
   title: '',
   description: '',
+  chapter_start: 1,
+  chapter_end: 10,
 })
 
 const formRules: FormRules = {
@@ -188,6 +204,8 @@ function handleAddVolume() {
       : 1
   formData.title = ''
   formData.description = ''
+  formData.chapter_start = 1
+  formData.chapter_end = 10
   dialogVisible.value = true
 }
 
@@ -198,6 +216,8 @@ function handleEditVolume(vol: Volume) {
   formData.volume_number = vol.volume_number
   formData.title = vol.title
   formData.description = vol.description || ''
+  formData.chapter_start = vol.chapter_start || 1
+  formData.chapter_end = vol.chapter_end || 10
   dialogVisible.value = true
 }
 
@@ -238,6 +258,8 @@ async function handleSubmit() {
         volume_number: formData.volume_number,
         title: formData.title,
         description: formData.description,
+        chapter_start: formData.chapter_start,
+        chapter_end: formData.chapter_end,
       })
       ElMessage.success('分卷已创建')
     }
