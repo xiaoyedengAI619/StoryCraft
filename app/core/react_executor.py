@@ -14,7 +14,7 @@ from loguru import logger
 from langgraph.prebuilt import create_react_agent
 
 from app.llm.client import LLMAdapter
-from app.tools.registry import get_tools_for_level, get_tool
+from app.tools.registry import get_tools_for_level, get_tool, get_level
 from app.core.permission_manager import PermissionLevel
 
 # ReAct Agent 系统提示词
@@ -111,11 +111,21 @@ class ReActExecutor:
         tool_name = step["tool"]
         tool_func = get_tool(tool_name)
         args = step.get("args", {})
+        permission_level = step.get("permission_level", 1)
 
         if not tool_func:
             return {
                 "status": "error",
                 "result": f"工具不存在: {tool_name}",
+            }
+
+        # 权限校验：工具等级不能超过步骤声明的权限等级
+        tool_level = get_level(tool_name)
+        if tool_level > permission_level:
+            logger.warning(f"[ReAct] 权限拒绝: 工具 {tool_name} 需要 Level {tool_level}，但步骤仅授权 Level {permission_level}")
+            return {
+                "status": "error",
+                "result": f"权限不足：{tool_name} 需要 Level {tool_level} 权限，当前步骤仅授权 Level {permission_level}",
             }
 
         try:

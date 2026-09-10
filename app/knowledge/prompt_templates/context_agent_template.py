@@ -173,11 +173,19 @@ class ContextAgentTemplate:
         volume_section: str = "",
         genre_section: str = "",
         hot_section: str = "",
+        memory_section: str = "",
     ) -> str:
-        """构建完整的创作任务书（含红线校验 + 分卷约束 + 题材指导 + 热点实体）"""
+        """构建完整的创作任务书
+
+        可选板块（按注入顺序）：热点实体 → 长期记忆 → 题材指导 → 分卷约束。
+        memory_section 由 ContextAgent._build_long_term_memory 生成，
+        是三层记忆中 Tier-2 首次真正进入生成 prompt 的通道。
+        """
         parts = [cls.build_task_brief(**task_brief_params)]
         if hot_section:
             parts.append(hot_section)
+        if memory_section:
+            parts.append(memory_section)
         if genre_section:
             parts.append(genre_section)
         if volume_section:

@@ -476,6 +476,7 @@ class ConversationAgent:
         history: List[Message] = None,
         novel_context: Dict[str, Any] = None,
         pending_proposals: List = None,
+        session_id: str = "",
     ) -> ChatResponse:
         """
         使用 LangGraph Plan-and-Execute 处理用户消息。
@@ -495,7 +496,7 @@ class ConversationAgent:
         if novel_context is None or not novel_context.get("title"):
             novel_context = await self.assemble_context(project_id)
 
-        config = {"configurable": {"thread_id": project_id}}
+        config = {"configurable": {"thread_id": session_id or project_id}}
         msg_lower = user_message.strip().lower()
 
         # ── 检查是否有 pending interrupt（优先 checkpoint，后备 pending_proposals）──
@@ -749,6 +750,7 @@ class ConversationAgent:
         project_id: str,
         approved: bool = True,
         novel_context: Dict[str, Any] = None,
+        session_id: str = "",
     ) -> ChatResponse:
         """用户确认/拒绝后恢复 LangGraph 图执行。
 
@@ -762,7 +764,7 @@ class ConversationAgent:
 
         from langgraph.types import Command
 
-        config = {"configurable": {"thread_id": project_id}}
+        config = {"configurable": {"thread_id": session_id or project_id}}
         resume_value = {"approved": approved}
 
         try:
@@ -791,6 +793,7 @@ class ConversationAgent:
         self,
         project_id: str,
         approved: bool = True,
+        session_id: str = "",
     ) -> AsyncIterator[Dict[str, Any]]:
         """SSE 流式恢复图执行，逐步 yield step_start / step_done / result 事件。
 
@@ -802,7 +805,7 @@ class ConversationAgent:
 
         from langgraph.types import Command
 
-        config = {"configurable": {"thread_id": project_id}}
+        config = {"configurable": {"thread_id": session_id or project_id}}
         resume_value = {"approved": approved}
 
         final_response = ""

@@ -153,7 +153,7 @@ import { ElMessage } from 'element-plus'
 import { useOutlineStore } from '@/stores/outline'
 import LoadingOverlay from '@/components/common/LoadingOverlay.vue'
 import EmptyState from '@/components/common/EmptyState.vue'
-import type { ChapterBudget } from '@/types'
+import type { ChapterBudget, TagType } from '@/types'
 
 const route = useRoute()
 const projectId = route.params.id as string
@@ -170,10 +170,10 @@ const rhythmLabelMap: Record<string, string> = {
 
 const rhythmLabelKeys = ['setup', 'build', 'climax', 'resolution']
 
-function rhythmTagType(label: string): string {
-  const types: Record<string, string> = {
+function rhythmTagType(label: string): TagType {
+  const types: Record<string, TagType> = {
     setup: 'info',
-    build: '',
+    build: 'primary',
     climax: 'danger',
     resolution: 'success',
   }

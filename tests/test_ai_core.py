@@ -4,14 +4,33 @@
 测试 AI Core 各个模块的功能
 """
 
+import os
+import shutil
+import tempfile
+
 import pytest
 import asyncio
 from unittest.mock import Mock, AsyncMock, patch
 
 from app.config.schemas import GenerateRequest, RAGContext, ShortMemory
 from app.knowledge.prompt_manager import PromptManager
-from app.core.memory import MemoryManager
+from app.core.memory import MemoryManager, MemoryTagSchema
 from app.rag.engine import RAGEngine
+
+
+@pytest.fixture
+def tmp_dir():
+    """独立的临时目录。
+
+    不使用 pytest 内置的 tmp_path：其基准目录（%TEMP%\\pytest-of-<user>）在本机
+    可能不可访问（WinError 5），会让整组用例在 setup 阶段就 ERROR。
+    """
+    path = tempfile.mkdtemp(prefix="sc_test_")
+    try:
+        yield path
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
+
 
 
 class TestSchemas:
@@ -102,66 +121,80 @@ class TestPromptManager:
 
 @pytest.mark.asyncio
 class TestMemoryManager:
-    """测试记忆管理器"""
+    """测试记忆管理器（Tier 2: ChromaDB 语义记忆）
 
-    async def test_memory_key_building(self):
-        """测试 Redis 键名构建"""
-        manager = MemoryManager(redis_url="redis://localhost:6379")
-        key = manager._build_key("novel_001", "chapter_001")
-        assert key == "storycraft:memory:novel_001:chapter_001"
+    历史说明：这两个用例原本针对一个 **Redis 实现**（MemoryManager(redis_url=...) /
+    _build_key() / add_message() / get_recent_context()），而当前 MemoryManager 是
+    chroma_client + db_manager + llm，早已不提供那些方法与参数，因此一直失败。
+    这类"为不存在的实现断言"的测试比没有测试更危险，故改写为验证真实接口。
+    """
 
-    @patch('redis.asyncio.from_url')
-    async def test_add_and_get_message(self, mock_redis):
-        """测试添加和获取消息"""
-        # Mock Redis 客户端
-        mock_client = AsyncMock()
-        mock_redis.return_value = mock_client
-        mock_client.lrange.return_value = [
-            '{"role": "user", "content": "测试消息"}'
-        ]
+    async def test_chroma_roundtrip(self, tmp_dir):
+        """store_semantic 应真正落库，search_semantic 应能检索到。
 
-        manager = MemoryManager(redis_url="redis://localhost:6379")
+        这条同时是对一个真实缺陷的回归保护：memory.py 曾把 collection_name
+        直接传给注入的 PersistentClient（Client 没有 add/query 方法），
+        每次读写都抛 AttributeError 并被 except 吞掉，使 Tier 2 静默失效。
+        """
+        import chromadb
 
-        # 测试添加消息
-        await manager.add_message(
-            novel_id="novel_001",
-            chapter_id="chapter_001",
-            role="user",
-            content="测试消息"
+        client = chromadb.PersistentClient(path=os.path.join(tmp_dir, "chroma"))
+        manager = MemoryManager(chroma_client=client)
+
+        tags = MemoryTagSchema(
+            memory_type="project_chapters",
+            scope="project",
+            project_id="proj_test_001",
+            chapter_range="1-3",
         )
 
-        # 测试获取消息
-        memory = await manager.get_recent_context(
-            novel_id="novel_001",
-            chapter_id="chapter_001"
-        )
+        doc_id = await manager.store_semantic("主角在第一章觉醒了火系能力", tags)
+        assert doc_id, "store_semantic 返回空串说明 ChromaDB 写入失败（被 except 吞掉）"
 
-        assert len(memory.messages) == 1
-        assert memory.messages[0]["content"] == "测试消息"
+        results = await manager.search_semantic(
+            "觉醒能力", memory_type="project_chapters", project_id="proj_test_001"
+        )
+        assert isinstance(results, list)
+        assert len(results) >= 1, "刚写入的记忆应当可以被检索到"
+        # _format_chroma_results 返回的键是 content（不是 document）
+        assert "觉醒" in results[0].get("content", "")
+        assert "score" in results[0]
+
+    async def test_requires_tags(self):
+        """未注入 ChromaDB 时不应抛异常；缺少必填标签则应报错。"""
+        manager = MemoryManager()  # chroma_client=None
+        assert manager.chroma is None
+
+        with pytest.raises(ValueError):
+            MemoryTagSchema(memory_type="", scope="project")
+        with pytest.raises(ValueError):
+            MemoryTagSchema(memory_type="project_chapters", scope="")
+
+        # 未注入 client 时必须优雅降级为空，而不是抛错
+        assert await manager.search_semantic("任意查询") == []
 
 
 @pytest.mark.asyncio
 class TestRAGEngine:
     """测试 RAG 引擎"""
 
-    @patch('chromadb.PersistentClient')
-    @patch('openai.AsyncOpenAI')
-    async def test_get_embedding(self, mock_openai, mock_chroma):
-        """测试 Embedding 获取"""
-        # Mock OpenAI 客户端
-        mock_client = AsyncMock()
-        mock_openai.return_value = mock_client
-        mock_response = Mock()
-        mock_response.data = [Mock(embedding=[0.1, 0.2, 0.3])]
-        mock_client.embeddings.create.return_value = mock_response
+    async def test_get_embedding(self, tmp_dir):
+        """_get_embedding 应使用**本地** sentence-transformers 模型。
 
-        engine = RAGEngine(
-            chroma_path="./test_chroma",
-            openai_api_key="test_key"
-        )
+        原用例 mock 了 openai.AsyncOpenAI 并断言 [0.1, 0.2, 0.3]，
+        但当前实现是 SentenceTransformer("paraphrase-multilingual-MiniLM-L12-v2")
+        的本地编码（engine.py:67-71, 145），根本没有 OpenAI 调用，
+        所以旧断言永远不可能成立。这里按真实模型验证维度与归一化。
+        """
+        engine = RAGEngine(chroma_path=os.path.join(tmp_dir, "chroma"))
 
         embedding = await engine._get_embedding("测试文本")
-        assert embedding == [0.1, 0.2, 0.3]
+        assert isinstance(embedding, list)
+        # paraphrase-multilingual-MiniLM-L12-v2 的 hidden_size 为 384
+        assert len(embedding) == 384
+        # 实现使用 normalize_embeddings / 归一化输出，模长应接近 1
+        norm = sum(float(v) ** 2 for v in embedding) ** 0.5
+        assert abs(norm - 1.0) < 0.05, f"向量未归一化: |v| = {norm}"
 
 
 def test_import_modules():

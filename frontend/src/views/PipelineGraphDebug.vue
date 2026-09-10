@@ -126,7 +126,7 @@ import { ElMessage } from 'element-plus'
 import { usePipelineStore } from '@/stores/pipeline'
 import LoadingOverlay from '@/components/common/LoadingOverlay.vue'
 import EmptyState from '@/components/common/EmptyState.vue'
-import type { Pipeline, PipelineStep, PipelineNode } from '@/types'
+import type { Pipeline, PipelineStep, PipelineNode, TagType } from '@/types'
 
 const route = useRoute()
 const projectId = route.params.id as string
@@ -194,10 +194,10 @@ function stepTimelineType(status: string) {
   }
 }
 
-function stepTagType(status: string) {
+function stepTagType(status: string): TagType {
   switch (status) {
     case 'completed': return 'success'
-    case 'running': return ''
+    case 'running': return 'primary'
     case 'error': return 'danger'
     default: return 'info'
   }

@@ -183,4 +183,9 @@ router.beforeEach((to) => {
   }
 })
 
+// 自动设置页面标题
+router.afterEach((to) => {
+  document.title = to.meta.title ? `${to.meta.title} - StoryCraft` : 'StoryCraft'
+})
+
 export default router

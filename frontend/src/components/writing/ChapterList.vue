@@ -5,24 +5,52 @@
       <span v-if="chapters.length" class="cl-count">{{ chapters.length }} 章</span>
     </div>
 
-    <div class="cl-items" ref="listRef">
-      <div
-        v-for="ch in sortedChapters"
-        :key="ch.chapter_id || ch.chapter_number"
-        :class="['cl-item', { active: ch.chapter_number === activeNum }]"
-        @click="$emit('select', ch.chapter_number)"
+    <div class="cl-items">
+      <!-- 章节数 > 50 用虚拟滚动 -->
+      <RecycleScroller
+        v-if="sortedChapters.length > 50"
+        :items="sortedChapters"
+        :item-size="44"
+        key-field="chapter_id"
+        v-slot="{ item }"
       >
-        <div class="cl-item-left">
-          <span class="cl-num">{{ ch.chapter_number }}</span>
-          <div class="cl-info">
-            <span class="cl-item-title">{{ ch.title || `第${ch.chapter_number}章` }}</span>
-            <span class="cl-word-count" v-if="ch.word_count">{{ ch.word_count.toLocaleString() }} 字</span>
+        <div
+          :class="['cl-item', { active: item.chapter_number === activeNum }]"
+          @click="$emit('select', item.chapter_number)"
+        >
+          <div class="cl-item-left">
+            <span class="cl-num">{{ item.chapter_number }}</span>
+            <div class="cl-info">
+              <span class="cl-item-title">{{ item.title || `第${item.chapter_number}章` }}</span>
+              <span class="cl-word-count" v-if="item.word_count">{{ item.word_count.toLocaleString() }} 字</span>
+            </div>
           </div>
+          <el-icon v-if="statusIcon(item.status)" :class="'cl-status-' + item.status">
+            <component :is="statusIcon(item.status)" />
+          </el-icon>
         </div>
-        <el-icon v-if="statusIcon(ch.status)" :class="'cl-status-' + ch.status">
-          <component :is="statusIcon(ch.status)" />
-        </el-icon>
-      </div>
+      </RecycleScroller>
+
+      <!-- 普通列表 -->
+      <template v-else>
+        <div
+          v-for="ch in sortedChapters"
+          :key="ch.chapter_id || ch.chapter_number"
+          :class="['cl-item', { active: ch.chapter_number === activeNum }]"
+          @click="$emit('select', ch.chapter_number)"
+        >
+          <div class="cl-item-left">
+            <span class="cl-num">{{ ch.chapter_number }}</span>
+            <div class="cl-info">
+              <span class="cl-item-title">{{ ch.title || `第${ch.chapter_number}章` }}</span>
+              <span class="cl-word-count" v-if="ch.word_count">{{ ch.word_count.toLocaleString() }} 字</span>
+            </div>
+          </div>
+          <el-icon v-if="statusIcon(ch.status)" :class="'cl-status-' + ch.status">
+            <component :is="statusIcon(ch.status)" />
+          </el-icon>
+        </div>
+      </template>
 
       <div v-if="chapters.length === 0" class="cl-empty">
         暂无章节
@@ -32,8 +60,10 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed } from 'vue'
 import { Edit, Document, Check, Warning } from '@element-plus/icons-vue'
+import { RecycleScroller } from 'vue-virtual-scroller'
+import 'vue-virtual-scroller/dist/vue-virtual-scroller.css'
 import type { Chapter } from '@/types'
 
 const props = defineProps<{
@@ -44,8 +74,6 @@ const props = defineProps<{
 defineEmits<{
   select: [chapterNumber: number]
 }>()
-
-const listRef = ref<HTMLElement | null>(null)
 
 const sortedChapters = computed(() => {
   return [...props.chapters].sort((a, b) => a.chapter_number - b.chapter_number)

@@ -10,9 +10,10 @@ from typing import Dict, List, Optional
 from loguru import logger
 import chromadb
 from chromadb.utils import embedding_functions
+from app.rag.embeddings import get_model_cache_dir, get_embedding_model, DEFAULT_EMBEDDING_MODEL
 
-# 离线模式：HuggingFace 被墙时避免超时
-os.environ.setdefault("HF_HUB_OFFLINE", "1")
+# 不要在此处 setdefault("HF_HUB_OFFLINE", "1")：那会永久禁止联网，
+# 使用户在缺少本地模型时无法自动下载。离线策略由 app/rag/embeddings.py 管理。
 
 
 class PromptIndexer:
@@ -42,21 +43,73 @@ class PromptIndexer:
         logger.info(f"PromptIndexer 初始化: chroma_path={chroma_path}")
 
     def _get_embedding_fn(self):
-        """延迟加载 embedding 函数"""
+        """返回与全项目一致的 embedding 函数。
+
+        为什么不用 chunk 自带的那两个：
+          - `SentenceTransformerEmbeddingFunction` 不接受 cache_folder，
+            会改用 `~/.cache/huggingface`，与本项目的 `./models` 缓存目录不一致，
+            导致"模型明明下载过却仍要再下一次"；
+          - 它失败时原实现会静默降级到 `DefaultEmbeddingFunction()`（英文 ONNX），
+            于是 prompt 索引用英文模型、而正文索引用多语言模型，两者互不相干。
+
+        这里改为复用 app/rag/embeddings.py 的共享 provider：同一个模型、
+        同一个缓存目录、同样的归一化。
+        """
         if self._embedding_fn is None:
-            try:
-                self._embedding_fn = embedding_functions.SentenceTransformerEmbeddingFunction(
-                    model_name=self.EMBEDDING_MODEL
-                )
-                logger.info(f"Prompt embedding 模型加载成功: {self.EMBEDDING_MODEL}")
-            except Exception as e:
-                logger.warning(f"无法加载 SentenceTransformer embedding: {e}，使用默认")
-                self._embedding_fn = embedding_functions.DefaultEmbeddingFunction()
+            from chromadb.api.types import Documents, EmbeddingFunction, Embeddings
+
+            class SharedEmbeddingFunction(EmbeddingFunction[Documents]):
+                def __init__(self, model_name: str):
+                    self.model_name = model_name
+
+                def __call__(self, input: Documents) -> Embeddings:  # noqa: A002
+                    return embed_texts(list(input), model_name=self.model_name)
+
+                @staticmethod
+                def name() -> str:
+                    return "shared_multilingual"
+
+            self._embedding_fn = SharedEmbeddingFunction(self.EMBEDDING_MODEL)
+            logger.info(f"Prompt embedding 使用共享模型: {self.EMBEDDING_MODEL}")
         return self._embedding_fn
 
     @property
     def collection(self):
         if self._collection is None:
+            # chromadb 会把创建时的 embedding function 持久化到集合配置里。
+            # 之后再传入**不同**的函数会被拒绝：
+            #   "An embedding function already exists in the collection configuration,
+            #    and a new one is provided ... new vs persisted"
+            # 老库里的 prompt_index 集合记录的是 sentence_transformer 类型，
+            # 因此这里按记录重建同类型的函数以保持兼容；只有全新集合才用共享 provider
+            # （共享 provider 统一走 MODEL_CACHE_DIR，且保证归一化）。
+            try:
+                existing = self.chroma_client.get_collection(name=self.COLLECTION_NAME)
+                persisted = None
+                try:
+                    cfg = existing.configuration_json or {}
+                    ef_cfg = (cfg.get("embedding_function") or {})
+                    persisted = ef_cfg.get("name")
+                except Exception:
+                    persisted = None
+
+                if persisted and "sentence_transformer" in str(persisted):
+                    self._embedding_fn = (
+                        embedding_functions.SentenceTransformerEmbeddingFunction(
+                            model_name=self.EMBEDDING_MODEL
+                        )
+                    )
+                    self._collection = self.chroma_client.get_collection(
+                        name=self.COLLECTION_NAME,
+                        embedding_function=self._embedding_fn,
+                    )
+                    logger.info(
+                        f"Prompt 集合已存在，沿用其 sentence_transformer 配置: {self.COLLECTION_NAME}"
+                    )
+                    return self._collection
+            except Exception as e:
+                logger.debug(f"复用既有 Prompt 集合失败，将新建: {e}")
+
             ef = self._get_embedding_fn()
             self._collection = self.chroma_client.get_or_create_collection(
                 name=self.COLLECTION_NAME,

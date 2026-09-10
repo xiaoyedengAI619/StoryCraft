@@ -250,6 +250,7 @@ async def send_message(
             history=session.messages[:-1],
             novel_context=session.novel_context,
             pending_proposals=session.task_proposals,
+            session_id=session_id,
         )
 
         response.session_id = session_id
@@ -257,8 +258,19 @@ async def send_message(
         session.novel_context = response.novel_context or session.novel_context
 
         # 如果有任务提案（计划等待确认），记录
+        # 先清理已执行/已取消的旧提案，避免无限累积
+        session.task_proposals = [
+            p for p in session.task_proposals
+            if getattr(p, 'status', '') not in ('executed', 'cancelled', 'failed')
+        ]
         for proposal in response.task_proposals:
-            session.task_proposals.append(proposal)
+            # 避免重复添加相同提案（按 title 去重）
+            exists = any(
+                getattr(p, 'title', '') == getattr(proposal, 'title', '')
+                for p in session.task_proposals
+            )
+            if not exists:
+                session.task_proposals.append(proposal)
 
         if len(session.messages) > session.max_messages:
             session.messages = session.messages[-session.max_messages:]
@@ -403,13 +415,24 @@ async def send_message_stream(
                             yield f"data: {json.dumps({'type': 'approval', 'data': {'message': approval_msg, 'plan': [{'description': s.get('description'), 'tool': s.get('tool')} for s in pending_plan], 'task_proposals': task_proposals}}, ensure_ascii=False)}\n\n"
                             # 保存 task_proposals 到 session
                             from app.pydantic_models.conversation_models import TaskProposal as TP
+                            # 先清理已完成的旧提案
+                            session.task_proposals = [
+                                p for p in session.task_proposals
+                                if getattr(p, 'status', '') not in ('executed', 'cancelled', 'failed')
+                            ]
                             for tp in task_proposals:
-                                session.task_proposals.append(TP(
-                                    intent=tp["intent"],
-                                    title=tp["title"],
-                                    description=tp["description"],
-                                    params=tp["params"],
-                                ))
+                                # 去重：避免重复添加相同提案
+                                exists = any(
+                                    getattr(p, 'title', '') == tp.get('title', '')
+                                    for p in session.task_proposals
+                                )
+                                if not exists:
+                                    session.task_proposals.append(TP(
+                                        intent=tp["intent"],
+                                        title=tp["title"],
+                                        description=tp["description"],
+                                        params=tp["params"],
+                                    ))
                             ai_msg = Message(role="agent", content=approval_msg)
                             session.messages.append(ai_msg)
                             _save_session(session)
@@ -466,11 +489,18 @@ async def resume_graph(
             project_id=session.project_id,
             approved=approved,
             novel_context=session.novel_context,
+            session_id=session_id,
         )
 
         response.session_id = session_id
         session.messages.append(response.message)
         session.novel_context = response.novel_context or session.novel_context
+
+        # 确认/拒绝后，更新 session 中提案状态
+        for p in session.task_proposals:
+            if getattr(p, 'status', '') == 'pending':
+                p.status = 'executed' if approved else 'cancelled'
+
         _save_session(session)
 
         return {
@@ -504,12 +534,17 @@ async def resume_graph_stream(
         async for event in agent.resume_with_approval_stream(
             project_id=session.project_id,
             approved=approved,
+            session_id=session_id,
         ):
             yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
 
             if event["type"] == "result":
                 ai_msg = Message(role="agent", content=event["data"]["content"])
                 session.messages.append(ai_msg)
+                # 更新提案状态
+                for p in session.task_proposals:
+                    if getattr(p, 'status', '') == 'pending':
+                        p.status = 'executed' if approved else 'cancelled'
                 _save_session(session)
 
     return StreamingResponse(event_stream(), media_type="text/event-stream")
@@ -551,7 +586,7 @@ async def execute_task(
         # 优先检查是否有 pending interrupt，如有则恢复图执行
         if agent._graph is not None:
             try:
-                config = {"configurable": {"thread_id": session.project_id}}
+                config = {"configurable": {"thread_id": session_id}}
                 state = await agent._graph.aget_state(config)
                 for task in (state.tasks or []):
                     if hasattr(task, 'interrupts') and task.interrupts:
@@ -560,6 +595,7 @@ async def execute_task(
                             project_id=session.project_id,
                             approved=True,
                             novel_context=session.novel_context,
+                            session_id=session_id,
                         )
                         proposal.status = "executed"
                         proposal.result = {"message": response.message.content}
@@ -583,6 +619,7 @@ async def execute_task(
                     project_id=session.project_id,
                     approved=True,
                     novel_context=session.novel_context,
+                    session_id=session_id,
                 )
                 proposal.status = "executed"
                 proposal.result = {"message": response.message.content}

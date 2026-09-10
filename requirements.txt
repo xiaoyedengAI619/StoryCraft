@@ -29,6 +29,9 @@ tenacity>=8.2.3
 # 日志
 loguru>=0.7.2
 
+# 错误监控
+sentry-sdk[fastapi]>=2.0.0
+
 # BM25 关键词检索
 rank-bm25>=0.2.2
 

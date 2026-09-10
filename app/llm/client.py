@@ -9,10 +9,10 @@ LLM 适配器 — 桥接现有 LLMClient 与 LangChain/LangGraph
 import os
 from typing import Optional, AsyncGenerator
 from loguru import logger
-from dotenv import load_dotenv
 from langchain_deepseek import ChatDeepSeek
 
-load_dotenv()
+# .env 由入口模块 main.py 以显式路径加载，且 LLMAdapter 的 api_key/base_url
+# 在 main.py 中由已初始化的 LLMClient 显式传入，这里无需重复加载（见 llm_client.py 的说明）。
 
 
 class LLMAdapter:
@@ -22,13 +22,14 @@ class LLMAdapter:
         self,
         api_key: Optional[str] = None,
         base_url: Optional[str] = None,
-        model: str = "deepseek-chat",
+        model: Optional[str] = None,
         temperature: float = 0.7,
         max_tokens: Optional[int] = None,
     ):
         self.api_key = api_key or os.getenv("DEEPSEEK_API_KEY", "")
         self.base_url = base_url or os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com")
-        self.model = model
+        # 与 LLMClient 保持一致：让 .env 的 DEEPSEEK_MODEL 生效
+        self.model = model or os.getenv("DEEPSEEK_MODEL") or "deepseek-chat"
         self.temperature = temperature
         self.max_tokens = max_tokens
 

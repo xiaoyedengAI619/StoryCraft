@@ -96,11 +96,14 @@
 import { ref, onMounted, nextTick, watch, computed } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
+import { useDebounceFn } from '@vueuse/core'
 import { ArrowLeft, ArrowRight } from '@element-plus/icons-vue'
 import { useChapterStore } from '@/stores/chapter'
 import { chapterApi } from '@/api/chapters'
 import { outlineToMarkdown } from '@/utils/outlineFormatter'
 import { useGeneration } from '@/composables/useGeneration'
+import type { TagType } from '@/types'
+import { useAnalytics } from '@/composables/useAnalytics'
 import { useUndoRedo } from '@/composables/useUndoRedo'
 import ChapterList from '@/components/writing/ChapterList.vue'
 import MarkdownRenderer from '@/components/writing/MarkdownRenderer.vue'
@@ -113,12 +116,12 @@ const projectId = route.params.id as string
 const chapterNumFromRoute = computed(() => parseInt(route.params.chapterNum as string) || 1)
 const chapterStore = useChapterStore()
 const { getState, startGeneration } = useGeneration()
+const { track } = useAnalytics()
 
 const currentChapterNum = ref(1)
 const viewMode = ref<'edit' | 'preview'>('preview')
 const outlineContent = ref('')
 const saving = ref(false)
-let autoSaveTimer: ReturnType<typeof setTimeout> | null = null
 
 // 全局生成状态
 const genState = computed(() => getState(projectId, currentChapterNum.value))
@@ -132,16 +135,18 @@ const undoRedo = useUndoRedo(
 )
 const lastSavedContent = ref('')
 
-// 监听内容变化 → 记录历史 + 自动保存（生成中不触发自动保存）
+// debounce 自动保存（生成中不触发）
+const debouncedAutoSave = useDebounceFn(() => {
+  if (outlineContent.value !== lastSavedContent.value && !isGenerating.value) {
+    handleAutoSave()
+  }
+}, 2000)
+
+// 监听内容变化 → 记录历史 + 自动保存
 watch(outlineContent, (newVal) => {
   if (ignoreChange) return
   undoRedo.pushState()
-  if (autoSaveTimer) clearTimeout(autoSaveTimer)
-  autoSaveTimer = setTimeout(() => {
-    if (newVal !== lastSavedContent.value && !isGenerating.value) {
-      handleAutoSave()
-    }
-  }, 2000)
+  debouncedAutoSave()
 })
 
 async function handleAutoSave() {
@@ -162,8 +167,8 @@ const statusLabel = computed(() => {
   const labels: Record<string, string> = { draft: '草稿', writing: '写作中', completed: '已完成', reviewed: '已审查' }
   return labels[currentStatus.value || ''] || ''
 })
-const statusTagType = computed(() => {
-  const types: Record<string, string> = { draft: 'info', writing: 'warning', completed: 'success', reviewed: '' }
+const statusTagType = computed<TagType>(() => {
+  const types: Record<string, TagType> = { draft: 'info', writing: 'warning', completed: 'success', reviewed: 'primary' }
   return types[currentStatus.value || ''] || 'info'
 })
 
@@ -244,6 +249,7 @@ async function handleSave() {
 
 async function handleGenerate() {
   const genChapterNum = currentChapterNum.value
+  track('outline_generate', { chapter: genChapterNum })
 
   await startGeneration(
     projectId,

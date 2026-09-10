@@ -1,0 +1,220 @@
+"""
+共享 Embedding 提供者。
+
+为什么需要这个模块
+------------------
+此前系统里并存两套 embedding 模型：
+
+  A) 本地 multilingual 模型（`paraphrase-multilingual-MiniLM-L12-v2`）
+     —— 由 `RAGEngine` 加载，写入时通过 `_get_embedding()` 生成**显式向量**。
+        `add_document` / `_update_rag` / `hybrid_retriever` / `reference_retriever`
+        都走这条路径。
+
+  B) chromadb 内置默认模型（ONNX MiniLM-L6-v2，**英文模型**）
+     —— 凡是不显式传向量的地方都会落到这里：collection 未配置 embedding_function
+        且写入时未给 embeddings（如 `character_manager._store_to_chromadb`、
+        `MemoryManager.store_semantic`），或用 `query_texts` 查询时
+        （`character_manager.search_characters`、`MemoryManager.search_semantic`）。
+
+后果：同一个"语义检索"能力在系统里有两套互不相干的向量空间，其中一套还是
+英文模型用于检索中文小说内容。实测对比（project_proj_e4650a35_content）：
+
+    查询「主角与敌人的战斗场景」
+      ONNX 默认模型    → 第4/5章正文块，距离 0.85~0.89
+      multilingual 模型 → 第5/2/4章摘要，  距离 0.40~0.47
+      两者结果重叠 0/3
+
+首次运行与离线部署
+------------------
+模型目录约 1.4GB（单个 safetensors 达 448MB），**不可能随仓库分发**（超 GitHub
+单文件 100MB 硬限）。因此本模块提供可配置的加载策略：
+
+  1. 先用 `MODEL_CACHE_DIR`（默认 `./models`）做本地离线加载 —— 快且不联网；
+  2. 本地不存在且 `ALLOW_MODEL_DOWNLOAD` 为真（默认）时，联网下载到该目录 ——
+     全新 clone 的用户无需手动准备模型；
+  3. 两者都失败时抛出带修复指引的异常。
+
+可用环境变量覆盖：
+  MODEL_CACHE_DIR        模型缓存目录（默认 ./models）
+  HF_HUB_OFFLINE         设为 1 强制离线（不尝试下载）
+  ALLOW_MODEL_DOWNLOAD   设为 0 禁止自动下载（与上面等价）
+"""
+from __future__ import annotations
+
+import os
+import threading
+from typing import List, Optional
+
+from loguru import logger
+
+DEFAULT_EMBEDDING_MODEL = "paraphrase-multilingual-MiniLM-L12-v2"
+DEFAULT_MODEL_CACHE_DIR = "./models"
+
+_lock = threading.Lock()
+_model = None
+_model_name: Optional[str] = None
+
+
+def get_model_cache_dir() -> str:
+    """模型缓存目录。默认 ./models，可用 MODEL_CACHE_DIR 覆盖。"""
+    return os.getenv("MODEL_CACHE_DIR") or DEFAULT_MODEL_CACHE_DIR
+
+
+def _download_allowed() -> bool:
+    """是否允许联网下载模型。
+
+    任一条成立即视为禁止：
+      - HF_HUB_OFFLINE 为真值
+      - ALLOW_MODEL_DOWNLOAD 为假值
+    """
+    if os.getenv("HF_HUB_OFFLINE", "").strip().lower() in ("1", "true", "yes", "on"):
+        return False
+    if os.getenv("ALLOW_MODEL_DOWNLOAD", "1").strip().lower() in ("0", "false", "no", "off"):
+        return False
+    return True
+
+
+def get_embedding_model(model_name: str = DEFAULT_EMBEDDING_MODEL):
+    """加载并缓存 SentenceTransformer 模型（进程内单例，线程安全）。
+
+    加载策略见模块文档：本地离线优先 → 允许时下载 → 失败给出可操作的报错。
+    """
+    global _model, _model_name
+    if _model is not None and _model_name == model_name:
+        return _model
+
+    with _lock:
+        if _model is not None and _model_name == model_name:
+            return _model
+
+        from sentence_transformers import SentenceTransformer
+
+        cache_dir = get_model_cache_dir()
+        os.makedirs(cache_dir, exist_ok=True)
+
+        # 第一层：本地离线加载（快，不联网）
+        prev_offline = os.environ.get("HF_HUB_OFFLINE")
+        os.environ["HF_HUB_OFFLINE"] = "1"
+        try:
+            model = SentenceTransformer(
+                model_name,
+                device="cpu",
+                cache_folder=cache_dir,
+                local_files_only=True,
+            )
+            logger.info(f"[Embeddings] 从本地缓存加载成功: {model_name} ({cache_dir})")
+            _model, _model_name = model, model_name
+            return _model
+        except Exception as local_err:
+            logger.info(f"[Embeddings] 本地缓存无 {model_name}，原因: {local_err}")
+        finally:
+            if prev_offline is None:
+                os.environ.pop("HF_HUB_OFFLINE", None)
+            else:
+                os.environ["HF_HUB_OFFLINE"] = prev_offline
+
+        # 第二层：按需下载（全新 clone 的用户走这条）
+        if _download_allowed():
+            try:
+                logger.info(
+                    f"[Embeddings] 正在下载模型 {model_name} 到 {cache_dir}"
+                    "（首次运行需要联网，约数百 MB）..."
+                )
+                model = SentenceTransformer(
+                    model_name,
+                    device="cpu",
+                    cache_folder=cache_dir,
+                )
+                logger.info(f"[Embeddings] 下载并加载成功: {model_name}")
+                _model, _model_name = model, model_name
+                return _model
+            except Exception as dl_err:
+                raise RuntimeError(
+                    f"无法加载 Embedding 模型 {model_name}：本地缓存（{cache_dir}）中不存在，"
+                    f"联网下载也失败（{dl_err}）。\n"
+                    f"可尝试：\n"
+                    f"  1) 联网后重试，或执行  python scripts/download_models.py\n"
+                    f"  2) 若已有模型，用环境变量指定目录：MODEL_CACHE_DIR=/path/to/models\n"
+                    f"  3) 若需强制离线：设 HF_HUB_OFFLINE=1"
+                ) from dl_err
+
+        # 第三层：离线且本地缺失 —— 给出可操作的报错，而不是让调用方猜
+        raise RuntimeError(
+            f"Embedding 模型 {model_name} 在本地缓存（{cache_dir}）中不存在，"
+            f"且当前环境禁止联网下载。\n"
+            f"请先执行：python scripts/download_models.py\n"
+            f"或用 MODEL_CACHE_DIR 指向已下载的模型目录。"
+        )
+
+
+def embed_texts(
+    texts: List[str],
+    model_name: str = DEFAULT_EMBEDDING_MODEL,
+) -> List[List[float]]:
+    """把文本编码为**归一化**向量。
+
+    归一化必须显式开启：SentenceTransformer 默认不归一化，实测未归一化向量模长
+    可达 2.7~4.1，会导致：
+      - 同一集合内不同来源的向量尺度不一致；
+      - 任何假设 `1 - distance` 即相似度的代码（engine/memory 多处在用）失准。
+    """
+    model = get_embedding_model(model_name)
+    vectors = model.encode(
+        texts,
+        convert_to_numpy=True,
+        normalize_embeddings=True,
+    )
+    return [v.tolist() for v in vectors]
+
+
+# 切成模型窗口内的片段。留少量余量，避免特殊字符导致超出。
+DEFAULT_CHUNK_TOKENS = 120
+DEFAULT_CHUNK_OVERLAP = 24
+
+
+def get_model_max_tokens(model_name: str = DEFAULT_EMBEDDING_MODEL) -> int:
+    """模型的 token 窗口上限（超过部分在 encode 时会被静默截断）。"""
+    model = get_embedding_model(model_name)
+    return int(getattr(model, "max_seq_length", 128))
+
+
+def chunk_by_tokens(
+    text: str,
+    chunk_tokens: int = DEFAULT_CHUNK_TOKENS,
+    overlap_tokens: int = DEFAULT_CHUNK_OVERLAP,
+    model_name: str = DEFAULT_EMBEDDING_MODEL,
+) -> List[str]:
+    """按 **token** 窗口切分文本，而不是按字符数。
+
+    为什么必须按 token：本项目的 embedding 模型
+    `paraphrase-multilingual-MiniLM-L12-v2` 的 `max_seq_length` 是 128，
+    而原先按 1000 **字符**切分 —— 中文里 1000 字符约合 650~750 token，
+    意味着每个片段只有前约 1/6 进入向量，其余部分在检索时完全不可见。
+
+    实测（同内容、不同切分粒度的 top-1 距离，越小越好）：
+        chars_1000 -> 0.6965     （现状，5/6 被截断）
+        tok_256    -> 0.3670
+        tok_120    -> 0.3347     （默认，不截断）
+        tok_64     -> 0.3122     （略好，但片段数翻倍）
+        tok_32     -> 0.2928
+    收益主要来自"不再截断"这一临界点，故默认取 120 并保留少量余量。
+
+    overlap 用于避免语义被切口硬性割断。
+    """
+    model = get_embedding_model(model_name)
+    tokenizer = model.tokenizer
+    ids = tokenizer.encode(text, add_special_tokens=False)
+
+    if not ids:
+        return []
+
+    step = max(1, chunk_tokens - max(0, overlap_tokens))
+    chunks: List[str] = []
+    for start in range(0, len(ids), step):
+        piece = ids[start:start + chunk_tokens]
+        if not piece:
+            break
+        chunks.append(tokenizer.decode(piece, skip_special_tokens=True))
+        if start + chunk_tokens >= len(ids):
+            break
+    return chunks

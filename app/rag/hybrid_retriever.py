@@ -10,6 +10,8 @@ from rank_bm25 import BM25Okapi
 from sentence_transformers import SentenceTransformer, CrossEncoder
 import jieba
 
+from app.rag.embeddings import get_model_cache_dir, get_embedding_model
+
 
 @dataclass
 class RetrievalResult:
@@ -61,25 +63,26 @@ class HybridRetriever:
         self.bm25_metadata: List[Dict[str, Any]] = []
 
         # 初始化 Rerank 模型（使用 CrossEncoder）
+        model_cache = get_model_cache_dir()
         if use_rerank:
             try:
                 logger.info(f"正在加载 Rerank 模型: {rerank_model_name}")
-                # 先尝试从本地加载
+                # 先尝试从本地缓存加载（离线，快）
                 try:
                     self.reranker = CrossEncoder(
                         rerank_model_name,
                         max_length=512,
-                        cache_folder="./models",
+                        cache_folder=model_cache,
                         local_files_only=True
                     )
-                    logger.info("✅ 从本地加载 Rerank 模型成功")
+                    logger.info(f"✅ 从本地缓存加载 Rerank 模型成功 ({model_cache})")
                 except Exception:
-                    # 本地没有，尝试从网络下载
-                    logger.info("本地 Rerank 模型不存在，尝试从网络下载...")
+                    # 本地没有，尝试从网络下载（全新 clone 的用户走这条）
+                    logger.info(f"本地缓存无 Rerank 模型，尝试下载到 {model_cache} ...")
                     self.reranker = CrossEncoder(
                         rerank_model_name,
                         max_length=512,
-                        cache_folder="./models"
+                        cache_folder=model_cache
                     )
                     logger.info("✅ Rerank 模型下载并加载成功")
             except Exception as e:

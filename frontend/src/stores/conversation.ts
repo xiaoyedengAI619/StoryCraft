@@ -138,7 +138,10 @@ export const useConversationStore = defineStore('conversation', () => {
               if (onStep) onStep(event)
 
               if (event.type === 'step_done') {
-                const proposal = taskProposals.value[0]
+                // 找到当前 pending 的提案（而非硬编码第一个）
+                const proposal = taskProposals.value.find(
+                  p => p.status === 'pending' || p.status === 'approved'
+                )
                 if (proposal?.params?.plan) {
                   const idx = (event.data.step || 1) - 1
                   if (idx >= 0 && idx < proposal.params.plan.length) {

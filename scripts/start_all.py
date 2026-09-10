@@ -29,6 +29,67 @@ def is_port_in_use(port):
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         return s.connect_ex(('localhost', port)) == 0
 
+
+def preflight(project_root):
+    """启动前检查：把"必然导致启动失败"的问题提前拦下来并给出修复指引。
+
+    此前一键启动不做任何检查，全新 clone 的用户会遇到三类硬失败：
+      1. 没有 .env           → DEEPSEEK_API_KEY 缺失，LLM 全部不可用
+      2. 没有 models/        → RAGEngine 加载 embedding 模型失败，后端直接起不来
+      3. 没有 frontend/node_modules → npm run dev 报错
+    """
+    problems = []
+
+    # 1) .env
+    env_file = project_root / ".env"
+    if not env_file.exists():
+        problems.append(
+            "缺少 .env 文件。请复制模板并填入 DeepSeek API Key：\n"
+            "        copy .env.example .env        (Windows)\n"
+            "        cp .env.example .env          (Linux/Mac)"
+        )
+    else:
+        try:
+            content = env_file.read_text(encoding="utf-8", errors="ignore")
+            if "DEEPSEEK_API_KEY" not in content or "your_api_key_here" in content:
+                problems.append(
+                    ".env 中的 DEEPSEEK_API_KEY 看起来还没填写，LLM 功能将不可用。"
+                )
+        except Exception:
+            pass
+
+    # 2) 模型缓存
+    try:
+        sys.path.insert(0, str(project_root))
+        from app.rag.embeddings import get_model_cache_dir
+        cache_dir = project_root / get_model_cache_dir()
+    except Exception:
+        cache_dir = project_root / "models"
+
+    embedding_dir = cache_dir / "models--sentence-transformers--paraphrase-multilingual-MiniLM-L12-v2"
+    if not embedding_dir.exists():
+        problems.append(
+            "缺少 Embedding 模型缓存，后端将无法启动。请先执行：\n"
+            "        python scripts/download_models.py"
+        )
+
+    # 3) 前端依赖
+    if not (project_root / "frontend" / "node_modules").exists():
+        problems.append(
+            "前端依赖未安装。请执行：\n"
+            "        cd frontend && npm install"
+        )
+
+    if problems:
+        print_header("启动前检查未通过")
+        for i, p in enumerate(problems, 1):
+            print(f"  {i}. {p}")
+        print("\n修复后再重新运行本脚本。")
+        return False
+
+    print("✓ 启动前检查通过（.env / 模型缓存 / 前端依赖）")
+    return True
+
 def start_backend():
     """启动后端服务"""
     print_step(1, 3, "启动后端服务...")
@@ -111,6 +172,12 @@ def main():
     """主函数"""
     print_header("StoryCraft AI 小说创作平台 - 一键启动")
 
+    project_root = Path(__file__).parent.parent
+
+    # 启动前检查：把必然导致失败的问题提前拦下
+    if not preflight(project_root):
+        return 1
+
     # 启动后端
     if start_backend():
         print_step(2, 3, "等待后端服务启动...")
@@ -146,10 +213,11 @@ def main():
 
     print("\n按 Enter 键退出（服务将继续运行）...")
     input()
+    return 0
 
 if __name__ == "__main__":
     try:
-        main()
+        sys.exit(main())
     except KeyboardInterrupt:
         print("\n\n用户中断，退出...")
         sys.exit(0)

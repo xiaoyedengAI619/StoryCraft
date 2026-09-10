@@ -4,6 +4,8 @@ import AutoImport from 'unplugin-auto-import/vite'
 import Components from 'unplugin-vue-components/vite'
 import { ElementPlusResolver } from 'unplugin-vue-components/resolvers'
 import { fileURLToPath, URL } from 'node:url'
+import { visualizer } from 'rollup-plugin-visualizer'
+import { VitePWA } from 'vite-plugin-pwa'
 
 export default defineConfig({
   plugins: [
@@ -17,7 +19,33 @@ export default defineConfig({
       resolvers: [ElementPlusResolver()],
       dts: 'src/components.d.ts',
     }),
-  ],
+    VitePWA({
+      registerType: 'autoUpdate',
+      manifest: {
+        name: 'StoryCraft - AI 小说创作平台',
+        short_name: 'StoryCraft',
+        description: 'AI 驱动的智能小说创作平台',
+        theme_color: '#0D0F1A',
+        background_color: '#111827',
+        display: 'standalone',
+        icons: [
+          { src: 'icon-192.svg', sizes: '192x192', type: 'image/svg+xml' },
+          { src: 'icon-512.svg', sizes: '512x512', type: 'image/svg+xml' },
+        ],
+      },
+      workbox: {
+        globPatterns: ['**/*.{js,css,svg,woff2}'],
+        maximumFileSizeToCacheInBytes: 3e6,
+      },
+    }),
+    // bundle 分析（仅 analyze 模式启用）
+    process.env.ANALYZE ? visualizer({
+      filename: 'dist/stats.html',
+      open: true,
+      gzipSize: true,
+      brotliSize: true,
+    }) : null,
+  ].filter(Boolean),
   resolve: {
     alias: {
       '@': fileURLToPath(new URL('./src', import.meta.url))
@@ -31,5 +59,19 @@ export default defineConfig({
         changeOrigin: true
       }
     }
-  }
+  },
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          'vendor-ui': ['element-plus', '@element-plus/icons-vue'],
+          'vendor-charts': ['echarts'],
+          'vendor-d3': ['d3'],
+          'vendor-markdown': ['marked'],
+          'vendor-vue': ['vue', 'vue-router', 'pinia'],
+          'vendor-sentry': ['@sentry/vue'],
+        },
+      },
+    },
+  },
 })

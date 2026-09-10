@@ -58,6 +58,9 @@ class ChapterData(BaseModel):
 class SaveOutlineRequest(BaseModel):
     outline: Dict[str, Any]
     chapters: List[ChapterData]
+    # 可选：大纲编辑器的 markdown 真源。前端 OutlineWorkspace 把编辑器内容放在
+    # outline.content 里提交；提供它时应原样持久化，且不再用空 sections 覆盖已有结构。
+    content: Optional[str] = None
 
 
 class UpdateOutlineContentRequest(BaseModel):
@@ -89,12 +92,22 @@ async def save_outline(
 
         with db.get_session() as session:
             outline_data = request_body.outline
+            # markdown 真源：优先取顶层字段，其次取 outline.content
+            # （前端 OutlineWorkspace 把编辑器内容放在 outline.content 中提交）
+            incoming_content = request_body.content
+            if incoming_content is None:
+                incoming_content = outline_data.get("content")
+
             existing = session.query(DBOutline).filter_by(project_id=project_id).first()
             if existing:
                 existing.title = outline_data.get("title", existing.title)
                 existing.theme = outline_data.get("theme", existing.theme)
                 existing.core_conflict = outline_data.get("core_conflict", existing.core_conflict)
-                existing.sections = outline_data.get("sections", existing.sections)
+                # 仅在调用方**确实带了** sections 时才覆盖，避免把已有结构化大纲清空
+                if "sections" in outline_data and outline_data.get("sections"):
+                    existing.sections = outline_data["sections"]
+                if incoming_content is not None:
+                    existing.content = incoming_content
             else:
                 outline = DBOutline(
                     outline_id=f"out_{uuid.uuid4().hex[:8]}",
@@ -103,6 +116,7 @@ async def save_outline(
                     theme=outline_data.get("theme", ""),
                     core_conflict=outline_data.get("core_conflict", ""),
                     sections=outline_data.get("sections", []),
+                    content=incoming_content or "",
                     created_at=datetime.now()
                 )
                 session.add(outline)
@@ -160,6 +174,8 @@ async def get_outline(
                     "theme": outline.theme,
                     "core_conflict": outline.core_conflict,
                     "sections": outline.sections,
+                    # 与 GET /outline 保持一致：优先返回持久化的 markdown 真源
+                    "content": getattr(outline, "content", None) or "",
                     "created_at": outline.created_at.isoformat() if outline.created_at else None,
                 }
                 session.expunge_all()
@@ -232,7 +248,12 @@ async def get_detailed_outline(
             )
             if not d:
                 return {"success": True, "data": None}
-            sections_text = _json.dumps(d.sections, ensure_ascii=False, indent=2) if d.sections else ""
+            # content 优先取持久化真源列；仅为兼容旧数据才回退到 json.dumps(sections)
+            sections_text = (
+                d.content
+                if getattr(d, "content", None)
+                else (_json.dumps(d.sections, ensure_ascii=False, indent=2) if d.sections else "")
+            )
             return {"success": True, "data": {
                 "detailed_id": d.detailed_outline_id,
                 "project_id": d.project_id,
@@ -260,10 +281,18 @@ async def save_detailed_outline(
         from app.db import DetailedOutline as DBDetailedOutline
         from app.db import Outline as DBOutline
 
+        # content 是 markdown 真源，原样持久化。
+        # 旧逻辑无条件执行 json.loads(content)，markdown 解析失败后会被改写成
+        # {"raw_text": "..."} 并覆盖 sections —— 一次保存就永久丢失结构化细纲。
+        # 现在仅当 content 本身是合法 JSON（调用方确实在传结构化数据）时才据此
+        # 派生 sections；否则保持 sections 不变，只更新 content。
+        sections_data = None
         try:
-            sections_data = _json.loads(request_body.content)
+            _parsed = _json.loads(request_body.content)
+            if isinstance(_parsed, (list, dict)):
+                sections_data = _parsed
         except (_json.JSONDecodeError, TypeError):
-            sections_data = {"raw_text": request_body.content}
+            sections_data = None
 
         with chapter_generator.db.get_session() as session:
             outline_row = (
@@ -280,7 +309,9 @@ async def save_detailed_outline(
                 .first()
             )
             if existing:
-                existing.sections = sections_data
+                if sections_data is not None:
+                    existing.sections = sections_data
+                existing.content = request_body.content
                 existing.outline_id = outline_id or existing.outline_id
                 session.commit()
                 return {"success": True, "data": {"detailed_id": existing.detailed_outline_id, "project_id": project_id}}
@@ -289,7 +320,8 @@ async def save_detailed_outline(
                     detailed_outline_id=f"detail_{_uuid.uuid4().hex[:8]}",
                     project_id=project_id,
                     outline_id=outline_id or "",
-                    sections=sections_data,
+                    sections=sections_data if sections_data is not None else [],
+                    content=request_body.content,
                     created_at=datetime.now(),
                 )
                 session.add(d)

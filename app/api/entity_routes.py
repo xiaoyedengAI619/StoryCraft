@@ -130,6 +130,43 @@ async def create_entity(
         raise HTTPException(status_code=500, detail=str(e))
 
 
+# 注意：本条必须注册在 /entities/{entity_id} **之前**。
+# Starlette 按注册顺序匹配，否则 "status-board" 会被当作 entity_id 吃掉，
+# get_entity("status-board") 查不到实体 → 404，状态总览页因此拿不到数据。
+@router.get("/entities/status-board")
+async def get_status_summary(
+    project_id: str,
+    manager: EntityManager = Depends(get_entity_manager),
+):
+    """GET /api/v1/projects/{project_id}/entities/status-board"""
+    characters = await manager.list_entities(project_id, "character")
+    result = []
+    for c in (characters or []):
+        attrs = c.get("attributes", {}) or {}
+        status_value = attrs.get("status", "healthy")
+        locked = bool(attrs.get("status_locked"))
+        # 返回结构需与前端 types/index.ts 的 EntityStatus 对齐
+        # （status_id / entity_id / status_type / value / timestamp / locked），
+        # 否则 CharacterStatusBoard 读取 status.status_id 会得到 undefined。
+        entity_id = c.get("entity_id")
+        status_entry = {
+            "status_id": f"{entity_id}_status",
+            "entity_id": entity_id,
+            "status_type": "status",
+            "value": status_value,
+            "timestamp": c.get("updated_at") or "",
+            "locked": locked,
+        }
+        result.append({
+            "entity_id": entity_id,
+            "name": c.get("name"),
+            "type": c.get("type", "character"),
+            "active_statuses": [status_entry],
+            "locked_statuses": [status_entry] if locked else [],
+        })
+    return {"success": True, "data": result}
+
+
 @router.get("/entities/{entity_id}")
 async def get_entity(
     entity_id: str,
@@ -267,26 +304,6 @@ async def unlock_character_status(
     attrs["status_locked"] = False
     await manager.update_entity(entity_id, {"attributes": attrs})
     return {"success": True, "message": "状态已解锁"}
-
-
-@router.get("/entities/status-board")
-async def get_status_summary(
-    project_id: str,
-    manager: EntityManager = Depends(get_entity_manager),
-):
-    """GET /api/v1/projects/{project_id}/entities/status-board"""
-    characters = await manager.list_entities(project_id, "character")
-    result = []
-    for c in (characters or []):
-        attrs = c.get("attributes", {}) or {}
-        result.append({
-            "entity_id": c.get("entity_id"),
-            "name": c.get("name"),
-            "type": c.get("type", "character"),
-            "active_statuses": [{"status_type": "status", "value": attrs.get("status", "healthy")}],
-            "locked_statuses": [{"status_type": "status", "value": attrs.get("status", "healthy")}] if attrs.get("status_locked") else [],
-        })
-    return {"success": True, "data": result}
 
 
 # ── 关系图 ──

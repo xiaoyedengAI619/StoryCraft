@@ -5,9 +5,11 @@
  * - 每章独立生成状态，切换章节不中断、不串内容
  * - SSE 连接挂在模块级 reactive 上，页面卸载不影响后台生成
  * - 页面只负责触发和读取状态，不持有连接生命周期
+ * - 网络中断自动重连（最多 2 次，指数退避）
  */
 import { reactive } from 'vue'
 import { ElMessage } from 'element-plus'
+import { useNetworkStatus } from '@/composables/useNetworkStatus'
 
 export type GenStatus = 'idle' | 'generating' | 'done' | 'error'
 
@@ -22,6 +24,16 @@ export interface GenState {
 // 模块级单例 — 不随组件销毁
 const states = reactive<Record<string, GenState>>({})
 const activeAborts = new Map<string, AbortController>()
+
+// 记录每个生成任务的原始 options，用于重连
+const pendingOptions = new Map<string, {
+  projectId: string
+  key: string | number
+  label: string
+  options: any
+}>()
+
+const MAX_RETRIES = 2
 
 function stateKey(projectId: string, key: string | number): string {
   return `${projectId}:${key}`
@@ -38,6 +50,10 @@ function ensureState(key: string, label: string): GenState {
     })
   }
   return states[key]
+}
+
+async function sleep(ms: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, ms))
 }
 
 export function useGeneration() {
@@ -90,20 +106,40 @@ export function useGeneration() {
       return
     }
 
+    // 记录 options 以便重连
+    pendingOptions.set(k, { projectId, key, label, options })
+
     // 重置状态
     state.status = 'generating'
     state.streamingText = ''
     state.elapsed = 0
     state.errorMsg = ''
 
-    const abort = new AbortController()
+    await runWithRetry(k, state, label, options, 0)
+  }
+
+  /**
+   * 带重连的 SSE 执行
+   * 网络中断（非用户 abort）时指数退避重试，最多 MAX_RETRIES 次
+   */
+  async function runWithRetry(
+    k: string,
+    state: GenState,
+    label: string,
+    options: any,
+    retryCount: number,
+  ): Promise<void> {
+    const { online } = useNetworkStatus()
+    const abort = activeAborts.get(k) ?? new AbortController()
     activeAborts.set(k, abort)
 
     // 计时器
     const tickMs = 100
-    const timer = setInterval(() => {
+    let timer: ReturnType<typeof setInterval> | null = setInterval(() => {
       state.elapsed += tickMs
     }, tickMs)
+
+    let userAborted = false
 
     try {
       const resp = await fetch(options.url, {
@@ -139,13 +175,11 @@ export function useGeneration() {
           try {
             parsed = JSON.parse(jsonStr)
           } catch {
-            // JSON 解析失败，跳过
             continue
           }
           const eventType = parsed.type || 'message'
           const data = parsed.data ?? parsed
 
-          // 先交给页面自定义处理
           if (options.onEvent?.(eventType, data)) continue
 
           switch (eventType) {
@@ -160,7 +194,6 @@ export function useGeneration() {
             case 'result':
             case 'done':
             case 'complete': {
-              // complete: 章纲生成的完成事件，outline 在 data.outline 中
               const fullText = state.streamingText
               let silent: boolean | void = false
               try {
@@ -175,12 +208,14 @@ export function useGeneration() {
                 ElMessage.success(`${label} 生成完成`)
               }
               state.status = 'done'
+              pendingOptions.delete(k)
               return
             }
             case 'error':
               state.errorMsg = data?.message || '未知错误'
               state.status = 'error'
               ElMessage.error(`${label} 生成失败：${state.errorMsg}`)
+              pendingOptions.delete(k)
               return
           }
         }
@@ -190,20 +225,60 @@ export function useGeneration() {
       if (state.streamingText) {
         state.status = 'done'
         ElMessage.success(`${label} 生成完成`)
+        pendingOptions.delete(k)
       } else {
-        state.status = 'error'
-        state.errorMsg = '连接意外关闭'
+        // 无内容 → 可能是网络中断，尝试重连
+        throw new Error('连接意外关闭')
       }
     } catch (e: any) {
-      if (e.name !== 'AbortError') {
-        state.errorMsg = e.message || '网络错误'
-        state.status = 'error'
-        ElMessage.error(`${label} 生成失败：${state.errorMsg}`)
+      if (e.name === 'AbortError') {
+        userAborted = true
+        // 用户主动中止 → 不重连
+        return
       }
+
+      // 网络错误 → 尝试重连
+      if (retryCount < MAX_RETRIES && !userAborted) {
+        const delay = Math.pow(2, retryCount) * 1000 // 1s, 2s
+
+        // 离线时等待恢复
+        if (!online()) {
+          ElMessage.info(`${label} 网络已断开，恢复后自动重连`)
+          await waitForOnline()
+        }
+
+        ElMessage.info(`${label} 正在重连... (${retryCount + 1}/${MAX_RETRIES})`)
+        await sleep(delay)
+
+        // 重建 AbortController
+        activeAborts.delete(k)
+        const newAbort = new AbortController()
+        activeAborts.set(k, newAbort)
+
+        await runWithRetry(k, state, label, options, retryCount + 1)
+        return
+      }
+
+      state.errorMsg = e.message || '网络错误'
+      state.status = 'error'
+      ElMessage.error(`${label} 生成失败：${state.errorMsg}`)
+      pendingOptions.delete(k)
     } finally {
-      clearInterval(timer)
+      if (timer) {
+        clearInterval(timer)
+        timer = null
+      }
       activeAborts.delete(k)
       state.elapsed = 0
+    }
+  }
+
+  /** 等待网络恢复（轮询，最多等 30 秒） */
+  async function waitForOnline(): Promise<void> {
+    const { online } = useNetworkStatus()
+    for (let i = 0; i < 60; i++) {
+      if (online()) return
+      await sleep(500)
     }
   }
 

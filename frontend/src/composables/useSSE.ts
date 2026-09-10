@@ -1,12 +1,20 @@
 import { ref } from 'vue'
 import type { SSEStreamOptions } from '@/types/sse'
 
-export function useSSE() {
+export function useSSE(maxRetries: number = 3) {
   const isConnected = ref(false)
   const error = ref<Error | null>(null)
   let abortController: AbortController | null = null
+  let lastOptions: SSEStreamOptions | null = null
+  let retryCount = 0
 
   async function connect(options: SSEStreamOptions): Promise<void> {
+    lastOptions = options
+    retryCount = 0
+    await doConnect(options)
+  }
+
+  async function doConnect(options: SSEStreamOptions): Promise<void> {
     const {
       url,
       method = 'POST',
@@ -92,15 +100,35 @@ export function useSSE() {
       }
 
       onComplete?.()
+      // 成功完成 → 重置重试计数
+      retryCount = 0
     } catch (e: any) {
       if (e.name !== 'AbortError') {
         error.value = e
         onError?.(e)
+
+        // 自动重连（指数退避）
+        if (retryCount < maxRetries && lastOptions) {
+          retryCount++
+          const delay = Math.pow(2, retryCount - 1) * 1000 // 1s, 2s, 4s
+          console.warn(`SSE 断线，${delay}ms 后重连 (${retryCount}/${maxRetries})`)
+          setTimeout(() => {
+            if (lastOptions) doConnect(lastOptions)
+          }, delay)
+          return
+        }
       }
     } finally {
       isConnected.value = false
       abortController = null
     }
+  }
+
+  /** 手动重连 */
+  async function reconnect(): Promise<void> {
+    if (!lastOptions) return
+    retryCount = 0
+    await doConnect(lastOptions)
   }
 
   function disconnect(): void {
@@ -109,9 +137,11 @@ export function useSSE() {
       abortController = null
     }
     isConnected.value = false
+    lastOptions = null
+    retryCount = 0
   }
 
-  return { isConnected, error, connect, disconnect }
+  return { isConnected, error, connect, reconnect, disconnect }
 }
 
 function combineSignals(a: AbortSignal, b: AbortSignal): AbortSignal {

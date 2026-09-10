@@ -9,14 +9,16 @@ import os
 from typing import List, Dict, Any, Optional
 import chromadb
 from chromadb.config import Settings
-from sentence_transformers import SentenceTransformer
 from loguru import logger
 
 from app.config.schemas import RAGContext
 from app.rag.hybrid_retriever import HybridRetriever, AdaptiveRetriever, RetrievalResult
+from app.rag.embeddings import embed_texts, get_embedding_model, DEFAULT_EMBEDDING_MODEL
 
-# 离线模式：HuggingFace 被墙时避免超时
-os.environ.setdefault("HF_HUB_OFFLINE", "1")
+# 注意：这里**不要**再用 os.environ.setdefault("HF_HUB_OFFLINE", "1")。
+# 那会让整个进程永久处于离线态，导致全新 clone 的用户无法下载模型而直接启动失败。
+# 现在由 app/rag/embeddings.py 在每个阶段内部临时切换离线标志：
+# 先试本地缓存，缺失且允许下载时再联网。需要强制离线的用户可显式设 HF_HUB_OFFLINE=1。
 
 
 class RAGEngine:
@@ -29,7 +31,7 @@ class RAGEngine:
     def __init__(
         self,
         chroma_path: str = "./data/chroma",
-        embedding_model: str = "paraphrase-multilingual-MiniLM-L12-v2",
+        embedding_model: str = DEFAULT_EMBEDDING_MODEL,
         openai_api_key: Optional[str] = None,
         openai_base_url: Optional[str] = None,
         enable_hybrid_search: bool = True,
@@ -56,24 +58,12 @@ class RAGEngine:
         )
 
         # 初始化本地 Embedding 模型
+        # 通过 app/rag/embeddings.py 的进程内单例获取：其他模块（MemoryManager 等）
+        # 也用同一个实例，避免各加载一份约 470MB 的模型。
         logger.info(f"正在加载 Embedding 模型: {embedding_model}")
 
         try:
-            # 先尝试离线加载（模型已缓存则无需联网）
-            import os as _os
-            _prev_offline = _os.environ.get('HF_HUB_OFFLINE')
-            _os.environ['HF_HUB_OFFLINE'] = '1'
-            try:
-                self.model = SentenceTransformer(
-                    embedding_model,
-                    device="cpu",
-                    local_files_only=True,
-                )
-            finally:
-                if _prev_offline is None:
-                    del _os.environ['HF_HUB_OFFLINE']
-                else:
-                    _os.environ['HF_HUB_OFFLINE'] = _prev_offline
+            self.model = get_embedding_model(embedding_model)
             logger.info("✅ Embedding 模型加载成功")
         except Exception as e:
             logger.error(f"模型加载失败（请确保已下载模型）: {e}")
@@ -132,19 +122,15 @@ class RAGEngine:
 
     async def _get_embedding(self, text: str) -> List[float]:
         """
-        调用 Embedding 模型获取文本向量
+        获取文本向量（归一化）。
 
-        Args:
-            text: 输入文本
-
-        Returns:
-            向量列表
+        复用 app/rag/embeddings.py 的进程内共享模型，避免每个组件各加载一份
+        （模型约 470MB）。归一化由共享 provider 统一保证——SentenceTransformer
+        默认不归一化，未归一化向量模长可达 2.7~4.1，会让所有假设
+        `1 - distance` 即相似度的代码失准。
         """
         try:
-            # 使用本地模型生成 embedding
-            embedding = self.model.encode(text, convert_to_numpy=True)
-            return embedding.tolist()
-
+            return embed_texts([text])[0]
         except Exception as e:
             logger.error(f"获取 Embedding 失败: {e}")
             raise

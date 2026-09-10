@@ -72,6 +72,7 @@
 import { ref, onMounted, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { UploadFilled, Delete } from '@element-plus/icons-vue'
+import type { TagType } from '@/types'
 
 const props = defineProps<{
   projectId: string
@@ -206,9 +207,9 @@ function inferTags(name: string): string {
   return ''
 }
 
-function domainTagType(domain: string): string {
-  const map: Record<string, string> = {
-    '历史': 'warning', '科技': '', '军事': 'danger',
+function domainTagType(domain: string): TagType {
+  const map: Record<string, TagType> = {
+    '历史': 'warning', '科技': 'primary', '军事': 'danger',
     '医学': 'success', '文化': 'info',
   }
   return map[domain] || 'info'

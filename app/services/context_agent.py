@@ -303,7 +303,85 @@ class ContextAgent:
                     getattr(getattr(basic_info.get("project", None), "config", {}), "genre", None)
                 ) if basic_info.get("project") else "",
             ),
+
+            # 板块 11：长期记忆（语义检索到的历史片段）
+            "long_term_memory": await self._build_long_term_memory(
+                project_id, chapter_number, outline
+            ),
         }
+
+    async def _build_long_term_memory(
+        self,
+        project_id: str,
+        chapter_number: int,
+        outline: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """板块 11：长期记忆。
+
+        此前 `MemoryManager` 虽然被 main.py 构造并注册，但**没有任何调用方**，
+        Tier-2 语义记忆对生成完全不可见。这里把它真正接进任务书。
+
+        设计约束（避免拖垮生成成本）：
+          - 检索 top_k 默认 5 条，每条截断到 300 字；
+          - 用本章核心任务（goal/conflict）作为查询，而不是"第 N 章上下文"
+            这类无信息量的字符串——记忆检索的意义在于语义相关；
+          - 总字符数硬上限 1500，超出按顺序截断；
+          - 任何异常都降级为"无记忆"，绝不阻断生成。
+        """
+        empty = {"memories": [], "count": 0, "formatted_output": ""}
+        try:
+            from app.core.memory import get_memory_manager
+            manager = get_memory_manager()
+            if manager is None:
+                return empty
+
+            goal = str(outline.get("goal", outline.get("chapter_goal", "")) or "")
+            conflict = str(outline.get("conflict", outline.get("conflict_summary", "")) or "")
+            query = f"{goal} {conflict}".strip() or f"第{chapter_number}章 剧情要点"
+
+            hits = await manager.search_semantic(
+                query=query,
+                memory_type="chapter_content",
+                project_id=project_id,
+                top_k=5,
+            )
+            if not hits:
+                return empty
+
+            MAX_TOTAL = 1500
+            used = 0
+            memories = []
+            for h in hits:
+                text = str(h.get("content", "") or "").strip()
+                if not text:
+                    continue
+                snippet = text[:300]
+                if used + len(snippet) > MAX_TOTAL:
+                    break
+                used += len(snippet)
+                md = h.get("metadata", {}) or {}
+                memories.append({
+                    "chapter": md.get("chapter") or md.get("chapter_range") or "",
+                    "content": snippet,
+                    "score": round(float(h.get("score", 0) or 0), 4),
+                })
+
+            if not memories:
+                return empty
+
+            formatted = "\n".join(
+                f"- [{m['chapter']}] {m['content']}" for m in memories
+            )
+            logger.info(f"长期记忆已注入任务书: {len(memories)} 条 / {used} 字")
+            return {
+                "memories": memories,
+                "count": len(memories),
+                "formatted_output": formatted,
+            }
+        except Exception as e:
+            # 记忆是增强项，任何失败都不应影响生成
+            logger.warning(f"长期记忆检索失败（降级为空）: {e}")
+            return empty
 
     async def _get_chapter_outline(
         self,
@@ -461,59 +539,72 @@ class ContextAgent:
         chapter_number: int,
         top_k: int = None
     ) -> List[Dict[str, Any]]:
-        """从 ChromaDB 检索前几章摘要"""
+        """检索本章之前最近 N 章的章节摘要。
+
+        为什么不用向量检索：写入方（services/data_agent.py:_update_rag）为每章写入
+        1 条 `chapter_{n}_summary`（metadata type="summary"）+ 若干条
+        `chapter_{n}_chunk_{i}`（type="content_chunk"）。摘要的定位是**确定性**的
+        （按章节号即可），语义相似度反而会引入两个错误：
+          1. 原先用 `query_texts=["第 N 章的相关内容"]` 这种无信息量的查询串做语义检索，
+             结果与"前几章"无关（实测请求第 3 章却全部返回第 7 章的文档）；
+          2. 原先不做 type 过滤，正文片段与摘要混在一起喂给生成。
+        因此这里改为：按 type=summary 过滤 → 按 chapter 倒序 → 取最近 top_k 章。
+
+        同时兼容两种集合命名：写入路径历史上分别用过
+        `project_{id}`（app/agents/data.py）与 `project_{id}_content`
+        （app/services/data_agent.py），磁盘上两种都存在且各有数据。
+        """
         if top_k is None:
             top_k = self.RAG_TOP_K
 
-        try:
-            collection_name = f"project_{project_id}_content"
-
-            # 检查集合是否存在
+        candidates = [f"project_{project_id}_content", f"project_{project_id}"]
+        collection = None
+        for name in candidates:
             try:
-                collection = self.rag_engine.chroma_client.get_collection(collection_name)
+                col = self.rag_engine.chroma_client.get_collection(name)
             except Exception:
-                logger.warning(f"集合 {collection_name} 不存在，返回空摘要")
-                return []
+                continue
+            try:
+                if col.count() > 0:
+                    collection = col
+                    break
+            except Exception:
+                continue
 
-            # 构建查询
-            query = f"第 {chapter_number} 章的相关内容"
-
-            # 向量检索
-            results = collection.query(
-                query_texts=[query],
-                n_results=top_k
-            )
-
-            # 安全检查：确保结果结构完整
-            if not results:
-                logger.warning("ChromaDB 返回空结果")
-                return []
-
-            documents = results.get("documents")
-            if not documents or not isinstance(documents, list) or len(documents) == 0:
-                logger.warning("ChromaDB 返回的 documents 为空")
-                return []
-
-            # 确保第一层列表不为空
-            if len(documents[0]) == 0:
-                logger.warning("ChromaDB 返回的 documents[0] 为空")
-                return []
-
-            # 提取摘要
-            summaries = []
-            metadatas = results.get("metadatas", [[]])
-            for i, doc in enumerate(documents[0]):
-                metadata = metadatas[0][i] if metadatas and len(metadatas) > 0 and i < len(metadatas[0]) else {}
-                summaries.append({
-                    "chapter": metadata.get("chapter_number", i+1),
-                    "summary": doc
-                })
-
-            return summaries
-
-        except Exception as e:
-            logger.error(f"检索前几章摘要失败: {e}")
+        if collection is None:
+            logger.warning(f"项目 {project_id} 无可用内容集合，返回空摘要")
             return []
+
+        try:
+            got = collection.get(
+                where={"type": "summary"},
+                include=["metadatas", "documents"],
+            )
+        except Exception as e:
+            logger.error(f"读取章节摘要失败: {e}")
+            return []
+
+        rows = []
+        for i, doc in enumerate(got.get("documents") or []):
+            md = (got.get("metadatas") or [])[i] if i < len(got.get("metadatas") or []) else {}
+            if not isinstance(md, dict):
+                md = {}
+            raw_ch = md.get("chapter")
+            try:
+                ch = int(raw_ch)
+            except (TypeError, ValueError):
+                # 无法解析章节号时，退化为按 id 解析 chapter_{n}_summary
+                cid = (got.get("ids") or [])[i] if i < len(got.get("ids") or []) else ""
+                try:
+                    ch = int(str(cid).split("_")[1])
+                except (IndexError, ValueError):
+                    continue
+            if ch >= chapter_number:      # 只取本章之前
+                continue
+            rows.append({"chapter": ch, "summary": doc})
+
+        rows.sort(key=lambda r: r["chapter"], reverse=True)
+        return rows[:top_k]
 
     async def _build_previous_hook(
         self,
@@ -1132,6 +1223,15 @@ class ContextAgent:
         # 题材写作指导
         genre_section = task_brief.get("genre_guidance", "")
 
+        # 长期记忆（Tier-2 语义记忆）—— 三段式记忆首次进入生成 prompt 的通道
+        memory = task_brief.get("long_term_memory", {}) or {}
+        memory_section = ""
+        if memory.get("memories"):
+            memory_section = (
+                "## 长期记忆（语义检索到的历史片段，供理解前情参考）\n"
+                + str(memory.get("formatted_output", ""))
+            )
+
         # 使用模板生成完整输出
         return ContextAgentTemplate.build_complete_brief(
             task_brief_params=task_brief_params,
@@ -1140,6 +1240,7 @@ class ContextAgent:
             volume_section=volume_section,
             genre_section=genre_section,
             hot_section=hot_section,
+            memory_section=memory_section,
         )
 
     # ==================== 新增：整合状态系统的方法 ====================

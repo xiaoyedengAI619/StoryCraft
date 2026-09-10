@@ -103,7 +103,7 @@
 import { onMounted } from 'vue'
 import { Loading } from '@element-plus/icons-vue'
 import { useProjectStore } from '@/stores/project'
-import type { Project } from '@/types'
+import type { Project, TagType } from '@/types'
 
 const projectStore = useProjectStore()
 
@@ -111,10 +111,10 @@ onMounted(() => {
   projectStore.fetchProjects()
 })
 
-function getStatusTagType(status: string): 'success' | 'warning' | 'info' | 'danger' | '' {
-  const map: Record<string, 'success' | 'warning' | 'info' | 'danger' | ''> = {
+function getStatusTagType(status: string): TagType {
+  const map: Record<string, TagType> = {
     completed: 'success',
-    writing: '',
+    writing: 'primary',
     draft: 'info',
     archived: 'danger',
   }

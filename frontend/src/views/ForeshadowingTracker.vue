@@ -53,7 +53,7 @@
         <el-table-column prop="importance" label="重要性" width="100" align="center">
           <template #default="{ row }">
             <el-tag
-              :type="row.importance === 'critical' ? 'danger' : row.importance === 'major' ? 'warning' : ''"
+              :type="importanceTagType(row.importance)"
               size="small"
             >
               {{ row.importance === 'critical' ? '关键' : row.importance === 'major' ? '重要' : '次要' }}
@@ -86,10 +86,22 @@ import { useRoute } from 'vue-router'
 import { useStateStore } from '@/stores/state'
 import LoadingOverlay from '@/components/common/LoadingOverlay.vue'
 import EmptyState from '@/components/common/EmptyState.vue'
+import type { TagType } from '@/types'
 
 const route = useRoute()
 const stateStore = useStateStore()
 const projectId = route.params.id as string
+
+/**
+ * 伏笔重要度的标签样式。
+ * 之前直接在模板里写三元表达式并以 '' 表示"无样式"，而 '' 不是 el-tag 的合法 type，
+ * 因此抽成函数并把"无强调"映射为 'primary'。
+ */
+function importanceTagType(importance: string): TagType {
+  if (importance === 'critical') return 'danger'
+  if (importance === 'major') return 'warning'
+  return 'primary'
+}
 const statusFilter = ref('')
 
 const foreshadowingList = ref<any[]>([])

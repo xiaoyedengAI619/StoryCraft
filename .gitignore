@@ -53,6 +53,22 @@ Thumbs.db
 chroma/
 *.parquet
 
+# pytest 缓存（含权限异常的历史残留目录，会让 git/rg/pytest 报 access denied）
+pytest-cache-files-*/
+.pytest_cache/
+
+# HuggingFace 模型缓存
+# 必须忽略：本目录约 1.4GB，其中单个 model.safetensors 达 448MB，
+# 远超 GitHub 单文件 100MB 硬限，一旦被追踪会导致 push 直接被拒。
+# 首次运行请执行 `python scripts/download_models.py` 自动下载。
+models/
+*.safetensors
+*.onnx
+*.msgpack
+*.h5
+*.tflite
+.huggingface/
+
 # Redis
 dump.rdb
 

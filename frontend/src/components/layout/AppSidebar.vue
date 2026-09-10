@@ -55,8 +55,10 @@
 <script setup lang="ts">
 import { computed, h } from 'vue'
 import { useAppStore } from '@/stores/app'
+import { useFeatureFlags } from '@/composables/useFeatureFlags'
 
 const appStore = useAppStore()
+const { isEnabled } = useFeatureFlags()
 
 const sidebarWidth = computed(() => appStore.sidebarWidth)
 
@@ -69,9 +71,9 @@ const projectNav = [
   { path: '/characters', label: '角色', icon: 'UserFilled' },
   { path: '/world', label: '世界观', icon: 'Globe' },
   { path: '/conversations', label: '对话', icon: 'ChatDotSquare' },
-  { path: '/diagnostics', label: '诊断', icon: 'WarningFilled' },
+  isEnabled('diagnostics') ? { path: '/diagnostics', label: '诊断', icon: 'WarningFilled' } : null,
   { path: '/settings', label: '设置', icon: 'Setting' },
-]
+].filter(Boolean) as { path: string; label: string; icon: string; badge?: string }[]
 </script>
 
 <style scoped>

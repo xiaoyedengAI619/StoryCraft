@@ -197,12 +197,16 @@
 
 <script setup lang="ts">
 import { ref, computed, onMounted } from 'vue'
+import { defineAsyncComponent } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import type { GraphNode, GraphEdge, GraphData, SubplotCommunity, DirectionalEmotion } from '@/types'
+import type { GraphNode, GraphEdge, GraphData, SubplotCommunity, DirectionalEmotion, TagType } from '@/types'
 import { useEntityStore } from '@/stores/entity'
 import EmptyState from '@/components/common/EmptyState.vue'
 import LoadingOverlay from '@/components/common/LoadingOverlay.vue'
-import RelationshipGraph from '@/components/graph/RelationshipGraph.vue'
+const RelationshipGraph = defineAsyncComponent({
+  loader: () => import('@/components/graph/RelationshipGraph.vue'),
+  loadingComponent: LoadingOverlay,
+})
 
 const route = useRoute()
 const router = useRouter()
@@ -239,8 +243,8 @@ function getTypeText(type: string): string {
   return map[type] || type
 }
 
-function getTypeTagType(type: string): string {
-  const map: Record<string, string> = {
+function getTypeTagType(type: string): TagType {
+  const map: Record<string, TagType> = {
     character: 'primary',
     location: 'success',
     item: 'warning',

@@ -16,11 +16,11 @@
 **后端** (FastAPI + Python 3.14):
 - Web 框架：FastAPI + Uvicorn
 - ORM：SQLAlchemy 2.0
-- 向量数据库：ChromaDB (5 Collection: A-E)
-- 结构化数据库：SQLite (20 张表)
-- AI 模型：DeepSeek API (deepseek-chat)
+- 向量数据库：ChromaDB（集合按用途命名，如 project_{id}_content / _characters / _config、writing_patterns 等；仓库内不存在名为 A–E 的集合）
+- 结构化数据库：SQLite（23 张表）
+- AI 模型：DeepSeek API（模型名取自 .env 的 DEEPSEEK_MODEL，未配置时回退 deepseek-chat）
 - Agent 编排：LangGraph (Plan-and-Execute)
-- 工具系统：25-tool ReAct (Level 1/2/3 权限)
+- 工具系统：32-tool ReAct（TOOL_REGISTRY 实测：Level 1 = 11 / Level 2 = 19 / Level 3 = 2）
 
 **前端** (Vue 3 + TypeScript):
 - 框架：Vue 3 + Vite
@@ -106,11 +106,11 @@ StoryCraft/
 │   │   ├── prompt_retriever.py # Prompt 检索
 │   │   ├── reference_indexer.py   # 参考资料索引
 │   │   └── reference_retriever.py # 参考资料检索
-│   ├── tools/                  # 25 个 LangChain Tool
+│   ├── tools/                  # 32 个 LangChain Tool（TOOL_REGISTRY 实测）
 │   │   ├── registry.py         # 工具注册表
-│   │   ├── query_tools.py      # Level 1: 查询 (8 个)
-│   │   ├── execute_tools.py    # Level 2: 执行 (14 个)
-│   │   └── manage_tools.py     # Level 2/3: 管理 (6 个)
+│   │   ├── query_tools.py      # Level 1: 查询 (11 个)
+│   │   ├── execute_tools.py    # Level 2: 执行 (14 个，delete_chapter 为 L3)
+│   │   └── manage_tools.py     # Level 2: 管理 (7 个，rollback_chapter 为 L3)
 │   └── knowledge/              # 知识库
 │       ├── genre_templates.py  # 题材模板
 │       └── community_detection.py # Louvain 社区检测
@@ -232,7 +232,12 @@ StoryCraft/
 
 ### DeepSeek API 配置
 - **问题**：API Key 未加载
-- **解决**：在 llm_client.py 中添加 load_dotenv()
+- **解决**：`.env` 现在只由 `main.py` 用**显式绝对路径**加载
+  （`load_dotenv(Path(__file__).resolve().parent / ".env", override=True)`）。
+  不要在 `app/llm/*.py` 里再添加裸 `load_dotenv()`：python-dotenv 的 `find_dotenv()`
+  以调用方文件目录为起点查找，裸调用会定位到用户主目录的 `.env` 而非项目文件，
+  返回 True 却什么都没加载。历史上应用能正常运行，只是因为 `llm_client.py` 里
+  恰好有一处能命中项目 `.env` 的裸调用——那属于侥幸依赖，已移除。
 
 ### JSON 解析失败
 - **问题**：AI 返回的 JSON 可能包含额外文本

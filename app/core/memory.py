@@ -258,10 +258,25 @@ class MemoryManager:
     """
 
     def __init__(self, chroma_client=None, db_manager=None, llm=None):
+        # 注意：main.py 注入的是 chromadb.PersistentClient（client，不是 collection）。
+        # 此前 store_semantic/search_semantic 直接调用 self.chroma.add(collection_name=...)
+        # 与 self.chroma.query(collection_name=...)，而 chromadb 的 Client **没有** add/query 方法
+        # （只有 get_or_create_collection 等），因此每次写入/查询都抛 AttributeError 并被
+        # except Exception 吞掉 —— Tier 2 语义记忆实际上是静默空操作。
+        # 正确做法：保存 client，按名解析出 collection 后再操作。
         self.chroma = chroma_client
         self.db = db_manager
         self.llm = llm
         self.summary_buffer = SessionSummaryBuffer(llm=llm)
+
+    def _resolve_collection(self, collection_name: str):
+        """按名解析（必要时创建）ChromaDB collection。
+
+        chromadb 的 get_or_create_collection 幂等，因此可在每次读写时安全调用。
+        """
+        if self.chroma is None:
+            return None
+        return self.chroma.get_or_create_collection(name=collection_name)
 
     # ── Tier 2: ChromaDB 语义存储 ──
 
@@ -280,27 +295,40 @@ class MemoryManager:
             return ""
 
         try:
-            metadata = tags.to_dict()
-            collection = self._collection_for(tags.memory_type)
+            # ChromaDB 不接受空列表作为 metadata 值
+            # （报错：Expected metadata list value for key 'entity_names' to be non-empty），
+            # 而 MemoryTagSchema 的 entity_names / custom_tags 默认就是 []，
+            # 因此不加处理时**任何**未显式传这两个字段的写入都会失败，
+            # 且异常被下面的 except 吞掉，表现为 Tier 2 静默失效。
+            metadata = {
+                k: v
+                for k, v in tags.to_dict().items()
+                if not (isinstance(v, list) and len(v) == 0)
+            }
+            collection_name = self._collection_for(tags.memory_type)
             doc_id = f"{tags.project_id}_{tags.memory_type}_{datetime.now().timestamp():.0f}"
 
-            if embedding:
-                self.chroma.add(
-                    collection_name=collection,
-                    ids=[doc_id],
-                    documents=[content],
-                    embeddings=[embedding],
-                    metadatas=[metadata],
-                )
-            else:
-                self.chroma.add(
-                    collection_name=collection,
-                    ids=[doc_id],
-                    documents=[content],
-                    metadatas=[metadata],
-                )
+            coll = self._resolve_collection(collection_name)
+            if coll is None:
+                logger.debug(f"[Memory] ChromaDB 未注入，跳过存储: {tags.memory_type}")
+                return ""
 
-            logger.debug(f"[Memory] ChromaDB 存储: {tags.memory_type} → {collection}")
+            # 未显式给向量时，用共享的 multilingual 模型生成。
+            # 若省略 embeddings，chromadb 会落到内置的**英文** ONNX 模型，
+            # 而 _collection_for() 建集合时也没配 embedding_function，
+            # 结果是中文记忆用英文模型编码，检索质量很差。
+            if not embedding:
+                from app.rag.embeddings import embed_texts
+                embedding = embed_texts([content])[0]
+
+            coll.add(
+                ids=[doc_id],
+                documents=[content],
+                embeddings=[embedding],
+                metadatas=[metadata],
+            )
+
+            logger.debug(f"[Memory] ChromaDB 存储: {tags.memory_type} → {collection_name}")
             return doc_id
         except Exception as e:
             logger.error(f"[Memory] ChromaDB 存储失败: {e}")
@@ -324,27 +352,38 @@ class MemoryManager:
             return []
 
         try:
-            collection = self._collection_for(memory_type) if memory_type else "project_chapters"
+            collection_name = self._collection_for(memory_type) if memory_type else "project_chapters"
 
             # 强制隔离校验
-            if collection in ("project_chapters", "project_entities"):
+            if collection_name in ("project_chapters", "project_entities"):
                 if not project_id:
-                    raise ValueError(f"[Memory] {collection} 必须指定 project_id")
-            if collection == "user_profile":
+                    raise ValueError(f"[Memory] {collection_name} 必须指定 project_id")
+            if collection_name == "user_profile":
                 if not project_id:
                     raise ValueError("[Memory] user_profile 必须指定 user_id")
 
             # Stage 1: 标签过滤
-            where = {"scope": scope}
+            # ChromaDB 的 where 顶层只允许 **一个** 操作符：
+            # 平铺多个 key 会报 "Expected where to have exactly one operator"，
+            # 因此多条件必须用 $and 包裹。此前这里平铺了 scope/project_id/memory_type，
+            # 只要带 memory_type 就必然查询失败并被 except 吞成 []。
+            conditions = [{"scope": scope}]
             if project_id:
-                where["project_id"] = project_id
+                conditions.append({"project_id": project_id})
             if memory_type:
-                where["memory_type"] = memory_type
+                conditions.append({"memory_type": memory_type})
+            where = conditions[0] if len(conditions) == 1 else {"$and": conditions}
 
-            # Stage 2: 语义搜索（在过滤后的候选集内）
-            results = self.chroma.query(
-                collection_name=collection,
-                query_texts=[query],
+            coll = self._resolve_collection(collection_name)
+            if coll is None:
+                return []
+
+            # Stage 2: 语义搜索（显式传向量，与 store_semantic 同一 multilingual 模型）
+            from app.rag.embeddings import embed_texts
+            query_embedding = embed_texts([query])[0]
+
+            results = coll.query(
+                query_embeddings=[query_embedding],
                 n_results=top_k,
                 where=where,
             )

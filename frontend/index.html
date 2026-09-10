@@ -5,7 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="theme-color" content="#0D0F1A">
   <meta name="description" content="StoryCraft - AI 驱动的智能小说创作平台">
-  <title>StoryCraft - AI 小说创作平台</title>
+  <meta http-equiv="X-Content-Type-Options" content="nosniff">
+  <meta name="referrer" content="strict-origin-when-cross-origin">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' https://*.ingest.us.sentry.io https://*.ingest.sentry.io; manifest-src 'self';">
   <style>
     /* 防止 FOUC (Flash of Unstyled Content) */
     html.dark body {
@@ -24,18 +26,7 @@
 </head>
 <body>
   <div id="app"></div>
+  <script type="module" src="/src/theme-init.ts"></script>
   <script type="module" src="/src/main.ts"></script>
-  <script>
-    // 立即检查 localStorage 主题
-    (function() {
-      var theme = localStorage.getItem('storycraft-theme');
-      if (theme === 'light') {
-        document.documentElement.classList.remove('dark');
-      } else {
-        document.documentElement.classList.add('dark');
-      }
-      document.body.classList.add('loaded');
-    })();
-  </script>
 </body>
 </html>

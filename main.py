@@ -4,10 +4,33 @@ StoryCraft FastAPI 应用
 整合所有 API 路由
 """
 
+import sentry_sdk
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
+from pathlib import Path
 from loguru import logger
+from dotenv import load_dotenv
+
+# 必须用**显式绝对路径**加载。
+# python-dotenv 的 find_dotenv() 以"调用方文件的目录"为起点向上查找，而不是 cwd，
+# 所以裸 load_dotenv() 会走到用户主目录去（本机同时存在 C:\Users\<user>\.env），
+# 结果为 True 却一个变量都没加载。此前程序能跑，仅仅是因为
+# app/llm/llm_client.py 里恰好也有一处裸 load_dotenv() 侥幸命中了项目 .env——
+# 那处一旦被当作冗余代码删掉，DEEPSEEK_API_KEY 就会变成空串。
+# override=True 保证项目 .env 优先于外部环境变量，行为可预测。
+load_dotenv(Path(__file__).resolve().parent / ".env", override=True)
+
+# Sentry 错误监控（后端项目，DSN 不同于前端）
+import os
+sentry_dsn = os.getenv("SENTRY_DSN", "")
+if sentry_dsn:
+    sentry_sdk.init(
+        dsn=sentry_dsn,
+        send_default_pii=True,
+        traces_sample_rate=0.2,
+    )
+    logger.info("Sentry 后端监控已启用")
 
 from app.db.database import DatabaseManager
 from app.services.project_manager import ProjectManager
@@ -197,9 +220,11 @@ async def lifespan(app: FastAPI):
     app.state.llm_adapter = LLMAdapter(
         api_key=app.state.llm_client.api_key,
         base_url=app.state.llm_client.base_url,
+        # 显式传递，否则 LLMAdapter 会用自身默认值覆盖 .env 里配置的模型
+        model=app.state.llm_client.model,
     )
     set_plan_llm(app.state.llm_adapter)
-    logger.info("[Phase B] LLMAdapter 已注入")
+    logger.info(f"[Phase B] LLMAdapter 已注入 (model={app.state.llm_client.model})")
 
     # 2. 工具层服务注入
     set_services({

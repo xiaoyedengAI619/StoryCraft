@@ -7,10 +7,11 @@ import json  # ✅ 移到文件顶部，避免循环内导包
 from typing import List, Dict, Any, Optional, AsyncGenerator
 from loguru import logger
 import httpx
-from dotenv import load_dotenv
 
-# 加载 .env 文件
-load_dotenv()
+# .env 由入口模块 main.py 以显式路径加载（load_dotenv(Path(__file__).parent / ".env")）。
+# 这里曾有一处裸 load_dotenv()：它依赖 python-dotenv 的 find_dotenv() 向上查找，
+# 行为随调用方文件位置变化，曾是该应用唯一能真正加载到 .env 的路径，属于侥幸依赖，故移除。
+# 独立运行本模块（如脚本、测试）时请自行先设置环境变量或显式加载 .env。
 
 
 class LLMClient:
@@ -20,11 +21,13 @@ class LLMClient:
         self,
         api_key: Optional[str] = None,
         base_url: Optional[str] = None,
-        model: str = "deepseek-chat"
+        model: Optional[str] = None
     ):
         self.api_key = api_key or os.getenv("DEEPSEEK_API_KEY", "")
         self.base_url = base_url or os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com")
-        self.model = model
+        # 允许 .env 的 DEEPSEEK_MODEL 生效；未配置时回退到 deepseek-chat。
+        # 此前这里是硬编码默认值且 main.py 调用时不传参，导致 .env 里配的模型被静默忽略。
+        self.model = model or os.getenv("DEEPSEEK_MODEL") or "deepseek-chat"
 
         if not self.api_key:
             logger.warning("DeepSeek API Key 未设置，LLM 功能将不可用")

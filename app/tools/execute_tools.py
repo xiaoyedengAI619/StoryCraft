@@ -219,7 +219,11 @@ async def generate_chapter_content(
                 pass
 
         # 用增强 prompt 生成
+        # _build_generation_prompt 的签名是 (chapter_number, brief, chapter_outline=...),
+        # 首参 chapter_number 无默认值 —— 之前漏传会导致 TypeError，被下面的
+        # except 吞成 "生成失败: ..."，使整条 AI 对话生成章节的链路静默失效。
         prompt = _build_generation_prompt(
+            chapter_number,
             brief or {"formatted_output": f"第{chapter_number}章创作任务书"},
             chapter_outline=chapter_outline,
             user_instruction=instruction,

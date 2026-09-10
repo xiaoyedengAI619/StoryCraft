@@ -40,7 +40,7 @@ StoryCraft/
 │   │   └── prompt_manager.py # Prompt 管理
 │   ├── db/                   # 数据库层
 │   │   ├── database.py       # 数据库管理器
-│   │   └── models.py         # SQLAlchemy 模型（14 个表）
+│   │   └── models.py         # SQLAlchemy 模型（23 个表）
 │   ├── models/               # Pydantic 模型
 │   │   ├── project.py        # 项目模型
 │   │   ├── outline.py        # 大纲模型
@@ -72,140 +72,125 @@ StoryCraft/
 
 ## 🚀 快速开始
 
-### 1. 环境准备
+> 全新 clone 的用户按下面 4 步走即可。`start_all` 会在启动前自动检查
+> `.env` / 模型缓存 / 前端依赖，缺什么会直接告诉你补什么。
 
-**Python 版本要求**：Python 3.14
+### 步骤 1：准备环境
+
+**Python 3.14**（项目在 3.14 上开发验证；仓库外的模型与依赖均按此版本准备）
 
 ```bash
-# 创建虚拟环境
 python -m venv .venv
 
-# 激活虚拟环境（Windows）
+# Windows
 .venv\Scripts\activate
+# Linux / macOS
+source .venv/bin/activate
 
-# 安装依赖
-pip install -r requirements.txt
-```
-
-### 2. 配置环境变量
-
-编辑 `.env` 文件，配置 DeepSeek API Key：
-
-```env
-DEEPSEEK_API_KEY=your_api_key_here
-DEEPSEEK_BASE_URL=https://api.deepseek.com/v1
-DEEPSEEK_MODEL=deepseek-chat
-```
-
-### 3. 启动后端服务
-
-#### Windows 用户
-
-双击运行 `start_all.bat` 或在命令行执行：
-
-```bash
-start_all.bat
-```
-
-停止服务：
-
-```bash
-stop_all.bat
-```
-
-#### 跨平台（Windows/Linux/Mac）
-
-使用 Python 脚本：
-
-```bash
-# 启动所有服务
-python start_all.py
-
-# 停止所有服务
-python stop_all.py
-```
-
-一键启动脚本会自动：
-- ✅ 检查并启动 Redis 服务
-- ✅ 启动后端服务（端口 8000）
-- ✅ 启动前端服务（端口 5173）
-- ✅ 自动打开浏览器访问前端界面
-
-### 方式二：手动启动
-
-#### 1. 安装依赖
-
-```bash
 # 后端依赖
-pip install -r requirements.txt
+python -m pip install -r requirements.txt
 
 # 前端依赖
-cd frontend
-npm install
-cd ..
+cd frontend && npm install && cd ..
 ```
 
-#### 2. 配置环境变量
+### 步骤 2：配置 API Key
 
-复制 `.env.example` 为 `.env` 并填入配置：
+复制模板并填入你的 DeepSeek API Key（**必填**，否则 LLM 功能不可用）：
 
 ```bash
+# Windows
+copy .env.example .env
+# Linux / macOS
 cp .env.example .env
 ```
 
-编辑 `.env` 文件，填入你的 DeepSeek API Key：
-
 ```env
-DEEPSEEK_API_KEY=your_api_key_here
+DEEPSEEK_API_KEY=sk-你的密钥
+DEEPSEEK_BASE_URL=https://api.deepseek.com
+DEEPSEEK_MODEL=deepseek-chat
 ```
 
-#### 3. 启动 Redis
+> `DEEPSEEK_MODEL` 会被实际使用：客户端在未显式传参时读取该值，缺省回退到
+> `deepseek-chat`。改这里即可切换模型。
+
+### 步骤 3：下载 AI 模型（**首次运行必做**）
+
+本项目使用两个本地模型做语义检索与重排，约 **600MB+**：
+
+| 模型 | 用途 |
+|---|---|
+| `paraphrase-multilingual-MiniLM-L12-v2` | 正文 / 记忆 / 参考资料的 Embedding |
+| `cross-encoder/ms-marco-MiniLM-L-6-v2` | 混合检索的 Reranker |
 
 ```bash
-# 使用 Docker
-docker run -d -p 6379:6379 redis:latest
-
-# 或使用本地 Redis
-redis-server
+python scripts/download_models.py
 ```
 
-#### 4. 启动后端服务
+模型会下载到项目内的 `models/` 目录（该目录已在 `.gitignore` 中，不会进仓库）。
+
+> **为什么必须单独下**：模型目录约 1.4GB，且单个权重文件达 448MB，
+> 超过 GitHub 单文件 100MB 上限，因此不随仓库分发。
+>
+> 也可以让程序在首次启动时自动下载（默认允许联网），但显式执行本步骤
+> 能提前暴露网络问题。若需指定其它缓存目录：设环境变量 `MODEL_CACHE_DIR`。
+> 若需强制离线：设 `HF_HUB_OFFLINE=1`。
+
+### 步骤 4：一键启动
 
 ```bash
-# 使用虚拟环境
-```bash
-start_backend.bat
+# Windows
+scripts\start_all.bat
+
+# 跨平台
+python scripts/start_all.py
 ```
 
-或手动启动：
+启动后会打开浏览器；停止服务用 `scripts\stop_all.bat` 或 `python scripts/stop_all.py`。
+
+| 服务 | 地址 |
+|---|---|
+| 前端界面 | http://localhost:5173 |
+| 后端 API | http://localhost:8000 |
+| API 文档（Swagger） | http://localhost:8000/docs |
+
+> 本项目为**本地单用户自托管**，未内置鉴权；请勿直接暴露到公网。
+
+### 手动启动（可选）
 
 ```bash
-.venv\Scripts\python.exe -m uvicorn app.api.main:app --host 0.0.0.0 --port 8000 --reload
+# 后端
+.venv\Scripts\python.exe -m uvicorn main:app --host 127.0.0.1 --port 8000 --reload
+
+# 前端（另开一个终端）
+cd frontend && npm run dev
 ```
 
-#### Linux/Mac 用户
+> 注意：后端入口是仓库根目录的 `main:app`，不是 `app.api.main:app`。
+> 前端 dev server 通过 `vite.config.ts` 里配置的代理把 `/api` 转发到 8000 端口。
+
+### 不需要 Redis
+
+当前实现使用 **SQLite（结构化）+ ChromaDB（向量）** 双存储，
+不依赖 Redis，无需额外启动任何中间件。
+
+### 验证安装
 
 ```bash
-python -m uvicorn app.api.main:app --host 0.0.0.0 --port 8000 --reload
-```
-
-后端 API 将在 `http://localhost:8000` 启动。
-
-访问 API 文档：`http://localhost:8000/docs`
-
-### 4. 测试 API
-
-```bash
-# 健康检查
+# 健康检查（应返回 status: healthy）
 curl http://localhost:8000/health
 
-# 测试 DeepSeek API
-python test_deepseek_api.py
+# 运行后端单元测试（应为 25 passed）
+.venv\Scripts\python.exe -m pytest -q
+
+# 前端类型检查（应为 0 error）
+cd frontend && npx vue-tsc --noEmit
 ```
+
 
 ## 📊 数据库结构
 
-### SQLite 表（14 个）
+### SQLite 表（23 个）
 
 - **projects** - 项目基本信息
 - **outlines** - 大纲

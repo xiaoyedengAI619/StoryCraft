@@ -139,14 +139,21 @@ class CharacterManager:
         """
         try:
             # 获取或创建 collection
+            # 显式指定 cosine 空间，且**不使用** chromadb 默认的英文 ONNX 模型
+            # （向量一律由 app/rag/embeddings.py 的 multilingual 模型生成并显式传入）
             collection = self.rag_engine.chroma_client.get_or_create_collection(
-                name=collection_name
+                name=collection_name,
+                metadata={"hnsw:space": "cosine"},
             )
 
-            # 添加文档
+            # 添加文档（显式传向量，与查询端同一模型）
+            from app.rag.embeddings import embed_texts
+            embedding = embed_texts([text])[0]
+
             collection.add(
                 ids=[doc_id],
                 documents=[text],
+                embeddings=[embedding],
                 metadatas=[metadata]
             )
 
@@ -316,9 +323,14 @@ class CharacterManager:
                 name=collection_name
             )
 
-            # 语义搜索
+            # 语义搜索：显式传向量，与写入端（_store_to_chromadb）使用同一模型。
+            # 原先用 query_texts 会落到 chromadb 默认的英文 ONNX 模型，
+            # 对中文查询效果很差，且与写入向量不在同一空间。
+            from app.rag.embeddings import embed_texts
+            query_embedding = embed_texts([query])[0]
+
             results = collection.query(
-                query_texts=[query],
+                query_embeddings=[query_embedding],
                 n_results=top_k
             )
 

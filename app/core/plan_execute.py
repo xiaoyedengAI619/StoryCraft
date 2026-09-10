@@ -675,13 +675,17 @@ async def chat_reply_node(state: PlanExecuteState) -> dict:
 def get_checkpointer():
     """获取 checkpoint 持久化存储。
 
-    langgraph 1.x + langgraph-checkpoint-sqlite 3.x 中 from_conn_string
-    已是异步上下文管理器，无法在同步的 graph.compile() 中直接使用。
-    此处使用 MemorySaver（内存态），等价于原回退路径。
+    使用 SqliteSaver 持久化到本地 SQLite，重启后 interrupt 状态不丢失。
     """
-    from langgraph.checkpoint.memory import InMemorySaver
-    cp = InMemorySaver()
-    logger.info(f"[PlanExecute] 使用 InMemorySaver checkpointer: {type(cp).__module__}.{type(cp).__name__}")
+    import sqlite3
+    import os
+    from langgraph.checkpoint.sqlite import SqliteSaver
+
+    db_path = os.getenv("CHROMA_PATH", "./data").replace("chroma", "storycraft_checkpoint.db")
+    os.makedirs(os.path.dirname(db_path), exist_ok=True)
+    conn = sqlite3.connect(db_path, check_same_thread=False)
+    cp = SqliteSaver(conn)
+    logger.info(f"[PlanExecute] 使用 SqliteSaver checkpointer: {db_path}")
     return cp
 
 

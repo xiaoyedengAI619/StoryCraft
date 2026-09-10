@@ -294,7 +294,7 @@ import { Plus, Check, Edit, Delete } from '@element-plus/icons-vue'
 import { useWorldSettingStore } from '@/stores/worldSetting'
 import LoadingOverlay from '@/components/common/LoadingOverlay.vue'
 import EmptyState from '@/components/common/EmptyState.vue'
-import type { CultivationRealm, Faction, WorldLocation, HardRule } from '@/types'
+import type { CultivationRealm, Faction, WorldLocation, HardRule, TagType } from '@/types'
 
 const route = useRoute()
 const projectId = route.params.id as string
@@ -533,11 +533,11 @@ async function saveRules() {
   }
 }
 
-function priorityTagType(priority: string) {
+function priorityTagType(priority: string): TagType {
   switch (priority) {
     case 'immutable': return 'danger'
     case 'strong': return 'warning'
-    case 'soft': return ''
+    case 'soft': return 'primary'
     default: return 'info'
   }
 }

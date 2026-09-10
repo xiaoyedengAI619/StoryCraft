@@ -163,7 +163,7 @@
 import { ref, computed, onMounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Search } from '@element-plus/icons-vue'
-import type { Entity, EntityCreateRequest } from '@/types'
+import type { Entity, EntityCreateRequest, TagType } from '@/types'
 import type { FormInstance, FormRules } from 'element-plus'
 import { useEntityStore } from '@/stores/entity'
 import EmptyState from '@/components/common/EmptyState.vue'
@@ -226,8 +226,8 @@ function getTypeText(type: string): string {
   return map[type] || type
 }
 
-function getTypeTagType(type: string): string {
-  const map: Record<string, string> = {
+function getTypeTagType(type: string): TagType {
+  const map: Record<string, TagType> = {
     character: 'primary',
     location: 'success',
     item: 'warning',

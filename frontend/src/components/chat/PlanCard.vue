@@ -37,6 +37,7 @@
 <script setup lang="ts">
 import { ref, computed } from 'vue'
 import { ArrowDown, WarningFilled } from '@element-plus/icons-vue'
+import type { TagType } from '@/types'
 
 export interface PlanStepStatus {
   status: 'pending' | 'in_progress' | 'completed' | 'error'
@@ -57,7 +58,7 @@ const props = withDefaults(defineProps<{
 
 const isExpanded = ref(false)
 
-const statusTag = computed(() => {
+const statusTag = computed<{ type: TagType; label: string } | null>(() => {
   switch (props.status) {
     case 'pending': return { type: 'info', label: '等待中' }
     case 'in_progress': return { type: 'warning', label: '执行中' }

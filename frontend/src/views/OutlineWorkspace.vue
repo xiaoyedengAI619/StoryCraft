@@ -118,11 +118,23 @@ watch(outlineContent, (newVal) => {
   undoRedo.pushState()
   if (autoSaveTimer) clearTimeout(autoSaveTimer)
   autoSaveTimer = setTimeout(async () => {
-    try { await outlineStore.saveOutline(projectId, newVal) } catch {}
+    try { await outlineStore.saveOutline(projectId, newVal, saveChapters()) } catch {}
   }, 2000)
 })
 
 const allChapters = computed(() => chapterStore.chapters || [])
+
+/**
+ * PUT /outline 要求 {outline, chapters}，chapters 是必填的 List[ChapterData]，
+ * 缺失会 422。这里把已加载的章节映射成后端需要的形状。
+ */
+function saveChapters() {
+  return (chapterStore.chapters || []).map((c: any) => ({
+    chapter_number: c.chapter_number,
+    title: c.title || `第${c.chapter_number}章`,
+    word_count: c.word_count || 0,
+  }))
+}
 
 onMounted(async () => {
   try {
@@ -153,7 +165,7 @@ function handleTreeClick(node: any) {
 async function handleSaveOutline() {
   saving.value = true
   try {
-    await outlineStore.saveOutline(projectId, outlineContent.value)
+    await outlineStore.saveOutline(projectId, outlineContent.value, saveChapters())
     ElMessage.success('大纲保存成功')
   } catch (e: any) {
     ElMessage.error('保存失败：' + (e.message || '未知错误'))

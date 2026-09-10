@@ -131,7 +131,7 @@
 import { ref, computed, onMounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import type { CharacterStatusSummary, EntityStatus } from '@/types'
+import type { CharacterStatusSummary, EntityStatus, TagType } from '@/types'
 import { useEntityStore } from '@/stores/entity'
 import EmptyState from '@/components/common/EmptyState.vue'
 import LoadingOverlay from '@/components/common/LoadingOverlay.vue'
@@ -182,8 +182,8 @@ function getTypeText(type: string): string {
   return map[type] || type
 }
 
-function getTypeTagType(type: string): string {
-  const map: Record<string, string> = {
+function getTypeTagType(type: string): TagType {
+  const map: Record<string, TagType> = {
     character: 'primary',
     location: 'success',
     item: 'warning',

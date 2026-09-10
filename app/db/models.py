@@ -57,7 +57,11 @@ class Outline(Base):
     title = Column(String(200), nullable=False)
     theme = Column(Text)
     core_conflict = Column(Text)
-    sections = Column(JSON)  # 章节规划
+    sections = Column(JSON)  # 章节规划（结构化真源）
+    # markdown 真源：前端大纲编辑器直接编辑 markdown，sections 由它派生。
+    # 没有这一列时，编辑器保存的内容无处可存（PUT /outline 只读 sections），
+    # 而 PUT /detailed-outline 会把 markdown 塞成 {"raw_text": ...} 并覆盖结构化数据。
+    content = Column(Text)
     created_at = Column(DateTime, default=datetime.now)
 
     # 关系
@@ -72,7 +76,9 @@ class DetailedOutline(Base):
     detailed_outline_id = Column(String(50), primary_key=True)
     project_id = Column(String(50), ForeignKey('projects.project_id'), nullable=False)
     outline_id = Column(String(50), ForeignKey('outlines.outline_id'), nullable=False)
-    sections = Column(JSON)  # 详细场景规划
+    sections = Column(JSON)  # 详细场景规划（结构化真源）
+    # markdown 真源，同上：DetailedOutlineView 编辑的是 markdown
+    content = Column(Text)
     created_at = Column(DateTime, default=datetime.now)
 
     # 关系

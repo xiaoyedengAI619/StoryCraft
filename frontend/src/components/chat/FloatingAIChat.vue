@@ -14,7 +14,14 @@
     <!-- 侧滑面板 -->
     <transition name="slide-right">
       <div v-if="visible" class="ai-panel-overlay" @click.self="minimize">
-        <div class="ai-panel" :class="{ fullscreen: isFullscreen }">
+        <div
+          ref="panelRef"
+          class="ai-panel"
+          :class="{ fullscreen: isFullscreen }"
+          role="dialog"
+          aria-modal="true"
+          aria-label="AI 创作助手"
+        >
           <!-- 头部 -->
           <div class="ai-panel-header">
             <div class="header-title">
@@ -142,7 +149,9 @@
               placeholder="输入你的创作想法..."
               :disabled="sending"
               resize="none"
-              @keydown.enter.exact.prevent="handleSend"
+              @compositionstart="isComposing = true"
+              @compositionend="isComposing = false"
+              @keydown.enter.exact.prevent="!isComposing && handleSend()"
             />
             <el-button
               type="primary"
@@ -164,6 +173,7 @@ import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { ChatDotRound, Promotion } from '@element-plus/icons-vue'
 import { useConversationStore } from '@/stores/conversation'
+import { useFocusTrap } from '@/composables/useFocusTrap'
 import MarkdownRenderer from '@/components/writing/MarkdownRenderer.vue'
 import AgentThinkingIndicator from '@/components/chat/AgentThinkingIndicator.vue'
 import PlanCard from '@/components/chat/PlanCard.vue'
@@ -172,13 +182,16 @@ import type { ToolCall } from '@/components/chat/ToolCallTrace.vue'
 
 const route = useRoute()
 const convStore = useConversationStore()
+const { trap, release: releaseTrap } = useFocusTrap()
 
 const visible = ref(false)
 const isFullscreen = ref(false)
 const inputText = ref('')
+const isComposing = ref(false)  // IME 输入法组合状态
 const sending = ref(false)
 const bodyRef = ref<HTMLElement | null>(null)
 const scrollAnchor = ref<HTMLElement | null>(null)
+const panelRef = ref<HTMLElement | null>(null)
 
 const thinkState = ref<'thinking' | 'searching' | 'generating'>('thinking')
 const currentTool = ref('')
@@ -205,16 +218,21 @@ const hints = [
 function open() {
   visible.value = true
   loadHistoryList()
-  nextTick(() => scrollToBottom())
+  nextTick(() => {
+    scrollToBottom()
+    if (panelRef.value) trap(panelRef.value)
+  })
 }
 
 function minimize() {
   visible.value = false
+  releaseTrap()
 }
 
 function close() {
   visible.value = false
   inputText.value = ''
+  releaseTrap()
 }
 
 function sendHint(text: string) {

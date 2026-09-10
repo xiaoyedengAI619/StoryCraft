@@ -38,16 +38,24 @@
           </el-statistic>
         </el-card>
         <el-card class="sc-stat-card">
-          <el-statistic title="追读力" :value="projectState?.reading_power ?? '--'">
+          <el-statistic
+            title="追读力"
+            :value="projectState?.reading_power ?? 0"
+            :value-style="{ visibility: projectState ? 'visible' : 'hidden' }"
+          >
             <template #suffix>
-              <span class="sc-stat-suffix">分</span>
+              <span class="sc-stat-suffix">{{ projectState ? '分' : '--' }}</span>
             </template>
           </el-statistic>
         </el-card>
         <el-card class="sc-stat-card">
-          <el-statistic title="活跃支线" :value="projectState?.active_strands ?? '--'">
+          <el-statistic
+            title="活跃支线"
+            :value="projectState?.active_strands ?? 0"
+            :value-style="{ visibility: projectState ? 'visible' : 'hidden' }"
+          >
             <template #suffix>
-              <span class="sc-stat-suffix">条</span>
+              <span class="sc-stat-suffix">{{ projectState ? '条' : '--' }}</span>
             </template>
           </el-statistic>
         </el-card>
@@ -113,7 +121,7 @@ import { useProjectStore } from '@/stores/project'
 import { useStateStore } from '@/stores/state'
 import { useChapterStore } from '@/stores/chapter'
 import { useEntityStore } from '@/stores/entity'
-import type { Chapter, ProjectStateVars } from '@/types'
+import type { Chapter, ProjectStateVars, TagType } from '@/types'
 
 const route = useRoute()
 const router = useRouter()
@@ -152,10 +160,10 @@ const recentChapters = computed(() => {
     .slice(0, 5)
 })
 
-function getStatusTagType(status: string): 'success' | 'warning' | 'info' | 'danger' | '' {
-  const map: Record<string, 'success' | 'warning' | 'info' | 'danger' | ''> = {
+function getStatusTagType(status: string): TagType {
+  const map: Record<string, TagType> = {
     completed: 'success',
-    writing: '',
+    writing: 'primary',
     draft: 'info',
     archived: 'danger',
   }
@@ -172,10 +180,10 @@ function getStatusText(status: string): string {
   return map[status] || status
 }
 
-function getChapterStatusTag(status: string): 'success' | 'warning' | 'info' | 'danger' | '' {
-  const map: Record<string, 'success' | 'warning' | 'info' | 'danger' | ''> = {
+function getChapterStatusTag(status: string): TagType {
+  const map: Record<string, TagType> = {
     completed: 'success',
-    reviewed: '',
+    reviewed: 'primary',
     writing: 'warning',
     draft: 'info',
   }

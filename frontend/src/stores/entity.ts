@@ -13,11 +13,36 @@ export const useEntityStore = defineStore('entity', () => {
   const loading = ref(false)
   const error = ref<string | null>(null)
 
+  /**
+   * 归一化后端实体对象。
+   *
+   * 后端 /entities 返回的是 `entity_type`，而前端 4 个页面（CharacterList /
+   * CharacterDetail / CharacterStatusBoard / EntityGraphView，共 8 处）读的都是
+   * `row.type` —— 字段名不匹配导致 `type` 恒为 undefined：
+   *   - 类型列渲染成空白的 el-tag（getTypeTagType(undefined) → 'info' 且无文字）
+   *   - tableRowClassName 的 `entity-row-${row.type}` 退化成 "entity-row-undefined"
+   * 同时后端不返回 `statuses`，而 CharacterList 的「状态概要」列直接 v-for 它，
+   * 这里一并补上空数组，避免该列永远显示 "--"。
+   *
+   * 在 store 层做一次归一化，四处消费点无需改动。
+   */
+  function normalizeEntity(raw: any): Entity {
+    if (!raw || typeof raw !== 'object') return raw
+    return {
+      ...raw,
+      entity_type: raw.entity_type ?? raw.type,
+      type: raw.type ?? raw.entity_type,
+      statuses: raw.statuses ?? [],
+      aliases: raw.aliases ?? [],
+    }
+  }
+
   async function fetchEntities(projectId: string, filters?: { type?: string }) {
     loading.value = true
     try {
       const res = await entityApi.list(projectId, filters)
-      entities.value = (res as any).data || res || []
+      const list = (res as any).data || res || []
+      entities.value = (Array.isArray(list) ? list : []).map(normalizeEntity)
     } catch (e: any) {
       error.value = e.message
       throw e
@@ -30,7 +55,7 @@ export const useEntityStore = defineStore('entity', () => {
     loading.value = true
     try {
       const res = await entityApi.get(projectId, entityId)
-      currentEntity.value = (res as any).data || res
+      currentEntity.value = normalizeEntity((res as any).data || res)
       return currentEntity.value
     } catch (e: any) {
       error.value = e.message
@@ -43,7 +68,7 @@ export const useEntityStore = defineStore('entity', () => {
   async function createEntity(projectId: string, data: EntityCreateRequest) {
     try {
       const res = await entityApi.create(projectId, data)
-      const entity = (res as any).data || res
+      const entity = normalizeEntity((res as any).data || res)
       entities.value.push(entity)
       return entity
     } catch (e: any) {

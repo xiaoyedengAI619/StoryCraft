@@ -1,0 +1,115 @@
+import { describe, it, expect, vi, afterEach } from 'vitest'
+import { useGeneration } from './useGeneration'
+
+// mock ElMessage
+vi.mock('element-plus', () => ({
+  ElMessage: {
+    warning: vi.fn(),
+    success: vi.fn(),
+    error: vi.fn(),
+    info: vi.fn(),
+  },
+}))
+
+// mock useNetworkStatus
+vi.mock('@/composables/useNetworkStatus', () => ({
+  useNetworkStatus: () => ({
+    online: () => true,
+    wasOffline: () => false,
+    resetWasOffline: vi.fn(),
+  }),
+}))
+
+/**
+ * 创建 mock fetch，返回模拟的 SSE reader
+ * 不依赖 happy-dom 的 ReadableStream 实现
+ */
+function makeMockFetch(events: { type: string; data: any }[]) {
+  const chunks = events.map(e => `data: ${JSON.stringify({ type: e.type, data: e.data })}\n\n`)
+  const encoder = new TextEncoder()
+
+  return vi.fn(async () => ({
+    ok: true,
+    body: {
+      getReader: () => {
+        let i = 0
+        return {
+          read: async () => {
+            if (i < chunks.length) {
+              return { done: false, value: encoder.encode(chunks[i++]) }
+            }
+            return { done: true, value: undefined }
+          },
+        }
+      },
+    },
+  }))
+}
+
+describe('useGeneration', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it('状态机：idle → generating → done', async () => {
+    globalThis.fetch = makeMockFetch([{ type: 'done', data: { word_count: 100 } }]) as any
+
+    const { startGeneration, getState } = useGeneration()
+    const state = getState('proj1', 1)
+    expect(state.status).toBe('idle')
+
+    await startGeneration('proj1', 1, '第1章', { url: '/test' })
+    expect(state.status).toBe('done')
+  })
+
+  it('onDone 抛异常 → 状态变 error', async () => {
+    globalThis.fetch = makeMockFetch([{ type: 'done', data: {} }]) as any
+
+    const { startGeneration, getState } = useGeneration()
+    const state = getState('proj2', 1)
+
+    await startGeneration('proj2', 1, '第1章', {
+      url: '/test',
+      onDone: async () => { throw new Error('保存炸了') },
+    })
+
+    expect(state.status).toBe('error')
+    expect(state.errorMsg).toContain('保存炸了')
+  })
+
+  it('stopGeneration 清空状态', () => {
+    const { stopGeneration, getState } = useGeneration()
+    const state = getState('proj3', 5)
+    state.status = 'generating'
+    state.streamingText = '残留内容'
+    state.errorMsg = '旧错误'
+
+    stopGeneration('proj3', 5)
+
+    expect(state.status).toBe('idle')
+    expect(state.streamingText).toBe('')
+    expect(state.errorMsg).toBe('')
+    expect(state.elapsed).toBe(0)
+  })
+
+  it('多章独立状态', () => {
+    const { getState } = useGeneration()
+    const s1 = getState('proj4', 1)
+    const s2 = getState('proj4', 2)
+
+    s1.status = 'generating'
+    expect(s2.status).toBe('idle')
+  })
+
+  it('生成中不重复启动', async () => {
+    const mockFetch = makeMockFetch([])
+    globalThis.fetch = mockFetch as any
+
+    const { startGeneration, getState } = useGeneration()
+    const state = getState('proj5', 1)
+    state.status = 'generating'
+
+    await startGeneration('proj5', 1, '第1章', { url: '/test' })
+    expect(mockFetch).not.toHaveBeenCalled()
+  })
+})

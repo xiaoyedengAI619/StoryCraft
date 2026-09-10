@@ -199,22 +199,38 @@ export interface SubplotCommunity {
 }
 
 // --- 大纲 ---
+/**
+ * 项目总纲 —— 对应 GET /api/v1/projects/{id}/outline
+ * （project_routes.py:get_outline 读 outlines 表，返回 title/theme/core_conflict/sections/content）
+ * 注意：后端不返回 version / updated_at，这两个字段仅为历史兼容保留为可选。
+ */
 export interface Outline {
   outline_id: string
   project_id: string
   title: string
+  theme?: string
+  core_conflict?: string
+  sections?: Record<string, any>[]
   content: string
-  version: number
-  generated_at?: string
   created_at: string
-  updated_at: string
+  version?: number
+  generated_at?: string
+  updated_at?: string
 }
 
+/**
+ * 细纲 —— 对应 GET /api/v1/projects/{id}/detailed-outline。
+ * `content` 现在是持久化的 markdown 真源（outlines/detailed_outlines 的 content 列）；
+ * 后端不返回 version / generated_at，故为可选保留。
+ */
 export interface DetailedOutline {
   detailed_id: string
   project_id: string
+  outline_id?: string
+  sections?: Record<string, any>[]
   content: string
-  version: number
+  created_at?: string
+  version?: number
   generated_at?: string
 }
 
@@ -233,6 +249,13 @@ export interface ChapterBudget {
 }
 
 // --- 分卷 ---
+/**
+ * Element Plus 组件的 `type` 属性取值（el-tag / el-button 等）。
+ * 注意：空字符串 '' 不是合法取值，语义上的"默认/主色"应写作 'primary'。
+ * 之前若干 helper 返回 '' 来表达"默认样式"，会被类型检查拒绝。
+ */
+export type TagType = 'primary' | 'success' | 'info' | 'warning' | 'danger'
+
 export interface Volume {
   volume_id: string
   project_id: string
@@ -243,6 +266,38 @@ export interface Volume {
   chapter_end?: number
   created_at: string
   updated_at: string
+  // 卷级规划（节拍表）—— 后端 volumes 表与 VolumeManager._volume_to_dict 均返回这些字段
+  core_conflict?: string
+  climax?: string
+  promise?: Record<string, any>
+  catalyst?: Record<string, any>
+  crisis_chain?: CrisisChainEntry[]
+  mid_reversal?: VolumeBeatEvent
+  lowest_point?: VolumeBeatEvent
+  payoff?: VolumePayoff
+  timeline?: Record<string, any>[]
+}
+
+/** 升级危机链节点：crisis_chain 的元素 */
+export interface CrisisChainEntry {
+  crisis?: string
+  resolution?: string
+  chapter?: string | number
+}
+
+/** mid_reversal / lowest_point 的形状 */
+export interface VolumeBeatEvent {
+  event?: string
+  impact?: string
+  description?: string
+  chapter?: string | number
+}
+
+/** payoff 的形状（setup → payoff 兑现） */
+export interface VolumePayoff {
+  setup?: string
+  payoff?: string
+  chapter?: string | number
 }
 
 export interface VolumeCreateRequest {
@@ -253,20 +308,36 @@ export interface VolumeCreateRequest {
   chapter_end: number
 }
 
+/**
+ * 卷节拍表 —— 对应后端 GET /volumes/{id}/beats。
+ * 注意：后端返回的是**扁平**结构（VolumeManager.get_beat_sheet），
+ * 没有 beats 数组；VolumeDetail.vue 的 loadBeats() 负责把它转换成本地 Beat 列表。
+ */
 export interface BeatSheet {
   volume_id: string
-  beats: Beat[]
+  volume_number?: number
+  title?: string
+  core_conflict?: string
+  climax?: string
+  promise?: Record<string, any>
+  catalyst?: Record<string, any>
+  crisis_chain?: CrisisChainEntry[]
+  mid_reversal?: VolumeBeatEvent
+  lowest_point?: VolumeBeatEvent
+  payoff?: VolumePayoff
 }
 
+/**
+ * 节拍表编辑器中的一条节拍（组件本地模型，非后端结构）。
+ * 由 VolumeDetail.vue loadBeats() 从 BeatSheet 的
+ * crisis_chain / mid_reversal / lowest_point / payoff 合并而来。
+ */
 export interface Beat {
-  beat_id: string
-  chapter_number: number
-  title: string
-  summary: string
-  purpose: string
-  pov_character?: string
-  location?: string
-  word_count_estimate: number
+  id: number
+  type: '危机' | '反转' | '至暗' | '回报'
+  event: string
+  resolution: string
+  chapter?: string | number
 }
 
 export interface Timeline {
@@ -536,16 +607,22 @@ export interface Conversation {
 }
 
 export interface ConversationMessage {
-  role: 'user' | 'assistant' | 'system'
+  role: 'user' | 'agent' | 'assistant' | 'system'
   content: string
   timestamp: string
+  metadata?: Record<string, any>
 }
 
 export interface TaskProposal {
   task_id: string
+  intent?: string
   title: string
   description: string
   status: 'pending' | 'approved' | 'executed' | 'rejected'
+  /** 执行参数；resume 时前端会把计划步骤写回 params.plan（见 stores/conversation.ts） */
+  params?: Record<string, any>
+  /** 后端 conversation_routes.py 在返回 task_proposals 时附带 get_permission(intent) 的结果 */
+  permission?: string
   result?: any
 }
 

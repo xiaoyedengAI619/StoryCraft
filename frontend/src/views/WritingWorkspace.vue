@@ -179,12 +179,14 @@
 import { ref, computed, watch, onMounted, nextTick } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
+import { useDebounceFn } from '@vueuse/core'
 import { useChapterStore } from '@/stores/chapter'
 import { useProjectStore } from '@/stores/project'
 import { useReviewStore } from '@/stores/review'
 import { useEntityStore } from '@/stores/entity'
 import { useGeneration } from '@/composables/useGeneration'
 import { useUndoRedo } from '@/composables/useUndoRedo'
+import { useAnalytics } from '@/composables/useAnalytics'
 import ChapterList from '@/components/writing/ChapterList.vue'
 import MarkdownEditor from '@/components/writing/MarkdownEditor.vue'
 import SseStreamRenderer from '@/components/writing/SseStreamRenderer.vue'
@@ -200,6 +202,7 @@ const projectStore = useProjectStore()
 const reviewStore = useReviewStore()
 const entityStore = useEntityStore()
 const { getState, startGeneration } = useGeneration()
+const { track } = useAnalytics()
 
 const projectId = computed(() => route.params.id as string)
 const routeChapterNum = computed(() => {
@@ -231,10 +234,19 @@ const undoRedo = useUndoRedo(
 )
 let undoDebounce: ReturnType<typeof setTimeout> | null = null
 let lastPushedContent = ''
-let autoSaveDebounce: ReturnType<typeof setTimeout> | null = null
 const autoSaveLastContent = ref<string | null>(null)
 const autoSaveLastTime = ref<string | null>(null)
 const hasUnsavedChanges = computed(() => editorContent.value !== autoSaveLastContent.value)
+
+// debounce 自动保存
+const debouncedAutoSave = useDebounceFn(async (val: string) => {
+  if (!currentChapterNum.value || !val || genState.value?.status === 'generating') return
+  try {
+    await chapterStore.saveContent(projectId.value, currentChapterNum.value, val, chapterTitle.value)
+    autoSaveLastContent.value = val
+    autoSaveLastTime.value = new Date().toISOString()
+  } catch {}
+}, 3000)
 
 watch(editorContent, (newVal) => {
   if (undoDebounce) clearTimeout(undoDebounce)
@@ -244,16 +256,7 @@ watch(editorContent, (newVal) => {
       lastPushedContent = newVal
     }
   }, 1000)
-  // 自动保存：生成中不触发（由 done 回调统一保存），避免覆盖正在流式输出的内容
-  if (autoSaveDebounce) clearTimeout(autoSaveDebounce)
-  autoSaveDebounce = setTimeout(async () => {
-    if (!currentChapterNum.value || !newVal || genState.value?.status === 'generating') return
-    try {
-      await chapterStore.saveContent(projectId.value, currentChapterNum.value, newVal, chapterTitle.value)
-      autoSaveLastContent.value = newVal
-      autoSaveLastTime.value = new Date().toISOString()
-    } catch {}
-  }, 3000)
+  debouncedAutoSave(newVal)
 })
 
 const wordCount = computed(() => {
@@ -365,6 +368,7 @@ async function handleAddChapter() {
 
 async function handleReview() {
   if (!currentChapterNum.value) return
+  track('chapter_review', { chapter: currentChapterNum.value })
   try {
     await reviewStore.reviewChapter(projectId.value, currentChapterNum.value, { content: chapterStore.content, context: '' })
     ElMessage.success('审查完成')
@@ -382,6 +386,7 @@ async function handleGenerate() {
   showPreGenDialog.value = false
   const genChapterNum = currentChapterNum.value
   agentCalls.value = []
+  track('chapter_generate', { chapter: genChapterNum })
 
   await startGeneration(
     projectId.value,

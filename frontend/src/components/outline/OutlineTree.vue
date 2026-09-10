@@ -199,12 +199,16 @@ function handleDrop(draggingNode: any, dropNode: any, dropType: string) {
 }
 
 // --- 右键菜单 ---
-function handleContextMenu(event: PointerEvent, data: any) {
+// el-tree 的 node-contextmenu 回调签名是 (evt: Event, data, node, nodeInstance)。
+// 参数类型必须用宽泛的 Event —— MouseEvent/PointerEvent 都窄于它，会被判定为不兼容。
+function handleContextMenu(event: Event, data: any) {
   event.preventDefault()
+  // el-tree 实际派发鼠标事件，但回调签名声明为 Event；取坐标时按 MouseEvent 收窄。
+  const mouse = event as MouseEvent
   contextMenu.value = {
     visible: true,
-    x: event.clientX,
-    y: event.clientY,
+    x: mouse.clientX,
+    y: mouse.clientY,
     node: data,
   }
 }

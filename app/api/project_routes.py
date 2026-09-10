@@ -655,7 +655,11 @@ async def get_outline(
                 "theme": db_outline.theme,
                 "core_conflict": db_outline.core_conflict,
                 "sections": db_outline.sections,
-                "content": json.dumps(db_outline.sections, ensure_ascii=False, indent=2) if db_outline.sections else "",
+                # content 优先取持久化的真源列；仅为兼容旧数据/旧行才回退到
+                # json.dumps(sections)。前端大纲编辑器编辑的就是这个字符串。
+                "content": db_outline.content
+                if getattr(db_outline, "content", None)
+                else (json.dumps(db_outline.sections, ensure_ascii=False, indent=2) if db_outline.sections else ""),
                 "created_at": db_outline.created_at.isoformat() if db_outline.created_at else None
             }
         return {"success": True, "data": outline}
