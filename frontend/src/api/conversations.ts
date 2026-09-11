@@ -23,9 +23,19 @@ export const conversationApi = {
     return api.get(`/conversations/${sessionId}/history`)
   },
 
-  // POST /api/v1/conversations/{sessionId}/chat
+  // POST /api/v1/conversations/{sessionId}/chat  (非流式，作为流式失败时的兜底)
   sendMessage(sessionId: string, message: string): Promise<any> {
     return api.post(`/conversations/${sessionId}/chat`, { message })
+  },
+
+  // POST /api/v1/conversations/{sessionId}/chat/stream
+  // 流式收到 intent / plan / step_* / approval / result / error，让用户能看到"它在想什么、打算怎么做"
+  sendStream(sessionId: string, message: string): Promise<Response> {
+    return fetch(`/api/v1/conversations/${sessionId}/chat/stream`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message }),
+    })
   },
 
   // POST /api/v1/conversations/{sessionId}/tasks/{taskId}/execute

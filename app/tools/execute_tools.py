@@ -161,6 +161,24 @@ async def generate_chapter_content(
         return "错误：chapter_generator 未注入"
 
     try:
+        # 大纲即法律：在做任何 LLM 调用（写作简报 / 正文）之前先确认本章章纲存在。
+        # SSE 生成路径一直是这么拦的（chapter_stream_routes 里 raise），
+        # 但对话路径以前只把章纲"有则塞进 prompt"，于是没章纲也能直接生成并落库。
+        if db:
+            from app.db.models import Chapter as _OutlineChapter
+
+            with db.get_session() as _s:
+                _row = _s.query(_OutlineChapter).filter_by(
+                    project_id=project_id, chapter_number=chapter_number
+                ).first()
+                _existing_outline = str(getattr(_row, "chapter_outline", "") or "").strip() if _row else ""
+            if not _existing_outline:
+                return (
+                    f"无法生成第 {chapter_number} 章：该章还没有章纲（大纲即法律）。\n"
+                    f"请先执行 generate_chapter_outline 生成并保存第 {chapter_number} 章章纲，"
+                    f"用户确认后再回来生成正文。"
+                )
+
         # 读取章纲和审查反馈，通过增强 prompt 生成
         from app.api.chapter_stream_routes import _build_generation_prompt
 
@@ -180,6 +198,7 @@ async def generate_chapter_content(
                 ).first()
                 if ch and ch.chapter_outline:
                     chapter_outline = str(ch.chapter_outline)
+
                 if chapter_number > 1:
                     prev = s.query(ReviewMetric).join(
                         ChModel, ReviewMetric.chapter_id == ChModel.chapter_id

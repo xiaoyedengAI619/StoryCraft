@@ -30,6 +30,51 @@ def _describe_updates(updates: dict[str, Any], limit: int = 200) -> str:
     return "；".join(parts)
 
 
+def _entity_field(entity: Any, key: str) -> Any:
+    """兼容 dict 与 ORM 对象两种返回形态（entity_type / type 两种命名）。"""
+    if isinstance(entity, dict):
+        if key == "entity_type":
+            return entity.get("entity_type") or entity.get("type")
+        return entity.get(key)
+    if key == "entity_type":
+        return getattr(entity, "entity_type", None) or getattr(entity, "type", None)
+    return getattr(entity, key, None)
+
+
+async def _readback(project_id: str, name: str, expected: dict[str, Any]) -> str:
+    """写后回读：把真正落库的内容回显给模型。
+
+    为什么要回读：模型会"凭印象宣布成功"，而工具回执只写了我们打算写的东西。
+    回读值来自数据库，是机器可核对的事实，也是提示词里"没有回执不得宣布成功"的依据。
+    """
+    entity_mgr = _services().get("entity_manager")
+    if not entity_mgr:
+        return ""
+    try:
+        entity = await entity_mgr.find_entity_by_name(project_id, name)
+    except Exception as e:
+        return f"\n落库核对：读取失败（{e}）"
+    if not entity:
+        return "\n⚠️ 落库核对：回读不到该实体，写入可能未生效，请重试或用查询工具确认"
+
+    facts = {key: _entity_field(entity, key) for key in expected}
+    mismatch = []
+    for key, expected_value in expected.items():
+        actual = facts.get(key)
+        left = expected_value if isinstance(expected_value, dict) else str(expected_value or "").strip()
+        right = actual if isinstance(actual, dict) else str(actual or "").strip()
+        if left != right:
+            mismatch.append(f"{key}（期望 {left}，实际 {right}）")
+
+    readback_line = "\n落库核对：" + "；".join(
+        f"{key}={value if not isinstance(value, dict) else json.dumps(value, ensure_ascii=False)}"
+        for key, value in facts.items()
+    )
+    if mismatch:
+        return readback_line + "\n⚠️ 与预期不一致：" + "；".join(mismatch) + "（请重试或说明差异）"
+    return readback_line + "（与预期一致）"
+
+
 # ══════════════════════════════════════════════
 # Level 2: 管理工具（5 个）
 # ══════════════════════════════════════════════
@@ -104,7 +149,10 @@ async def update_character(
         # 回执必须带上"写进去了什么"：只报字段名会让模型无法向用户复述，
         # 从而出现"我已更新角色，但请把角色卡再发我一份"这种自相矛盾的回复。
         written = _describe_updates(updates)
-        return f"角色 '{character_name}' 已更新：{written}"
+        receipt = f"角色 '{character_name}' 已更新：{written}"
+        # 写后回读：回执里的落库内容来自数据库，是模型"据实汇报"的依据
+        receipt += await _readback(project_id, character_name, updates)
+        return receipt
     except Exception as e:
         logger.error(f"更新角色失败: {e}")
         return f"更新失败: {e}"
@@ -159,10 +207,13 @@ async def create_entity(
             attributes=attributes or {},
         )
         attrs = json.dumps(attributes or {}, ensure_ascii=False)
-        return (
+        receipt = (
             f"已新增{entity_type} '{name}'（id={entity_id}）："
             f"description={description or '（空）'}；attributes={attrs}"
         )
+        # 写后回读：回执里的"落库内容"来自数据库，而不是我们打算写的内容
+        receipt += await _readback(project_id, name, {"description": description or "", "attributes": attributes or {}})
+        return receipt
     except Exception as e:
         logger.error(f"新增实体失败: {e}")
         return f"新增实体失败: {e}"

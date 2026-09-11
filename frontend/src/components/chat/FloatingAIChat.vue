@@ -254,7 +254,26 @@ async function handleSend() {
     if (!convStore.sessionId && projectId.value) {
       await convStore.createConversation(projectId.value, '')
     }
-    await convStore.sendMessage(text)
+    // 走流式：用户能看到"在理解什么 / 打算怎么做 / 哪一步失败"
+    await convStore.sendMessageStream(text, (event: any) => {
+      if (event.type === 'intent') {
+        currentTool.value = `理解需求：${event.data?.intent || ''}`
+      } else if (event.type === 'plan') {
+        currentTool.value = '已生成执行计划'
+      } else if (event.type === 'approval') {
+        currentTool.value = '等待你确认计划'
+      } else if (event.type === 'step_start') {
+        currentTool.value = event.data?.description || event.data?.tool || ''
+      } else if (event.type === 'step_done') {
+        const idx = (event.data?.step || 1) - 1
+        if (activePlan.value && idx >= 0 && idx < (activePlan.value.steps?.length || 0)) {
+          activePlan.value.steps[idx].status = event.data?.status || 'completed'
+        }
+      } else if (event.type === 'error') {
+        currentTool.value = ''
+        ElMessage.error('执行失败：' + (event.data?.message || '未知错误'))
+      }
+    })
     updateActivePlan()
   } catch (e: any) {
     ElMessage.error('发送失败：' + (e.message || '未知错误'))
@@ -356,6 +375,11 @@ async function handleConfirm() {
         if (idx >= 0 && idx < (activePlan.value.steps?.length || 0)) {
           activePlan.value.steps[idx].status = event.data?.status || 'completed'
         }
+      } else if (event.type === 'error') {
+        // 执行失败要落到具体步骤上，而不是让计划一直停在"执行中"
+        currentTool.value = ''
+        const running = activePlan.value.steps.find((s: any) => s.status === 'running')
+        if (running) running.status = 'error'
       }
     })
     activePlan.value = null

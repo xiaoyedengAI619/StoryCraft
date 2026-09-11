@@ -465,25 +465,49 @@ async def validate_plan_node(state: PlanExecuteState) -> dict:
     return {"plan_valid": True, "plan_retry_count": 0}
 
 
+def _plan_requires_approval(plan: list) -> tuple[bool, list[str]]:
+    """按**工具注册表的真实等级**判断是否需要用户确认。
+
+    历史 bug：这里直接读步骤里 LLM 自报的 permission_level。模型只要把某个 L2 写工具
+    标成 permission_level=1，整条计划就会被判成"全 L1 自动批准"，写操作绕过确认。
+    现在等级以 TOOL_REGISTRY 为准，LLM 自报值只用于展示。
+
+    Returns:
+        (是否需要确认, 需要确认的工具名列表)
+    """
+    from app.tools.registry import TOOL_REGISTRY, get_level
+
+    needs: list[str] = []
+    for step in plan:
+        tool = step.get("tool", "")
+        try:
+            level = get_level(tool) if tool in TOOL_REGISTRY else int(step.get("permission_level", 1) or 1)
+        except Exception:
+            level = int(step.get("permission_level", 1) or 1)
+        if level > 1:
+            needs.append(f"{tool}(L{level})")
+    return bool(needs), needs
+
+
 async def request_approval_node(state: PlanExecuteState) -> dict:
-    """用户确认节点——Level 1 自动批准，Level 2+ 暂停等待用户确认
+    """用户确认节点——全 L1 自动批准，含 L2+ 工具则暂停等待用户确认
 
     使用 LangGraph interrupt() 暂停图执行。
-    恢复时通过 Command(resume={"user_approved": True/False}) 继续。
+    恢复时通过 Command(resume={"approved": True/False}) 继续。
     """
     plan = state.get("plan", [])
 
-    # Level 1 全部工具：自动批准，无需暂停
-    if plan and all(step.get("permission_level", 1) <= 1 for step in plan):
+    # Level 1 全部工具：自动批准，无需暂停（等级以注册表为准，不信模型自报）
+    requires_approval, guarded_tools = _plan_requires_approval(plan)
+    if plan and not requires_approval:
         return {"user_approved": True, "needs_user_approval": False}
 
     # Level 2+ 工具：暂停，等待用户确认
     plan_summary = []
     for s in plan:
-        level = s.get("permission_level", 1)
         desc = s.get("description", "")
         tool = s.get("tool", "")
-        if level > 1:
+        if tool in guarded_tools or f"{tool}(L" in " ".join(guarded_tools):
             plan_summary.append(f"  [{tool}] {desc} (需确认)")
 
     # 调用 LangGraph interrupt 暂停执行
@@ -491,6 +515,7 @@ async def request_approval_node(state: PlanExecuteState) -> dict:
         "message": f"以下 {len(plan)} 个步骤需要确认后执行",
         "plan": plan,
         "summary": plan_summary,
+        "guarded_tools": guarded_tools,
     }
     user_decision = interrupt(approval_request)
 

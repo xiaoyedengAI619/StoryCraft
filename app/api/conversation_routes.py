@@ -42,8 +42,18 @@ _db_mgr = None
 
 
 def set_db_manager(db_mgr):
+    """注入数据库管理器，并立即从库里加载会话。
+
+    历史 bug：`_load_sessions()` 是在模块导入时调用的（那时 lifespan 还没跑、
+    `_db_mgr is None`），于是永远只走 JSON 分支，库里已存的会话加载不出来 ——
+    列表里看得到、点进去 404。改成注入后立刻加载一次。
+    """
     global _db_mgr
     _db_mgr = db_mgr
+    try:
+        _load_sessions()
+    except Exception as e:
+        logger.warning(f"注入 DB 后加载会话失败: {e}")
 
 
 def _load_sessions():
@@ -120,8 +130,23 @@ def _save_session(session: ConversationSession):
                 row.title = session.title
                 row.novel_context = session.novel_context
                 row.updated_at = dt.now()
-                s.query(ConversationMessageDB).filter_by(session_id=session.session_id).delete()
-                for msg in session.messages[-session.max_messages:]:
+                # 增量写入：以前每次保存都"删掉全部消息 + 只写最后 max_messages 条"，
+                # 于是第 51 轮起更早的对话在磁盘上被逐次永久删除（摘要也无从生成）。
+                # 现在按 (session_id, timestamp, role) 去重后追加，历史不再被抹掉；
+                # 送进模型的窗口另由 build_graph_history 控制。
+                existing_keys = {
+                    (m.timestamp, m.role, (m.content or "")[:64])
+                    for m in s.query(ConversationMessageDB).filter_by(session_id=session.session_id).all()
+                }
+                for msg in session.messages:
+                    key = (
+                        msg.timestamp if hasattr(msg, 'timestamp') else dt.now(),
+                        msg.role,
+                        (msg.content or "")[:64],
+                    )
+                    if key in existing_keys:
+                        continue
+                    existing_keys.add(key)
                     row.messages.append(ConversationMessageDB(
                         session_id=session.session_id,
                         role=msg.role, content=msg.content,

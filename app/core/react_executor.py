@@ -36,6 +36,30 @@ REACT_SYSTEM_PROMPT = """你是 StoryCraft 的小说创作 AI 助手。
 """
 
 
+def _looks_like_tool_error(tool_name: str, text: str) -> bool:
+    """工具把失败写成了"正常字符串"时能否识别出来。
+
+    背景：`query_tools` / `manage_tools` / `execute_tools` 里大量分支用
+    `return "错误：entity_manager 未注入"` 这类字符串表达失败，而调用方只看
+    `status`，于是这些失败会被计成"步骤完成"，最后汇报成"执行成功"。
+    这里做一次统一判定：写操作（L2+）返回失败/未找到算失败；
+    查询类工具的"未找到"是正常结果，不误判。
+    """
+    text = (text or "").strip()
+    if text.startswith("错误"):
+        return True
+    if any(marker in text for marker in ("未注入", "未初始化", "权限不足", "工具不存在")):
+        return True
+    try:
+        from app.tools.registry import get_level
+
+        if get_level(tool_name) >= 2 and any(marker in text for marker in ("失败", "未找到", "无法")):
+            return True
+    except Exception:
+        pass
+    return False
+
+
 class ReActExecutor:
     """ReAct 执行器：将 Plan 步骤展开为 Think→Act→Observe 循环"""
 
@@ -144,9 +168,18 @@ class ReActExecutor:
             logger.info(f"[ReAct] 执行工具 {tool_name}, _services keys={list(_services.keys())[:3] if _services else 'EMPTY'}")
 
             result = await tool_func.ainvoke(args)
+            text = str(result)
+            if _looks_like_tool_error(tool_name, text):
+                # 工具用字符串表达失败时，必须如实标成 error，否则会被计成"步骤完成"
+                logger.warning(f"[ReAct] 工具 {tool_name} 返回失败信息: {text[:120]}")
+                return {
+                    "status": "error",
+                    "result": text,
+                    "tool_calls": [tool_name],
+                }
             return {
                 "status": "completed",
-                "result": str(result),
+                "result": text,
                 "tool_calls": [tool_name],
             }
         except Exception as e:

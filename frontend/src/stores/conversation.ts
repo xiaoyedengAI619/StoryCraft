@@ -107,6 +107,87 @@ export const useConversationStore = defineStore('conversation', () => {
     }
   }
 
+  /**
+   * 流式发送：实时接收 intent / plan / step_* / approval / result / error。
+   * 目的是让用户看到"Agent 在理解什么、打算怎么做、哪一步失败"，
+   * 而不是发完消息干等一大坨结果；流不可用（HTTP 非 2xx / 无法读取）时回退到非流式接口。
+   */
+  async function sendMessageStream(content: string, onEvent?: (event: any) => void) {
+    if (!sessionId.value) throw new Error('对话未创建')
+    loading.value = true
+    messages.value.push({ role: 'user', content, timestamp: new Date().toISOString() })
+
+    let resultContent = ''
+    let streamError = ''
+
+    try {
+      let response: Response
+      try {
+        response = await conversationApi.sendStream(sessionId.value, content)
+        if (!response.ok) throw new Error(`HTTP ${response.status}`)
+      } catch (streamUnavailable) {
+        console.warn('[conversation] 流式接口不可用，回退到非流式:', streamUnavailable)
+        return await sendMessage(content)
+      }
+
+      const reader = response.body?.getReader()
+      if (!reader) throw new Error('无法读取响应流')
+
+      const decoder = new TextDecoder()
+      let buffer = ''
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+
+        buffer += decoder.decode(value, { stream: true })
+        const lines = buffer.split('\n')
+        buffer = lines.pop() || ''
+
+        for (const line of lines) {
+          if (!line.startsWith('data: ')) continue
+          let event: any
+          try {
+            event = JSON.parse(line.slice(6))
+          } catch (parseError) {
+            // 以前这里是空 catch：SSE 里出现异常行时完全无声，排查无从下手
+            console.warn('[conversation] SSE 事件解析失败:', line, parseError)
+            continue
+          }
+          if (onEvent) onEvent(event)
+
+          if (event.type === 'result') {
+            resultContent = event.data?.content || ''
+          } else if (event.type === 'approval') {
+            // 待确认计划：用流里的数据填充提案，避免依赖非流式返回
+            const proposals = event.data?.task_proposals
+            if (Array.isArray(proposals) && proposals.length) {
+              taskProposals.value = proposals.map((p: any) => ({ ...p, status: p.status || 'pending' }))
+            }
+          } else if (event.type === 'error') {
+            // 关键修复：以前 error 事件无人处理，执行失败时界面静默停住
+            streamError = event.data?.message || '执行失败'
+          }
+        }
+      }
+
+      if (streamError) throw new Error(streamError)
+
+      if (resultContent) {
+        messages.value.push({
+          role: 'agent',
+          content: resultContent,
+          timestamp: new Date().toISOString(),
+        })
+      }
+      return { message: { content: resultContent } }
+    } catch (e: any) {
+      error.value = e.message
+      throw e
+    } finally {
+      loading.value = false
+    }
+  }
+
   async function confirmPlan(approved: boolean, onStep?: (event: any) => void) {
     if (!sessionId.value) throw new Error('对话未创建')
     loading.value = true
@@ -122,6 +203,7 @@ export const useConversationStore = defineStore('conversation', () => {
       const decoder = new TextDecoder()
       let buffer = ''
       let resultContent = ''
+      let streamError = ''
 
       while (true) {
         const { done, value } = await reader.read()
@@ -153,9 +235,21 @@ export const useConversationStore = defineStore('conversation', () => {
               if (event.type === 'result') {
                 resultContent = event.data?.content || ''
               }
-            } catch { /* skip parse errors */ }
+
+              if (event.type === 'error') {
+                // 以前 error 事件被丢弃：执行失败时用户看到界面"停住"，没有任何解释
+                streamError = event.data?.message || '执行失败'
+              }
+            } catch (parseError) {
+              console.warn('[conversation] SSE 事件解析失败:', line, parseError)
+            }
           }
         }
+      }
+
+      if (streamError) {
+        taskProposals.value = []
+        throw new Error(streamError)
       }
 
       // 记录 AI 响应
@@ -208,6 +302,6 @@ export const useConversationStore = defineStore('conversation', () => {
 
   return {
     conversations, sessionId, title, messages, taskProposals, loading, error,
-    fetchConversations, createConversation, sendMessage, executeTask, confirmPlan, loadHistory, reset,
+    fetchConversations, createConversation, sendMessage, sendMessageStream, executeTask, confirmPlan, loadHistory, reset,
   }
 })

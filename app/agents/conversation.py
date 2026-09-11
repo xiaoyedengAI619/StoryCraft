@@ -740,6 +740,21 @@ class ConversationAgent:
             novel_context=novel_context,
         )
 
+    async def _has_pending_interrupt(self, config: dict) -> tuple[bool, str]:
+        """当前会话是否存在挂起的 interrupt（+ checkpoint 是否存在）。
+
+        resume 之前必须问一句，否则会从入口重跑整图 —— 对写操作来说等于"未确认即执行"。
+        """
+        try:
+            snapshot = await self._graph.aget_state(config)
+        except Exception as e:
+            return False, f"无法读取会话状态（{e}）"
+        tasks = getattr(snapshot, "tasks", None) or []
+        for task in tasks:
+            if getattr(task, "interrupts", ()):
+                return True, ""
+        return False, "会话状态里没有待确认的计划"
+
     async def resume_with_approval(
         self,
         project_id: str,
@@ -761,6 +776,22 @@ class ConversationAgent:
 
         config = {"configurable": {"thread_id": session_id or project_id}}
         resume_value = {"approved": approved}
+
+        # 前置校验：没有挂起的 interrupt 时绝不能"恢复"。
+        # LangGraph 会把 Command(resume=...) 当成新输入从入口重跑整图（含 reset_turn → 重新规划 → 再次执行写工具），
+        # 这正是"用户没确认就执行 / 重复执行"的来源。
+        pending, reason = await self._has_pending_interrupt(config)
+        if not pending:
+            logger.warning(f"[ConversationAgent] 无挂起中断，拒绝 resume: {reason}")
+            return ChatResponse(
+                session_id="",
+                message=Message(
+                    role="agent",
+                    content=f"当前没有待确认的计划，未执行任何操作（{reason}）。请直接说明你想做什么。",
+                    metadata={"execution_status": "failed"},
+                ),
+                novel_context=novel_context,
+            )
 
         try:
             result = await self._graph.ainvoke(
@@ -806,6 +837,16 @@ class ConversationAgent:
 
         config = {"configurable": {"thread_id": session_id or project_id}}
         resume_value = {"approved": approved}
+
+        # 与 resume_with_approval 同样必须先确认存在挂起中断，否则会从头重跑整图
+        pending, reason = await self._has_pending_interrupt(config)
+        if not pending:
+            logger.warning(f"[ConversationAgent] 无挂起中断，拒绝流式 resume: {reason}")
+            yield {
+                "type": "error",
+                "data": {"message": f"当前没有待确认的计划，未执行任何操作（{reason}）"},
+            }
+            return
 
         final_response = ""
         execution_status = "executed" if approved else "cancelled"
@@ -854,9 +895,17 @@ class ConversationAgent:
             yield {"type": "error", "data": {"message": f"执行失败：{e}"}}
             return
 
+        if not final_response:
+            # 以前这里一律回"执行完成。"，导致用户点"取消"或中途失败时也收到"执行完成"
+            if execution_status == "failed":
+                final_response = "执行过程中出现失败，请查看上面的步骤结果后再决定是否重试。"
+            elif execution_status == "cancelled":
+                final_response = "已取消，未执行任何步骤。"
+            else:
+                final_response = "执行完成。"
         yield {
             "type": "result",
-            "data": {"content": final_response or "执行完成。", "execution_status": execution_status},
+            "data": {"content": final_response, "execution_status": execution_status},
         }
 
     async def _execute_proposal_plan(
