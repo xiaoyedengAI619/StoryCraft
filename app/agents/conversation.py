@@ -534,6 +534,48 @@ class ConversationAgent:
 
     REJECT_KEYWORDS = {"拒绝", "取消", "不要", "算了", "放弃", "不行", "no", "取消执行"}
 
+    DECISION_CONFIRM = "confirm"
+    DECISION_REJECT = "reject"
+    DECISION_AMBIGUOUS = "ambiguous"
+
+    # 模糊句式只认"很短的肯定/否定"，其余一律问清楚（前端本来就有确认/取消按钮）
+    DECISION_SHORT_LIMIT = 6
+    # 否定词 + 拒绝词（如"不要取消""别放弃"）其实是想保留，不能当成拒绝
+    DECISION_NEGATED_REJECT = re.compile(r"(不要|别|不用|无需|不必)\s*(取消|拒绝|放弃|算了|不行)")
+
+    def classify_decision(self, message: str) -> str:
+        """把用户对"待确认计划"的回复判成 confirm / reject / ambiguous。
+
+        原实现的两个方向都不安全：
+          - 确认要求**完全相等** → "好的，执行吧"不算确认，计划悬着；
+          - 拒绝用**子串包含** → "不要取消，继续"被判成拒绝，**真的把计划取消了**。
+        现在按优先级判定，拿不准就返回 ambiguous（交给图继续询问），
+        绝不擅自在"没听懂"的情况下执行或取消：
+          1. 完全等于确认/拒绝词
+          2. 否定词 + 拒绝词 → ambiguous（想保留但表达含糊）
+          3. 短句（≤6 字）以确认/拒绝词开头
+          4. 其余 → ambiguous
+        """
+        text = (message or "").strip().lower().strip("。！!，, ")
+        if not text:
+            return self.DECISION_AMBIGUOUS
+
+        if text in self.CONFIRM_KEYWORDS:
+            return self.DECISION_CONFIRM
+        if text in self.REJECT_KEYWORDS:
+            return self.DECISION_REJECT
+
+        if self.DECISION_NEGATED_REJECT.search(text):
+            return self.DECISION_AMBIGUOUS
+
+        if len(text) <= self.DECISION_SHORT_LIMIT:
+            if any(text.startswith(kw) for kw in self.CONFIRM_KEYWORDS):
+                return self.DECISION_CONFIRM
+            if any(text.startswith(kw) for kw in self.REJECT_KEYWORDS):
+                return self.DECISION_REJECT
+
+        return self.DECISION_AMBIGUOUS
+
     async def chat_via_graph(
         self,
         project_id: str,
@@ -542,6 +584,7 @@ class ConversationAgent:
         novel_context: Dict[str, Any] = None,
         pending_proposals: List = None,
         session_id: str = "",
+        intent: str = "",
     ) -> ChatResponse:
         """
         使用 LangGraph Plan-and-Execute 处理用户消息。
@@ -552,6 +595,7 @@ class ConversationAgent:
         - 否则 → 启动新的图执行
 
         pending_proposals: 会话中保存的 task_proposals，用于 checkpoint 丢失时的后备恢复。
+        intent: 调用方已经分类好的意图（可复用，避免同一句话被两套逻辑各判一次）。
         """
         if self._graph is None:
             logger.warning("[ConversationAgent] 图未注入，回退到手动模式")
@@ -575,9 +619,10 @@ class ConversationAgent:
                         break
 
             if has_interrupt:
-                if msg_lower in self.CONFIRM_KEYWORDS or any(kw in msg_lower for kw in self.REJECT_KEYWORDS):
-                    approved = msg_lower in self.CONFIRM_KEYWORDS
-                    logger.info(f"[ConversationAgent] 恢复用户决策: approved={approved}")
+                decision = self.classify_decision(user_message)
+                if decision != self.DECISION_AMBIGUOUS:
+                    approved = decision == self.DECISION_CONFIRM
+                    logger.info(f"[ConversationAgent] 恢复用户决策: approved={approved}（{decision}）")
                     response = await self.resume_with_approval(
                         project_id=project_id,
                         approved=approved,
@@ -620,10 +665,11 @@ class ConversationAgent:
                 first_plan = active[0].params.get("plan", []) if hasattr(active[0], 'params') else (
                     active[0].params.get("plan", []) if isinstance(active[0], dict) else []
                 )
-                if msg_lower in self.CONFIRM_KEYWORDS:
+                decision = self.classify_decision(user_message)
+                if decision == self.DECISION_CONFIRM:
                     logger.info(f"[ConversationAgent] 从会话恢复 {len(active)} 个待确认提案（checkpoint 丢失）")
                     return await self._execute_proposal_plan(project_id, active[0], novel_context)
-                if any(kw in msg_lower for kw in self.REJECT_KEYWORDS):
+                if decision == self.DECISION_REJECT:
                     for p in active:
                         if hasattr(p, 'status'):
                             p.status = "cancelled"
@@ -648,12 +694,25 @@ class ConversationAgent:
 
         # ── 正常图执行（新消息）──
         logger.info(f"[ConversationAgent] 执行正常图流程，无 pending interrupt/proposals")
+
+        # 意图只分类一次：调用方给的就复用，没给就这里判一次，
+        # 并作为 state 传进图里（图内 classify_intent_node 会直接采用）。
+        # 以前前端显示的意图和图里真正执行的意图可以是两个答案，用户看到 A、执行的是 B。
+        resolved_intent = intent
+        if not resolved_intent and user_message.strip():
+            try:
+                resolved_intent = (await self.classify_intent(user_message, history)).intent
+            except Exception as e:
+                logger.warning(f"[ConversationAgent] 意图预分类失败，交给图内分类: {e}")
+
         graph_input = {
             "project_id": project_id,
             "user_message": user_message,
             "messages": [],
             "novel_context": novel_context,
         }
+        if resolved_intent:
+            graph_input["intent"] = resolved_intent
 
         if history:
             for msg in history[-10:]:

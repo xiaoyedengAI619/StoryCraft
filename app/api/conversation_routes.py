@@ -488,7 +488,6 @@ async def send_message_stream(
             # 1. 发送意图分类事件
             intent = await agent.classify_intent(req.message, session.messages[:-1])
             yield f"data: {json.dumps({'type': 'intent', 'data': {'intent': intent.intent, 'confidence': intent.confidence}}, ensure_ascii=False)}\n\n"
-
             # 2. 如果图可用，流式执行
             if agent._graph is not None:
                 # 三层记忆：先检索长期语义记忆，再组装上下文，最后压历史
@@ -505,6 +504,8 @@ async def send_message_stream(
                     "user_message": req.message,
                     "messages": [],
                     "novel_context": novel_context,
+                    # 复用上面这一次分类结果：前端展示的意图 = 实际执行的意图，且省一次 LLM 调用
+                    "intent": intent.intent,
                 }
 
                 # 注入历史消息：滚动摘要 + 最近窗口（不再只取最后 10 条、更早的无声消失）
@@ -515,10 +516,12 @@ async def send_message_stream(
                 snapshot = await agent._graph.aget_state(config)
                 if any(getattr(task, "interrupts", ()) for task in (snapshot.tasks or [])):
                     from langgraph.types import Command
-                    decision = req.message.strip().lower().strip("。！!，, ")
-                    if decision in agent.CONFIRM_KEYWORDS:
+                    # 与 agent 层共用同一套判定：短句里的拒绝词才算拒绝，
+                    # 否则"不要取消，继续"会被当成取消执行
+                    decision = agent.classify_decision(req.message)
+                    if decision == agent.DECISION_CONFIRM:
                         graph_input = Command(resume={"approved": True})
-                    elif any(word in decision for word in agent.REJECT_KEYWORDS):
+                    elif decision == agent.DECISION_REJECT:
                         graph_input = Command(resume={"approved": False})
                     else:
                         graph_input = None

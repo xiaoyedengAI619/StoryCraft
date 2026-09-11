@@ -359,7 +359,10 @@ class MemoryManager:
                 if not project_id:
                     raise ValueError(f"[Memory] {collection_name} 必须指定 project_id")
             if collection_name == "user_profile":
-                if not project_id:
+                # 这里必须校验 **user_id**：原实现误用了 project_id，
+                # 结果"有项目没用户"能通过校验、而"有用户没项目"反而被拒，
+                # 一旦该集合被启用就会拿错隔离键（返回空或串数据）。
+                if not self.user_id:
                     raise ValueError("[Memory] user_profile 必须指定 user_id")
 
             # Stage 1: 标签过滤
@@ -388,6 +391,12 @@ class MemoryManager:
                 where=where,
             )
             return self._format_chroma_results(results)
+        except ValueError as e:
+            # 隔离校验失败/参数不合法属于**调用方错误**，必须抛出去。
+            # 原实现被下面那个宽泛的 except 吞成"返回空列表"，
+            # 于是"隔离校验"在外部完全看不出来 —— 越权查询只是安静地拿不到数据。
+            logger.error(f"[Memory] 检索参数不合法（隔离校验）: {e}")
+            raise
         except Exception as e:
             logger.error(f"[Memory] ChromaDB 搜索失败: {e}")
             return []

@@ -259,6 +259,15 @@ async def classify_intent_node(state: PlanExecuteState) -> dict:
     user_msg = state.get("user_message", "")
     msg_lower = user_msg.lower().strip()
 
+    # ── 优先级 0：调用方已经分类好的意图 ──
+    # 前端展示的意图与真正执行的意图必须一致：以前路由先分类一次给用户看，
+    # 图里又用另一套规则（含强关键词覆盖）分类一次，两者可以是不同答案，
+    # 而且每轮都多花一次 LLM 调用。
+    provided = str(state.get("intent") or "").strip()
+    if provided:
+        logger.info(f"[PlanExecute] 采用调用方已分类的意图: {provided}")
+        return {"intent": provided, "is_fast_path": provided == INTENT_QUERY}
+
     # ── 第一优先级：强关键词直接命中 → 跳过 LLM ──
     for override_intent, keywords in _STRONG_INTENT_KEYWORDS.items():
         if any(kw in msg_lower for kw in keywords):
