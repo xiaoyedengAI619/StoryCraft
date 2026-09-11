@@ -23,7 +23,7 @@ StoryCraft 是一个**本地自托管**的 AI 长篇小说生成系统：用「�
 ## 🏗️ 技术栈
 
 ### 后端
-- **语言与框架**：Python 3.14、FastAPI
+- **语言与框架**：Python 3.14（已实测版本；依赖层面最低要求 3.10）、FastAPI
 - **AI 模型**：DeepSeek API（`DEEPSEEK_MODEL` 可配，默认 `deepseek-chat`）
 - **本地模型**：`paraphrase-multilingual-MiniLM-L12-v2`（Embedding）、
   `cross-encoder/ms-marco-MiniLM-L-6-v2`（Rerank）
@@ -135,7 +135,10 @@ StoryCraft/
 
 ### 步骤 1：准备环境
 
-**Python 3.14**（项目在 3.14 上开发验证；仓库外的模型与依赖均按此版本准备）
+**Python**：推荐 **3.14**（本项目开发与验证的版本）。
+
+所有直接依赖的 `requires-python` 均为 `>=3.10`，因此 3.10–3.13 理论上也能安装运行，
+但未经实测；若在旧版本上遇到问题，请先用 3.14 复现再提 Issue。
 
 ```bash
 python -m venv .venv
