@@ -634,6 +634,9 @@ async def execute_step_node(state: PlanExecuteState) -> dict:
     # （写操作尤其危险），这里必须跳过，否则会出现"同一步写两遍"。
     if step.get("status") == "completed":
         logger.info(f"[PlanExecute] Step {current + 1} 已执行过，跳过重放（防重复写入）")
+        from app.core.agent_metrics import record_step_skipped_replay
+
+        record_step_skipped_replay(tool=step.get("tool", ""))
         return {"current_step": current + 1, "plan": plan}
 
     executor = get_react_executor()
@@ -711,12 +714,30 @@ async def aggregate_response_node(state: PlanExecuteState) -> dict:
 
     logger.info(f"[PlanExecute] 汇总: {len(completed)}/{len(plan)} 成功")
 
+    # 关键自查指标：宣称"完成"但确实有失败步骤 = 静默失败。
+    # 这类问题不会抛异常、也不会进错误日志，只能靠计数发现（并在日志里显著标出）。
+    from app.core.agent_metrics import record_plan_run
+
+    silent = record_plan_run(
+        final_response=summary,
+        failed_steps=[s.get("tool", "") for s in failed],
+        total_steps=len(plan),
+    )
+    if silent:
+        logger.warning(
+            f"[PlanExecute] ⚠️ 疑似静默失败：{len(failed)}/{len(plan)} 步失败，"
+            f"但汇总回复声称完成（failed={[s.get('tool') for s in failed]}）"
+        )
+    elif failed:
+        logger.warning(f"[PlanExecute] 有 {len(failed)} 步失败，汇总已如实体现")
+
     return {
         "final_response": summary,
         "structured_data": {
             "total_steps": len(plan),
             "completed_steps": len(completed),
             "failed_steps": len(failed),
+            "silent_failure": silent,
             "steps": plan,
         },
     }

@@ -97,7 +97,7 @@ StoryCraft/
 │   │   ├── plan_execute.py     # LangGraph Plan-and-Execute
 │   │   ├── react_executor.py   # ReAct 执行器
 │   │   ├── memory.py           # 三层记忆管理
-│   │   ├── conflict_resolver.py # 多 Agent 冲突裁决
+│   │   ├── conflict_resolver.py # 多 Agent 冲突裁决（⚠️ 当前零调用，尚未接线，见下方"已知问题"）
 │   │   ├── permission_manager.py
 │   │   └── chapter_linter.py   # 章节 Lint
 │   ├── rag/                    # RAG 引擎
@@ -176,7 +176,7 @@ StoryCraft/
 
 ### 已完成 ✅
 - Phase D: 前端适配 + 后端清理 + P1/P2 补完 (2026-05-23)
-  - 新建 6 个 Vue 组件 + conflict_resolver.py
+  - 新建 6 个 Vue 组件 + conflict_resolver.py（⚠️ 该模块至今零调用，未接线）
   - ChromaDB 5-Collection 对齐 (A-E)
   - SessionSummaryBuffer COMPRESS_THRESHOLD → 80 (512K 窗口)
   - VolumeStructureGenerator 接入 REST API
@@ -243,6 +243,24 @@ StoryCraft/
 ### JSON 解析失败
 - **问题**：AI 返回的 JSON 可能包含额外文本
 - **解决**：使用正则表达式提取 JSON 内容作为兜底方案
+
+### 对话 Agent 的目标对齐（2026-09 审计后已修）
+以下问题曾经真实存在，已在 `app/agents/conversation.py`、`app/core/plan_execute.py`、
+`app/api/conversation_routes.py` 等处修复并补了回归测试（tests/test_conversation_agent_safety.py 等）：
+- 确认级别曾读 LLM 自报的 `permission_level`（可被绕开）→ 改为按 `TOOL_REGISTRY` 真实等级；
+- 无挂起 interrupt 时调用 `resume` 会从入口重跑整图（重复执行写操作）→ 现在先校验再恢复；
+- 对话路径生成正文不校验章纲、写完章节不注册新实体 → 已前置校验并自动补 extract_entities；
+- 工具用字符串表达失败被计成"步骤完成" → 统一识别并置 error；
+- 上下文硬截断导致模型误判"用户内容损坏" → 改为按句裁剪并显式标注省略；
+- 三层记忆对对话断线（只取最近 10 条）→ 接入滚动摘要 + 长期记忆检索；
+- 实体类型无校验（"角色"/"Character" 会永远查不到）→ 白名单 + 别名归一；
+- 写工具回执只说字段名 → 回执带内容 + 落库回读。
+未完成项：`conflict_resolver.py` 仍未接线（见上方目录注释），需要决定"接线"还是"删除"。
+
+### 静默失败指标
+`app/core/agent_metrics.py` 记录计划执行次数、失败步骤数，以及最关键的
+**silent_failures（宣称完成但确有失败步骤）**。排查"AI 说完成其实没做"时先看这个计数
+（`snapshot()`），它一旦不为 0 就说明还有把失败说成成功的路径。
 
 ## API 文档
 

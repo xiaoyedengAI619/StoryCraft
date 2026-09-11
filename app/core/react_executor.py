@@ -172,6 +172,9 @@ class ReActExecutor:
             if _looks_like_tool_error(tool_name, text):
                 # 工具用字符串表达失败时，必须如实标成 error，否则会被计成"步骤完成"
                 logger.warning(f"[ReAct] 工具 {tool_name} 返回失败信息: {text[:120]}")
+                from app.core.agent_metrics import record_tool_error_string
+
+                record_tool_error_string(tool=tool_name)
                 return {
                     "status": "error",
                     "result": text,
