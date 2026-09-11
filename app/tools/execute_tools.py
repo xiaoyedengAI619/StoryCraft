@@ -754,7 +754,14 @@ async def update_outline(
                     setattr(outline, k, v)
             session.commit()
 
-        return f"大纲已更新：{user_request}"
+        # 回执带上真正写入的字段与取值：只回显用户原始指令，模型无法复述"到底改成了什么"，
+        # 会出现"更新完了，但请把内容再发我一份"的自我矛盾回复。
+        applied = {k: v for k, v in updated.items() if k in db_columns and k not in ("outline_id", "project_id", "created_at", "updated_at")}
+        written = "；".join(
+            f"{k}={v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)}"[:200]
+            for k, v in applied.items()
+        )
+        return f"大纲已更新（{', '.join(applied.keys()) or '无字段变更'}）：{written[:800]}"
     except Exception as e:
         logger.error(f"更新大纲失败: {e}")
         return f"更新大纲失败: {e}"

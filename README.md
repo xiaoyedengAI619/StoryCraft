@@ -15,7 +15,7 @@ StoryCraft 是一个**本地自托管**的 AI 长篇小说生成系统：用「�
 - **双存储架构**：SQLite（23 张表，结构化）+ ChromaDB（向量检索）
 - **RAG 检索**：本地多语言 embedding + BM25 + CrossEncoder 重排，参考资料库、Prompt 语义索引
 - **三层记忆**：LangGraph State / 会话摘要缓冲 / 语义记忆（ChromaDB）/ 结构化记忆（SQLite）
-- **32 个 Agent 工具**，按 Level 1/2/3 权限分级（L1 查询 = 11、L2 执行 = 19、L3 破坏性 = 2）
+- **33 个 Agent 工具**，按 Level 1/2/3 权限分级（L1 查询 = 11、L2 执行 = 20、L3 破坏性 = 2）
 - **流式生成**：章节与大纲均通过 SSE 实时推送
 - **Strand Weave 节奏控制**：Quest / Fire / Constellation 三线配比与断档预警
 
@@ -91,7 +91,7 @@ StoryCraft/
 │   │   ├── hybrid_retriever.py   # BM25 + 向量 + RRF + CrossEncoder 重排
 │   │   ├── prompt_indexer.py / prompt_retriever.py
 │   │   └── reference_indexer.py / reference_retriever.py
-│   ├── tools/                    # 32 个 Agent 工具
+│   ├── tools/                    # 33 个 Agent 工具
 │   │   ├── registry.py           # 注册表 + Level 权限
 │   │   ├── query_tools.py        # Level 1 查询（11 个）
 │   │   ├── execute_tools.py      # Level 2 执行（14 个）
@@ -305,7 +305,7 @@ cd frontend && npx vue-tsc --noEmit
 | StoryDiagnosticsAgent | 故事健康诊断（人物消失/伏笔悬空/子剧情不均） | `app/agents/diagnostics.py` |
 
 编排层：`app/core/plan_execute.py`（LangGraph 图：意图分类 → 计划 → 校验 → 审批 → 执行 → 汇总）
-+ `app/core/react_executor.py`（工具调用），共 **32 个工具**按 Level 1/2/3 分级。
++ `app/core/react_executor.py`（工具调用），共 **33 个工具**按 Level 1/2/3 分级。
 
 ### 防幻觉机制
 
@@ -417,7 +417,7 @@ node tools/api-contract/diff.mjs --repo . --backend openapi.json
 ### 可讲的技术点
 
 - **多 Agent 编排**：LangGraph Plan-and-Execute（意图分类 → 计划 → 校验 → 人工审批 → 执行 → 汇总）
-  + ReAct 工具调用，32 个工具按 Level 1/2/3 分级授权
+  + ReAct 工具调用，33 个工具按 Level 1/2/3 分级授权
 - **检索链路**：本地多语言 embedding + BM25 + RRF 加权融合 + CrossEncoder 重排
 - **向量一致性**：统一 embedding provider 与归一化，避免同一集合内多套向量空间导致检索失效
 - **分块策略**：按 token 窗口（而非字符数）切分，避免超出模型窗口导致内容"索引不到"

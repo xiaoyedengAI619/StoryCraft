@@ -18,9 +18,10 @@
 - ORM：SQLAlchemy 2.0
 - 向量数据库：ChromaDB（集合按用途命名，如 project_{id}_content / _characters / _config、writing_patterns 等；仓库内不存在名为 A–E 的集合）
 - 结构化数据库：SQLite（23 张表）
-- AI 模型：DeepSeek API（模型名取自 .env 的 DEEPSEEK_MODEL，未配置时回退 deepseek-chat）
+- AI 模型：DeepSeek API（模型名取自 .env 的 DEEPSEEK_MODEL，未配置时回退 deepseek-flash；
+  思考模式默认关闭，见 app/llm/llm_client.py 的 deepseek_request_options）
 - Agent 编排：LangGraph (Plan-and-Execute)
-- 工具系统：32-tool ReAct（TOOL_REGISTRY 实测：Level 1 = 11 / Level 2 = 19 / Level 3 = 2）
+- 工具系统：33-tool ReAct（TOOL_REGISTRY 实测：Level 1 = 11 / Level 2 = 20 / Level 3 = 2）
 
 **前端** (Vue 3 + TypeScript):
 - 框架：Vue 3 + Vite
@@ -106,11 +107,11 @@ StoryCraft/
 │   │   ├── prompt_retriever.py # Prompt 检索
 │   │   ├── reference_indexer.py   # 参考资料索引
 │   │   └── reference_retriever.py # 参考资料检索
-│   ├── tools/                  # 32 个 LangChain Tool（TOOL_REGISTRY 实测）
+│   ├── tools/                  # 33 个 LangChain Tool（TOOL_REGISTRY 实测）
 │   │   ├── registry.py         # 工具注册表
 │   │   ├── query_tools.py      # Level 1: 查询 (11 个)
 │   │   ├── execute_tools.py    # Level 2: 执行 (14 个，delete_chapter 为 L3)
-│   │   └── manage_tools.py     # Level 2: 管理 (7 个，rollback_chapter 为 L3)
+│   │   └── manage_tools.py     # Level 2: 管理 (8 个，rollback_chapter 为 L3)
 │   └── knowledge/              # 知识库
 │       ├── genre_templates.py  # 题材模板
 │       └── community_detection.py # Louvain 社区检测

@@ -20,6 +20,8 @@ from langgraph.graph import StateGraph, END
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.types import interrupt, Command
 
+from app.core.text_budget import fit_text
+
 from app.tools.registry import TOOL_REGISTRY, TOOL_DEPENDENCIES
 
 # ── 全局 LLM 适配器（启动时注入）──
@@ -548,7 +550,9 @@ async def execute_step_node(state: PlanExecuteState) -> dict:
     completed_context = ""
     for i, s in enumerate(plan[:current]):
         if s.get("status") == "completed":
-            completed_context += f"\nStep {i + 1} 结果: {s.get('result', '')[:200]}"
+            # 工具回执本身是给模型看的证据：这里不能让内容在句子中间消失，
+            # 否则模型无法向用户复述"刚刚写了什么"。
+            completed_context += f"\nStep {i + 1} 结果: {fit_text(s.get('result', ''), 1500, '步骤结果')}"
 
     plan_context = f"计划共 {len(plan)} 步，当前执行第 {current + 1} 步。{completed_context}"
 
@@ -587,7 +591,8 @@ async def aggregate_response_node(state: PlanExecuteState) -> dict:
         status_icon = {"completed": "✅", "error": "❌", "pending": "⏳"}.get(s.get("status", ""), "")
         results_text += f"\n{status_icon} Step {s.get('step', '?')}: {s.get('description', '')}"
         if s.get("result"):
-            results_text += f"\n  结果: {str(s['result'])[:300]}"
+            # 汇报阶段同样需要完整结果，否则会出现"我做了但看不到做了什么"的自我矛盾回复
+            results_text += f"\n  结果: {fit_text(str(s['result']), 1500, '步骤结果')}"
 
     try:
         llm = _get_llm()
@@ -631,7 +636,9 @@ async def chat_reply_node(state: PlanExecuteState) -> dict:
     if novel_ctx.get("genre"):
         ctx_parts.append(f"题材: {novel_ctx['genre']}")
     if novel_ctx.get("outline_summary"):
-        ctx_parts.append(f"大纲概要: {novel_ctx['outline_summary'][:300]}")
+        # 以前是硬切 [:300]，会把核心冲突切成"一旦失败世……"这种半句话，
+        # 模型会误判成用户的内容坏了、反过来索要原文。改为按句末裁剪并标注省略量。
+        ctx_parts.append(f"大纲概要: {fit_text(novel_ctx['outline_summary'], 2000, '大纲')}")
     chars = novel_ctx.get("characters", [])
     if chars:
         char_names = ", ".join(c.get("name", "") for c in chars[:8])
@@ -643,7 +650,10 @@ async def chat_reply_node(state: PlanExecuteState) -> dict:
 
     system_prompt = (
         "你是 StoryCraft 的 AI 创作顾问。用中文与作者讨论创作思路，提供灵感和建议。\n"
-        "你有查询工具可以主动查阅项目数据（角色、设定、章节等），讨论时先查数据再回答。\n"
+        "你有查询工具可以主动查阅项目数据（角色、设定、大纲、章节等），讨论时先查数据再回答。\n"
+        "**不要向用户索要你自己能查到的内容**：需要角色卡、大纲、设定或前文时，直接调用查询工具；\n"
+        "确实查不到，再说明你查过什么、还缺什么。工具回执里已经写明了改动内容，据实汇报即可，\n"
+        "不要回复「我看不到你填的内容，请再发我一份」。\n"
         "保持专业但自然的对话风格，回答要简洁有建设性。\n\n"
         f"当前项目信息:\n" + "\n".join(ctx_parts)
     )

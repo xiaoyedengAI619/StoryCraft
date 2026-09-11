@@ -5,6 +5,7 @@
 """
 
 from typing import Any
+import json
 from pydantic import BaseModel, Field
 from langchain_core.tools import tool
 from loguru import logger
@@ -15,6 +16,18 @@ from .query_tools import _svc
 
 def _services() -> dict[str, Any]:
     return _svc()
+
+
+def _describe_updates(updates: dict[str, Any], limit: int = 200) -> str:
+    """把写入的字段与取值拼成可读回执（工具回执要能复述，不能只有字段名）。"""
+    parts = []
+    for key, value in updates.items():
+        text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+        text = str(text).strip()
+        if len(text) > limit:
+            text = text[:limit] + "…"
+        parts.append(f"{key}={text}")
+    return "；".join(parts)
 
 
 # ══════════════════════════════════════════════
@@ -29,6 +42,14 @@ class UpdateCharacterArgs(BaseModel):
     status: str = Field(default="", description="角色当前状态，如'炼气五层'")
     emotion: str = Field(default="", description="角色当前情绪，如'愤怒'")
     attributes: dict | None = Field(default=None, description="其他属性更新")
+
+
+class CreateEntityArgs(BaseModel):
+    project_id: str = Field(description="项目ID")
+    entity_type: str = Field(description="实体类型：character/location/item/faction/organization/concept")
+    name: str = Field(description="名称")
+    description: str = Field(default="", description="描述（角色可写身份、性格、能力）")
+    attributes: dict | None = Field(default=None, description="其它结构化属性")
 
 
 @tool(args_schema=UpdateCharacterArgs)
@@ -80,11 +101,71 @@ async def update_character(
             return f"未找到角色 '{character_name}'"
 
         await entity_mgr.update_entity(entity["entity_id"], updates)
-        fields = ", ".join(updates.keys())
-        return f"角色 '{character_name}' 已更新（{fields}）"
+        # 回执必须带上"写进去了什么"：只报字段名会让模型无法向用户复述，
+        # 从而出现"我已更新角色，但请把角色卡再发我一份"这种自相矛盾的回复。
+        written = _describe_updates(updates)
+        return f"角色 '{character_name}' 已更新：{written}"
     except Exception as e:
         logger.error(f"更新角色失败: {e}")
         return f"更新失败: {e}"
+
+
+@tool(args_schema=CreateEntityArgs)
+async def create_entity(
+    project_id: str,
+    entity_type: str,
+    name: str,
+    description: str = "",
+    attributes: dict | None = None,
+) -> str:
+    """新增实体（角色/地点/物品/势力/概念）并注册进实体图谱。
+
+    使用场景：
+    - 用户说"新增一个角色""补一个宗门/地点设定"
+    - 此前项目里没有专门的"新增实体"工具，模型只能用 update_project_config /
+      update_outline 硬写，回执里只有"已更新 characters"，既写不进实体图谱，
+      也无法复述"新角色到底填了什么"
+
+    参数:
+        project_id: 项目ID
+        entity_type: 实体类型（character/location/item/faction/organization/concept）
+        name: 名称
+        description: 描述（角色可写身份、性格、能力）
+        attributes: 其它结构化属性
+    """
+    services = _services()
+    entity_mgr = services.get("entity_manager")
+    if not entity_mgr:
+        return "错误：entity_manager 未注入"
+
+    name = (name or "").strip()
+    if not name:
+        return "错误：实体名称不能为空"
+
+    try:
+        existing = await entity_mgr.find_entity_by_name(project_id, name)
+        if existing:
+            existing_id = existing.get("entity_id") if isinstance(existing, dict) else getattr(existing, "entity_id", "")
+            return (
+                f"实体 '{name}' 已存在（id={existing_id}），未重复创建。"
+                f"要改内容请用 update_character；要先删除请用 delete_entity。"
+            )
+
+        entity_id = await entity_mgr.create_entity(
+            project_id=project_id,
+            entity_type=entity_type,
+            name=name,
+            description=description or None,
+            attributes=attributes or {},
+        )
+        attrs = json.dumps(attributes or {}, ensure_ascii=False)
+        return (
+            f"已新增{entity_type} '{name}'（id={entity_id}）："
+            f"description={description or '（空）'}；attributes={attrs}"
+        )
+    except Exception as e:
+        logger.error(f"新增实体失败: {e}")
+        return f"新增实体失败: {e}"
 
 
 @tool
@@ -117,7 +198,7 @@ async def update_world_setting(
             await setting_mgr.create_or_update_world_setting(
                 project_id, {category: updates}
             )
-        return f"世界观设定已更新（{category}）"
+        return f"世界观设定已更新（{category}）：{_describe_updates({category: updates})}"
     except Exception as e:
         logger.error(f"更新设定失败: {e}")
         return f"更新失败: {e}"
@@ -146,7 +227,7 @@ async def update_project_config(
 
     try:
         await pm.update_project(project_id, config_updates)
-        return f"项目配置已更新：{config_updates}"
+        return f"项目配置已更新：{_describe_updates(config_updates)}"
     except Exception as e:
         logger.error(f"更新配置失败: {e}")
         return f"更新失败: {e}"
@@ -358,6 +439,7 @@ async def delete_entity(
 # ── 注册所有管理工具 ──
 
 _mgmt_tools = [
+    ("create_entity", create_entity, 2),
     ("update_character", update_character, 2),
     ("update_world_setting", update_world_setting, 2),
     ("update_project_config", update_project_config, 2),

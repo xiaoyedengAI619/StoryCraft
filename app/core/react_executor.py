@@ -30,6 +30,8 @@ REACT_SYSTEM_PROMPT = """你是 StoryCraft 的小说创作 AI 助手。
 - 查询类操作（query_*、search_*、get_*、diagnose_*）直接执行
 - 写入类操作（generate_*、save_*、create_*、update_*、review_*、extract_*、analyze_*）在确认后执行
 - 先查询再写入：生成章节前必须查询前文和角色信息
+- **不要向用户索要你自己能查到的内容**：需要角色、大纲、设定、前文时先调用查询工具；
+  写入类工具的回执里已经写明改了哪些字段与改成什么，据实汇报即可
 - 完成后汇总结果给用户
 """
 
