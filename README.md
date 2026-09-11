@@ -180,6 +180,11 @@ DEEPSEEK_MODEL=deepseek-flash
 > `reasoning_effort=high`，思维链会计入输出预算并可能吃光 `max_tokens`，表现为返回空内容。
 > 注意 `enabled` 与工具调用不兼容（带 `tools` 的请求必须回传 `reasoning_content`，否则 400），
 > 因此启动脚本会拒绝该组合。
+>
+> **章纲生成与章节信息抽取默认走 Responses API 的 `json_schema`**（服务端强约束：节奏类型、
+> Strand 等枚举无法越界，也就不会出现"模型把候选值原样抄回"的问题）。若该能力对你的账号未开放，
+> 会自动回退到 `json_object` + 本地校验，不影响使用；也可用 `DEEPSEEK_STRUCTURED_OUTPUT=0`
+> 强制走回退路径。
 
 ### 步骤 3：下载 AI 模型（**首次运行必做**）
 

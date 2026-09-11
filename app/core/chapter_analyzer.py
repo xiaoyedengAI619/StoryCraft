@@ -15,7 +15,12 @@ import re
 from typing import Dict, Any, Optional
 from loguru import logger
 
-from app.llm.llm_client import LLMClient
+from app.llm.llm_client import (
+    LLMClient,
+    StructuredOutputUnavailable,
+    disable_structured_output,
+    structured_output_available,
+)
 from app.pydantic_models.state_models import (
     HookType,
     HookStrength,
@@ -26,6 +31,69 @@ from app.pydantic_models.state_models import (
 
 class ChapterAnalyzer:
     """章节分析器（单次结构化输出）"""
+
+    # 结构化输出 schema。
+    # 只给 strand 加 enum：它是唯一被下游强校验的字段（DataAgent 会做 StrandType(strand)，
+    # 非法取值直接抛错）；其余字段只约束类型，不臆造业务枚举，避免与服务端约束过强耦合。
+    ANALYSIS_JSON_SCHEMA: Dict[str, Any] = {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["hook", "strand", "ending_emotion", "cool_points", "entities", "foreshadowing"],
+        "properties": {
+            "hook": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["type", "strength", "content"],
+                "properties": {
+                    "type": {"type": "string", "description": "钩子类型"},
+                    "strength": {"type": "string", "description": "strong / medium / weak"},
+                    "content": {"type": "string"},
+                    "genre_fit": {"type": "number"},
+                },
+            },
+            "cool_points": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["type", "description", "chapter_position"],
+                    "properties": {
+                        "type": {"type": "string"},
+                        "quality": {"type": "string", "description": "high / medium / low"},
+                        "description": {"type": "string"},
+                        "chapter_position": {"type": "string", "description": "开头/中间/结尾"},
+                    },
+                },
+            },
+            "strand": {"type": "string", "enum": ["quest", "fire", "constellation"]},
+            "ending_emotion": {"type": "string"},
+            "entities": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["type", "name"],
+                    "properties": {
+                        "type": {"type": "string", "description": "character/location/item/organization/concept"},
+                        "name": {"type": "string"},
+                        "description": {"type": "string"},
+                    },
+                },
+            },
+            "foreshadowing": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["content", "target_chapter_offset"],
+                    "properties": {
+                        "content": {"type": "string"},
+                        "target_chapter_offset": {"type": "integer"},
+                    },
+                },
+            },
+        },
+    }
 
     def __init__(self, llm_client: LLMClient):
         self.llm = llm_client
@@ -134,6 +202,29 @@ class ChapterAnalyzer:
                 content=content,  # 章末包含钩子和状态变化，不能静默截掉
                 genre=genre
             )
+
+            # 首选：服务端按 JSON Schema 强约束输出（strand 由 enum 兜住，
+            # 否则非法取值会在 DataAgent 里 StrandType(...) 直接抛错）
+            if structured_output_available() and hasattr(self.llm, "structured_json"):
+                try:
+                    logger.info("开始调用 LLM 分析章节（结构化输出）...")
+                    analysis = await self.llm.structured_json(
+                        instructions=(
+                            "你是小说章节分析师。按给定的 JSON Schema 输出分析结果，只输出该对象。"
+                            "hook 必须给出类型与强度；cool_points/entities/foreshadowing 没有内容时给空数组。"
+                        ),
+                        user_input=prompt,
+                        schema=self.ANALYSIS_JSON_SCHEMA,
+                        schema_name="chapter_analysis",
+                        max_output_tokens=4096,
+                    )
+                    self._validate_analysis(analysis)
+                    logger.info("章节分析完成（结构化输出）")
+                    return analysis
+                except StructuredOutputUnavailable as e:
+                    disable_structured_output(str(e))
+                except Exception as e:
+                    logger.warning(f"结构化分析失败，回退 json_object 路径: {type(e).__name__}: {e}")
 
             # 调用 LLM
             logger.info("开始调用 LLM 分析章节...")

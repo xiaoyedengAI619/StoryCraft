@@ -4,6 +4,7 @@ LLM 客户端
 """
 import os
 import json  # ✅ 移到文件顶部，避免循环内导包
+import asyncio
 from typing import List, Dict, Any, Optional, AsyncGenerator
 from loguru import logger
 import httpx
@@ -74,6 +75,42 @@ def ensure_tools_compatible_with_thinking() -> None:
         )
 
 
+def structured_output_enabled() -> bool:
+    """是否允许使用 Responses API 的 json_schema 强约束输出（默认允许）。
+
+    可用 DEEPSEEK_STRUCTURED_OUTPUT=0 关闭，回退到 /chat/completions 的 json_object + 本地校验。
+    """
+    return os.getenv("DEEPSEEK_STRUCTURED_OUTPUT", "").strip().lower() not in ("0", "false", "no", "off")
+
+
+# 进程内记忆：一旦发现该端点不可用，后续调用直接走 json_object，避免每次都白试一次
+_structured_disabled = False
+
+
+def structured_output_available() -> bool:
+    """是否应该尝试结构化输出（开关打开、且未因端点不可用被禁用）。"""
+    return structured_output_enabled() and not _structured_disabled
+
+
+def disable_structured_output(reason: str = "") -> None:
+    """记住"结构化输出不可用"，后续回退到 json_object 路径。"""
+    global _structured_disabled
+    if not _structured_disabled:
+        logger.warning(f"[LLM] 关闭结构化输出路径，改用 json_object + 本地校验: {reason}")
+    _structured_disabled = True
+
+
+def reset_structured_output_state() -> None:
+    """重置上述记忆（供测试与运行期恢复使用）。"""
+    global _structured_disabled
+    _structured_disabled = False
+
+
+class StructuredOutputUnavailable(RuntimeError):
+    """当前账号/部署不支持 Responses API 的结构化输出，调用方应回退到 json_object 路径。"""
+
+
+
 class LLMClient:
     """LLM 客户端"""
 
@@ -108,17 +145,137 @@ class LLMClient:
 
         DeepSeek 的输入按缓存命中/未命中分别计费（命中价约为未命中的 1/30），
         所以 prompt_cache_hit_tokens 是判断"prompt 排序是否吃到了缓存"的关键指标。
+        兼容两种字段命名：/chat/completions 用 prompt_tokens/completion_tokens，
+        /responses 用 input_tokens/output_tokens（缓存只给 cached_tokens）。
         """
         if not usage:
             return "无 usage 数据"
-        details = usage.get("completion_tokens_details") or {}
+        details = usage.get("completion_tokens_details") or usage.get("output_tokens_details") or {}
+        prompt = usage.get("prompt_tokens", usage.get("input_tokens"))
+        completion = usage.get("completion_tokens", usage.get("output_tokens"))
+        hit = usage.get("prompt_cache_hit_tokens")
+        miss = usage.get("prompt_cache_miss_tokens")
+        if hit is None:
+            hit = (usage.get("input_tokens_details") or {}).get("cached_tokens")
+        if miss is None and hit is not None and prompt is not None:
+            # /responses 只给 cached_tokens，未命中数按输入总量减出来，便于直接对比
+            try:
+                miss = int(prompt) - int(hit)
+            except (TypeError, ValueError):
+                miss = None
         return (
-            f"prompt={usage.get('prompt_tokens')} "
-            f"(缓存命中={usage.get('prompt_cache_hit_tokens')}/未命中={usage.get('prompt_cache_miss_tokens')}) "
-            f"completion={usage.get('completion_tokens')} "
+            f"prompt={prompt} (缓存命中={hit}/未命中={miss}) "
+            f"completion={completion} "
             f"reasoning={details.get('reasoning_tokens') or 0} "
             f"total={usage.get('total_tokens')}"
         )
+
+    @staticmethod
+    def _extract_response_text(data: Dict[str, Any]) -> str:
+        """从 Responses API 响应里取正文（兼容 output_text 与 output[] 两种形态）。"""
+        text = data.get("output_text")
+        if isinstance(text, str) and text.strip():
+            return text.strip()
+        parts: List[str] = []
+        for item in data.get("output") or []:
+            if item.get("type") != "message":
+                continue
+            for chunk in item.get("content") or []:
+                if chunk.get("type") in ("output_text", "text") and chunk.get("text"):
+                    parts.append(str(chunk["text"]))
+        return "".join(parts).strip()
+
+    async def structured_json(
+        self,
+        *,
+        instructions: str,
+        user_input: str,
+        schema: Dict[str, Any],
+        schema_name: str,
+        max_output_tokens: int = 1600,
+        retries: int = 2,
+    ) -> Dict[str, Any]:
+        """用 Responses API 的 json_schema 做**服务端强约束**的结构化输出。
+
+        为什么需要它：/chat/completions 的 response_format 只有 text / json_object
+        （json_schema 实测返回 400 "This response_format type is unavailable now"），
+        而 json_object 只保证"是合法 JSON"，不保证枚举合法、字段齐全——模型会把 prompt
+        里的候选值串原样抄回来（真实故障：pacing_label 连续 3 次返回
+        "quest/fire/constellation"，重试 3 次全废、章纲生成必失败）。改用 json_schema 后
+        enum 之外的取值在机制上无法产生。
+
+        该端点与 /chat/completions 的差异（实测 + 文档）：
+          - 控制思考的是**顶层 `reasoning.effort`**，`thinking` 在此被静默忽略（默认开启思考）
+          - 无状态：不支持 previous_response_id / store，每次都必须带完整指令
+          - 不支持 truncation，输入或输出超限直接 400
+          - 输出被截断时 status=incomplete + incomplete_details.reason=max_output_tokens
+
+        Raises:
+            StructuredOutputUnavailable: 端点或该能力不可用（400/404/405），调用方应回退。
+            httpx.HTTPStatusError: 其它 HTTP 错误（401/402/422 等由调用方分类）。
+        """
+        if not self.api_key:
+            raise ValueError("DeepSeek API Key 未设置")
+
+        payload: Dict[str, Any] = {
+            "model": self.model,
+            "instructions": instructions,
+            "input": user_input,
+            "reasoning": {"effort": "none"},
+            "text": {"format": {"type": "json_schema", "name": schema_name, "schema": schema}},
+            "max_output_tokens": max_output_tokens,
+        }
+
+        for attempt in range(retries + 1):
+            response = await self.http_client.post(
+                f"{self.base_url}/responses",
+                headers={
+                    "Authorization": f"Bearer {self.api_key}",
+                    "Content-Type": "application/json",
+                },
+                json=payload,
+            )
+            if response.status_code in (400, 404, 405):
+                # 端点不存在或该能力未开放：交给调用方回退，而不是让整个生成链路失败
+                raise StructuredOutputUnavailable(
+                    f"Responses API 结构化输出不可用（HTTP {response.status_code}）：{response.text[:200]}"
+                )
+            if response.status_code in (408, 429) or response.status_code >= 500:
+                if attempt < retries:
+                    logger.warning(
+                        f"[LLM] 结构化输出返回 HTTP {response.status_code}，{attempt + 1}/{retries} 次重试"
+                    )
+                    await asyncio.sleep(attempt + 1)
+                    continue
+            response.raise_for_status()
+
+            data = response.json()
+            usage = data.get("usage") or {}
+            status = data.get("status")
+            text = self._extract_response_text(data)
+            if not text:
+                reason = (data.get("incomplete_details") or {}).get("reason")
+                if reason == "max_output_tokens" and attempt == 0:
+                    payload["max_output_tokens"] = int(max_output_tokens * 2)
+                    logger.warning(
+                        f"[LLM] 结构化输出被截断（max_output_tokens={max_output_tokens}），"
+                        f"提高预算后重试: {payload['max_output_tokens']}"
+                    )
+                    continue
+                raise ValueError(
+                    f"结构化输出为空（status={status}, reason={reason}, "
+                    f"usage={self.describe_usage(usage)}）"
+                )
+            try:
+                result = json.loads(text)
+            except json.JSONDecodeError as e:
+                raise ValueError(f"结构化输出不是合法 JSON: {e}") from e
+            if not isinstance(result, dict):
+                raise ValueError("结构化输出不是 JSON 对象")
+            logger.debug(f"[LLM] 结构化输出完成 usage: {self.describe_usage(usage)}")
+            return result
+
+        raise ValueError("结构化输出重试后仍失败")  # pragma: no cover - 循环内必然 return/raise
 
     async def chat(
         self,
@@ -189,6 +346,11 @@ class LLMClient:
                         payload["max_tokens"] = min(max(budget * 2, 4096), 16384)
                         continue
                     raise ValueError("模型输出被截断（finish_reason=length），请提高输出预算或关闭思考模式")
+                if finish_reason == "insufficient_system_resource" and attempt == 0:
+                    # 服务端资源不足导致的抖动，不是内容问题，重试一次是合理的
+                    logger.warning("[LLM] 服务端资源不足（insufficient_system_resource），重试一次")
+                    await asyncio.sleep(1)
+                    continue
                 if finish_reason not in (None, "stop"):
                     raise ValueError(f"模型未正常完成（finish_reason={finish_reason}）")
                 if not content.strip():

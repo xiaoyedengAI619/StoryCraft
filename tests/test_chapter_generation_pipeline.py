@@ -207,6 +207,51 @@ async def test_chapter_analyzer_requests_json_object():
 
 
 @pytest.mark.asyncio
+async def test_chapter_analyzer_uses_schema_constrained_output(monkeypatch):
+    """信息抽取优先走 schema 强约束：strand 非法取值会让 DataAgent 直接抛错。"""
+    monkeypatch.delenv("DEEPSEEK_STRUCTURED_OUTPUT", raising=False)
+    analysis = {
+        "hook": {"type": "悬念钩", "strength": "strong", "content": "有人敲门"},
+        "strand": "quest", "ending_emotion": "期待",
+        "cool_points": [], "entities": [{"type": "character", "name": "林砚"}], "foreshadowing": [],
+    }
+    llm = SimpleNamespace(
+        structured_json=AsyncMock(return_value=analysis),
+        chat=AsyncMock(side_effect=AssertionError("不应回退")),
+    )
+    result = await ChapterAnalyzer(llm).analyze("正文", "玄幻")
+
+    assert result["strand"] == "quest"
+    schema = llm.structured_json.call_args.kwargs["schema"]
+    assert schema["properties"]["strand"]["enum"] == ["quest", "fire", "constellation"]
+    assert llm.structured_json.call_args.kwargs["schema_name"] == "chapter_analysis"
+    llm.chat.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_chapter_analyzer_falls_back_to_json_object(monkeypatch):
+    """结构化输出失败时仍能产出分析结果（自托管用户可能没有该能力）。"""
+    from app.llm.llm_client import StructuredOutputUnavailable, reset_structured_output_state
+
+    monkeypatch.delenv("DEEPSEEK_STRUCTURED_OUTPUT", raising=False)
+    reset_structured_output_state()
+    llm = SimpleNamespace(
+        structured_json=AsyncMock(side_effect=StructuredOutputUnavailable("未开放")),
+        chat=AsyncMock(return_value=json.dumps({
+            "hook": {"type": "悬念钩", "strength": "strong"},
+            "strand": "fire", "ending_emotion": "期待",
+            "cool_points": [], "entities": [], "foreshadowing": [],
+        })),
+    )
+    try:
+        result = await ChapterAnalyzer(llm).analyze("正文")
+        assert result["strand"] == "fire"
+        llm.chat.assert_awaited()
+    finally:
+        reset_structured_output_state()
+
+
+@pytest.mark.asyncio
 async def test_llm_client_reports_finish_reason_for_empty_response():
     class FakeResponse:
         def raise_for_status(self):

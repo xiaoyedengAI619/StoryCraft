@@ -1,5 +1,6 @@
 """通过本地 HTTP 响应复现输出耗尽和流中断，不调用真实模型。"""
 import json
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import httpx
@@ -125,7 +126,9 @@ async def test_stream_never_reports_truncated_or_empty_output_as_success(ending)
 
 
 async def test_analyzer_reads_chapter_ending_and_has_sufficient_budget():
-    llm = AsyncMock()
+    # 用 SimpleNamespace 而不是 AsyncMock()：后者会自动"长出" structured_json 属性，
+    # 让用例意外走到结构化路径，测不到 json_object 这条回退路径。
+    llm = SimpleNamespace(chat=AsyncMock())
     llm.chat.return_value = json.dumps({"hook": {}, "strand": {}, "ending": {}})
     analyzer = ChapterAnalyzer(llm)
     # 只隔离结构校验，验证真正发送给模型的章节边界。
@@ -134,3 +137,95 @@ async def test_analyzer_reads_chapter_ending_and_has_sufficient_budget():
     kwargs = llm.chat.call_args.kwargs
     assert "章末关键事件" in kwargs["messages"][0]["content"]
     assert kwargs["max_tokens"] >= 4096
+
+
+async def test_structured_json_uses_responses_api_contract():
+    """结构化输出必须打到 /responses，并用它自己的字段（thinking 在该端点会被静默忽略）。"""
+    requests = []
+
+    def respond(request):
+        requests.append((request.url.path, json.loads(request.content)))
+        return httpx.Response(200, json={
+            "status": "completed",
+            "output": [{"type": "message", "content": [{"type": "output_text", "text": '{"goal": "守城"}'}]}],
+            "usage": {"input_tokens": 120, "output_tokens": 40, "input_tokens_details": {"cached_tokens": 96}},
+        })
+
+    client = LLMClient(api_key="test", model="deepseek-flash")
+    await client.http_client.aclose()
+    client.http_client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    try:
+        result = await client.structured_json(
+            instructions="你是章纲策划师",
+            user_input="第7章上下文",
+            schema={"type": "object", "properties": {"goal": {"type": "string"}}},
+            schema_name="chapter_outline",
+        )
+    finally:
+        await client.close()
+
+    assert result == {"goal": "守城"}
+    path, body = requests[0]
+    assert path == "/responses"
+    assert body["reasoning"] == {"effort": "none"}     # 该端点靠 reasoning 关思考
+    assert "thinking" not in body                      # thinking 在 /responses 无效
+    assert body["text"]["format"]["type"] == "json_schema"
+    assert body["text"]["format"]["name"] == "chapter_outline"
+    assert body["max_output_tokens"] == 1600
+
+
+async def test_structured_json_reports_unavailable_for_fallback():
+    """/responses 未开放时要给出可回退的信号，而不是把整条生成链路带崩。"""
+    from app.llm.llm_client import StructuredOutputUnavailable
+
+    client = LLMClient(api_key="test", model="deepseek-flash")
+    await client.http_client.aclose()
+    client.http_client = httpx.AsyncClient(transport=httpx.MockTransport(
+        lambda request: httpx.Response(400, json={"error": {"message": "This response_format type is unavailable now"}})
+    ))
+    try:
+        with pytest.raises(StructuredOutputUnavailable):
+            await client.structured_json(instructions="i", user_input="u", schema={}, schema_name="s")
+    finally:
+        await client.close()
+
+
+@pytest.mark.parametrize("payload", [
+    {"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}, "output": []},
+    {"status": "completed", "output": [{"type": "message", "content": [{"type": "output_text", "text": "不是JSON"}]}]},
+])
+async def test_structured_json_rejects_empty_or_invalid_output(payload):
+    client = LLMClient(api_key="test", model="deepseek-flash")
+    await client.http_client.aclose()
+    client.http_client = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(200, json=payload)))
+    try:
+        with pytest.raises(ValueError):
+            await client.structured_json(instructions="i", user_input="u", schema={}, schema_name="s")
+    finally:
+        await client.close()
+
+
+async def test_insufficient_system_resource_is_retried():
+    """服务端资源不足是抖动而非内容问题，重试一次应能拿到正常结果。"""
+    calls = []
+
+    def respond(request):
+        calls.append(1)
+        if len(calls) == 1:
+            return httpx.Response(200, json={
+                "choices": [{"message": {"content": ""}, "finish_reason": "insufficient_system_resource"}],
+                "usage": {},
+            })
+        return httpx.Response(200, json={
+            "choices": [{"message": {"content": "好"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        })
+
+    client = LLMClient(api_key="test", model="deepseek-flash")
+    await client.http_client.aclose()
+    client.http_client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    try:
+        assert await client.chat([{"role": "user", "content": "说一个字"}], max_tokens=8) == "好"
+    finally:
+        await client.close()
+    assert len(calls) == 2

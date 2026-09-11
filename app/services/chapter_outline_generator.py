@@ -16,9 +16,60 @@ from loguru import logger
 
 # 占位内容规则与 writing_context 共用一份，避免两处判断漂移。
 from app.services.writing_context import find_placeholder_fields
+from app.llm.llm_client import (
+    StructuredOutputUnavailable,
+    disable_structured_output,
+    structured_output_available,
+)
 
 # 512K 窗口下可参考最近 15 章
 CHAPTER_OUTLINE_CONTEXT_LIMIT = 15
+
+# ── 服务端强约束输出（Responses API 的 json_schema）──
+# 用 schema 而不是"在 prompt 里写候选值"来约束枚举：prompt 写
+# "pacing_label": "quest/fire/constellation" 时模型会原样抄回来，正是此前章纲必挂的根因。
+# 该能力只在 /responses 提供，且可能对某些账号未开放——不可用时自动回退到
+# json_object + 本地校验，因此这里只作为"更稳的默认路径"而非硬依赖。
+CHAPTER_OUTLINE_JSON_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": [
+        "goal", "conflict", "key_scenes", "pov_character", "locations",
+        "word_budget", "pacing_label", "antagonist_level",
+    ],
+    "properties": {
+        "goal": {"type": "string", "description": "本章目标，20 字内"},
+        "conflict": {"type": "string", "description": "本章核心冲突"},
+        "key_scenes": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "3~5 条关键场景，每条写明具体角色、行动、阻碍与结果",
+        },
+        "pov_character": {"type": "string", "description": "主视角角色（本书人物）"},
+        "locations": {"type": "array", "items": {"type": "string"}, "description": "出现地点"},
+        "foreshadowing_plant": {"type": "string"},
+        "foreshadowing_resolve": {"type": "string"},
+        "word_budget": {"type": "integer", "description": "本章字数预算"},
+        "pacing_label": {"type": "string", "enum": ["quest", "fire", "constellation"]},
+        "time_anchor": {"type": "string"},
+        "time_span": {"type": "string"},
+        "gap_with_prev": {"type": "string"},
+        "countdown_status": {"type": "string"},
+        "antagonist_level": {"type": "string", "enum": ["强", "中", "弱", "无"]},
+    },
+}
+
+# 静态指令（放 instructions，配合上下文缓存的"稳定在前"原则）
+_STRUCTURED_INSTRUCTIONS = (
+    "你是小说章纲策划师。按给定的 JSON Schema 输出本章章纲，只输出该对象。\n"
+    "遵守总纲、设定及当前章节安排，承接前章已经发生的事件，不要重复前章剧情；"
+    "远期剧情只作方向，不得提前兑现。\n"
+    "每个关键场景必须写明具体角色、行动、阻碍与结果，给出 3~5 条；"
+    "信息不足时不要虚构已有事实；没有内容的字段留空字符串。"
+)
+
+# 端点不可用时由 app.llm.llm_client 统一记忆（避免每次生成都白试一次）
+
 
 
 class PreconditionError(Exception):
@@ -152,6 +203,39 @@ key_scenes 给 3~5 条具体场景；不要把示例里的文字、模板串或�
   "countdown_status": "城内存粮剩余三日",
   "antagonist_level": "中"
 }}"""
+
+        dynamic_input = f"""## 上下文信息
+{context_text}
+{brief_text}
+
+## 用户本次要求
+{user_input or '按已有规划推进'}
+
+本章为第{chapter_number}章。pacing_label 取 quest（任务推进）／fire（爆点密集）／constellation（多线并行）之一；
+antagonist_level 取 强／中／弱／无 之一。"""
+
+        # 首选路径：服务端按 JSON Schema 强约束输出。
+        # 枚举由 schema 兜住，prompt 里不需要（也不该）出现候选值示例——那正是此前
+        # "模型抄回 quest/fire/constellation 导致 3 次重试全废"的根因。
+        if structured_output_available() and hasattr(self.llm_client, "structured_json"):
+            try:
+                data = await self.llm_client.structured_json(
+                    instructions=_STRUCTURED_INSTRUCTIONS,
+                    user_input=dynamic_input,
+                    schema=CHAPTER_OUTLINE_JSON_SCHEMA,
+                    schema_name="chapter_outline",
+                    max_output_tokens=1600,
+                )
+                result = validate_chapter_outline(data)
+                logger.info(
+                    f"[Layer3] 第{chapter_number}章章纲生成完成（结构化输出）: pacing={result['pacing_label']}"
+                )
+                return result
+            except StructuredOutputUnavailable as e:
+                disable_structured_output(str(e))
+            except Exception as e:
+                # 单次失败不放弃本路径（下一次仍会优先尝试）；本次回退到带重试的旧路径
+                logger.warning(f"[Layer3] 结构化输出失败，回退 json_object 路径: {type(e).__name__}: {e}")
 
         from app.core.json_parser import parse_json
         messages = [{"role": "system", "content": "你是章纲策划师，只返回JSON，不要加解释文字。"},

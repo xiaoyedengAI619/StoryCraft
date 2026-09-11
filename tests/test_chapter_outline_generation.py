@@ -24,6 +24,79 @@ def no_retry_delay(monkeypatch):
     monkeypatch.setattr("app.services.chapter_outline_generator.asyncio.sleep", AsyncMock())
 
 
+@pytest.fixture(autouse=True)
+def reset_structured_state():
+    """结构化输出路径有"端点不可用"的进程内记忆，逐用例复位，避免互相污染。"""
+    from app.llm.llm_client import reset_structured_output_state
+
+    reset_structured_output_state()
+    yield
+    reset_structured_output_state()
+
+
+@pytest.mark.asyncio
+async def test_outline_prefers_schema_constrained_output():
+    """有结构化输出能力时优先走它：枚举由 schema 兜住，不经 chat 路径。"""
+    llm = SimpleNamespace(
+        structured_json=AsyncMock(return_value=valid_outline()),
+        chat=AsyncMock(side_effect=AssertionError("不应回退到 json_object 路径")),
+    )
+    result = await ChapterOutlineGenerator(llm).generate("p", 2)
+    assert result["pacing_label"] == "quest"
+    assert llm.structured_json.call_args.kwargs["schema_name"] == "chapter_outline"
+    schema = llm.structured_json.call_args.kwargs["schema"]
+    assert schema["properties"]["pacing_label"]["enum"] == ["quest", "fire", "constellation"]
+    assert "quest/fire/constellation" not in llm.structured_json.call_args.kwargs["user_input"]
+
+
+@pytest.mark.asyncio
+async def test_outline_falls_back_when_structured_unavailable():
+    """账号没有 Responses API 时回退到 json_object 路径，并记住不再白试。"""
+    from app.llm import llm_client
+    from app.llm.llm_client import StructuredOutputUnavailable
+    from app.services import chapter_outline_generator as mod
+
+    llm = SimpleNamespace(
+        structured_json=AsyncMock(side_effect=StructuredOutputUnavailable("该能力未开放")),
+        chat=AsyncMock(return_value=json.dumps(valid_outline())),
+    )
+    result = await mod.ChapterOutlineGenerator(llm).generate("p", 2)
+
+    assert result["pacing_label"] == "quest"
+    llm.chat.assert_awaited()
+    assert llm_client.structured_output_available() is False
+    # 第二次调用不应再尝试结构化路径
+    llm.structured_json.reset_mock()
+    await mod.ChapterOutlineGenerator(llm).generate("p", 3)
+    llm.structured_json.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_schema_output_is_still_validated_locally():
+    """即使服务端按 schema 输出，也仍然本地校验一遍（纵深防御，不信任单点）。"""
+    llm = SimpleNamespace(
+        structured_json=AsyncMock(return_value={**valid_outline(), "pacing_label": "quest/fire/constellation"}),
+        chat=AsyncMock(return_value=json.dumps(valid_outline())),
+    )
+    result = await ChapterOutlineGenerator(llm).generate("p", 2)
+
+    assert result["pacing_label"] == "quest"     # 来自回退路径，而不是被污染的结构化结果
+    llm.chat.assert_awaited()
+
+
+@pytest.mark.asyncio
+async def test_structured_output_can_be_disabled(monkeypatch):
+    """DEEPSEEK_STRUCTURED_OUTPUT=0 时完全不走结构化路径。"""
+    monkeypatch.setenv("DEEPSEEK_STRUCTURED_OUTPUT", "0")
+    llm = SimpleNamespace(
+        structured_json=AsyncMock(side_effect=AssertionError("不应调用")),
+        chat=AsyncMock(return_value=json.dumps(valid_outline())),
+    )
+    result = await ChapterOutlineGenerator(llm).generate("p", 2)
+    assert result["pacing_label"] == "quest"
+    llm.structured_json.assert_not_awaited()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("raw", ["", "[]", "{}", '{"goal":"空字段"}', json.dumps({**valid_outline(), "key_scenes": [" ", "场景", "场景"]})])
 async def test_invalid_response_never_returns_fallback(raw):
