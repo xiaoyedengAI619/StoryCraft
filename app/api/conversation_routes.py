@@ -49,6 +49,37 @@ HISTORY_SUMMARY_TRIGGER = 24   # 超过这么多条才开始压缩（避免短�
 HISTORY_SUMMARY_MAX_CHARS = 1200   # 摘要本身的长度上限
 
 
+def _proposal_key(proposal) -> str:
+    """提案的"计划指纹"：按工具+参数序列算，用于识别同一份计划的重复入队。
+
+    仅按 title 去重是不够的：同一份 4 步计划先后入队两次（title 可能略有差别）时，
+    列表里会出现两个 pending 提案，用户各点一次"确认"就会把写操作执行两遍。
+    """
+    import hashlib
+
+    plan = (getattr(proposal, "params", None) or {}).get("plan") or []
+    payload = json.dumps(
+        [{"tool": s.get("tool"), "args": s.get("args")} for s in plan if isinstance(s, dict)],
+        ensure_ascii=False,
+        sort_keys=True,
+        default=str,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12]
+
+
+def _merge_proposals(existing: list, incoming: list) -> list:
+    """把新提案并入会话提案列表：同一计划指纹只保留一份（保留最新的）。"""
+    merged = [p for p in (existing or []) if getattr(p, "status", "") not in ("executed", "cancelled", "failed")]
+    seen = {_proposal_key(p) for p in merged}
+    for proposal in incoming or []:
+        key = _proposal_key(proposal)
+        if key in seen:
+            continue
+        seen.add(key)
+        merged.append(proposal)
+    return merged
+
+
 def _role_of(msg) -> str:
     role = getattr(msg, "role", "user")
     return "assistant" if role == "agent" else role
@@ -410,19 +441,8 @@ async def send_message(
         session.novel_context = response.novel_context or session.novel_context
 
         # 如果有任务提案（计划等待确认），记录
-        # 先清理已执行/已取消的旧提案，避免无限累积
-        session.task_proposals = [
-            p for p in session.task_proposals
-            if getattr(p, 'status', '') not in ('executed', 'cancelled', 'failed')
-        ]
-        for proposal in response.task_proposals:
-            # 避免重复添加相同提案（按 title 去重）
-            exists = any(
-                getattr(p, 'title', '') == getattr(proposal, 'title', '')
-                for p in session.task_proposals
-            )
-            if not exists:
-                session.task_proposals.append(proposal)
+        # 按"计划指纹"去重（不是按 title）：同一份计划被两次入队会让用户确认两遍＝执行两遍
+        session.task_proposals = _merge_proposals(session.task_proposals, response.task_proposals)
 
         if len(session.messages) > session.max_messages:
             session.messages = session.messages[-session.max_messages:]
@@ -583,26 +603,18 @@ async def send_message_stream(
                                 f"{i+1}. {s.get('description', '')}" for i, s in enumerate(pending_plan)
                             )
                             yield f"data: {json.dumps({'type': 'approval', 'data': {'message': approval_msg, 'plan': [{'description': s.get('description'), 'tool': s.get('tool')} for s in pending_plan], 'task_proposals': task_proposals}}, ensure_ascii=False)}\n\n"
-                            # 保存 task_proposals 到 session
+                            # 保存 task_proposals 到 session（按计划指纹去重，避免同一计划被确认两次）
                             from app.pydantic_models.conversation_models import TaskProposal as TP
-                            # 先清理已完成的旧提案
-                            session.task_proposals = [
-                                p for p in session.task_proposals
-                                if getattr(p, 'status', '') not in ('executed', 'cancelled', 'failed')
-                            ]
-                            for tp in task_proposals:
-                                # 去重：避免重复添加相同提案
-                                exists = any(
-                                    getattr(p, 'title', '') == tp.get('title', '')
-                                    for p in session.task_proposals
-                                )
-                                if not exists:
-                                    session.task_proposals.append(TP(
-                                        intent=tp["intent"],
-                                        title=tp["title"],
-                                        description=tp["description"],
-                                        params=tp["params"],
-                                    ))
+
+                            session.task_proposals = _merge_proposals(
+                                session.task_proposals,
+                                [TP(
+                                    intent=tp["intent"],
+                                    title=tp["title"],
+                                    description=tp["description"],
+                                    params=tp["params"],
+                                ) for tp in task_proposals],
+                            )
                             ai_msg = Message(role="agent", content=approval_msg)
                             session.messages.append(ai_msg)
                             _save_session(session)
@@ -786,29 +798,12 @@ async def execute_task(
             except Exception as e:
                 logger.warning(f"[execute_task] 检查 interrupt 失败，回退 resume_with_approval: {e}")
 
-        # 没有挂起的 interrupt，尝试直接恢复图执行
+        # 没有挂起的 interrupt（例如 checkpoint 丢失/会话被重建）：
+        # 这里**不能**再调用 resume —— resume 的语义是"从暂停点继续"，
+        # 没有暂停点会被 LangGraph 当成新输入从入口重跑整图（重新规划 + 再次执行写操作）。
+        # 这条路走"直接执行提案计划"的后备逻辑，由上面的状态校验保证不会重复执行。
         if agent._graph is not None:
-            try:
-                logger.info(f"[execute_task] 直接调用 resume_with_approval 恢复图执行")
-                response = await agent.resume_with_approval(
-                    project_id=session.project_id,
-                    approved=True,
-                    novel_context=session.novel_context,
-                    session_id=session_id,
-                )
-                proposal.status = response.message.metadata.get("execution_status", "failed")
-                proposal.result = {"message": response.message.content}
-                _save_session(session)
-                return {
-                    "success": True,
-                    "data": {
-                        "task_id": task_id,
-                        "status": proposal.status,
-                        "message": response.message.content,
-                    },
-                }
-            except Exception as e2:
-                logger.warning(f"[execute_task] resume_with_approval 也失败，走普通执行: {e2}")
+            logger.info(f"[execute_task] 无 pending interrupt，改用直接执行提案计划（后备路径）")
 
         # 最终回退：普通任务执行
         result = await agent.execute_task(

@@ -629,6 +629,13 @@ async def execute_step_node(state: PlanExecuteState) -> dict:
     step = plan[current]
     logger.info(f"[PlanExecute] 执行 Step {current + 1}/{len(plan)}: {step.get('description', '')}")
 
+    # ── 重放保护 ──
+    # LangGraph 从最后一个 checkpoint 重放时会重新进入本节点；如果该步骤上次已经执行成功
+    # （写操作尤其危险），这里必须跳过，否则会出现"同一步写两遍"。
+    if step.get("status") == "completed":
+        logger.info(f"[PlanExecute] Step {current + 1} 已执行过，跳过重放（防重复写入）")
+        return {"current_step": current + 1, "plan": plan}
+
     executor = get_react_executor()
     if not executor:
         logger.warning("[PlanExecute] ReActExecutor 未初始化，标记步骤为完成")
