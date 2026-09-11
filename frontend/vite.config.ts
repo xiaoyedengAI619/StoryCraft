@@ -65,7 +65,10 @@ export default defineConfig({
       output: {
         manualChunks: {
           'vendor-ui': ['element-plus', '@element-plus/icons-vue'],
-          'vendor-charts': ['echarts'],
+          // 注意：'vendor-charts': ['echarts'] 已移除。
+          // echarts 仅被 4 个未被任何页面引用的图表组件使用，随着这些死组件
+          // 一并清理，echarts / vue-echarts 已从依赖中删除。
+          // 若将来要接入图表，请同时恢复依赖与本分包项。
           'vendor-d3': ['d3'],
           'vendor-markdown': ['marked'],
           'vendor-vue': ['vue', 'vue-router', 'pinia'],
