@@ -23,6 +23,45 @@ from app.db import (
 # 别名，兼容代码中使用 EntityModel 的地方
 EntityModel = Entity
 
+# ── 实体类型白名单与别名归一 ──
+# 全项目都是按精确字符串过滤的（list_entities(entity_type="character")，关系分析、
+# 故事诊断、审查链路也都写死 "character"/"location"/"item"/"faction"）。
+# 如果模型把类型写成"角色""人物""Character"，实体照样落库，但**永远查不到它**：
+# 角色名单里没有、关系分析忽略、审查拿不到人设 —— 静默的数据不一致。
+ENTITY_TYPES = ("character", "location", "item", "faction", "organization", "concept", "event")
+
+_ENTITY_TYPE_ALIASES = {
+    "角色": "character", "人物": "character", "主角": "character", "配角": "character",
+    "角色卡": "character", "person": "character", "characters": "character",
+    "地点": "location", "位置": "location", "场景": "location", "地方": "location",
+    "locations": "location", "place": "location",
+    "物品": "item", "道具": "item", "装备": "item", "宝物": "item", "物件": "item",
+    "items": "item", "object": "item",
+    "势力": "faction", "阵营": "faction", "门派": "faction", "家族": "faction", "宗族": "faction",
+    "组织": "organization", "公司": "organization", "organisation": "organization",
+    "organizations": "organization",
+    "概念": "concept", "设定": "concept", "规则": "concept", "能力": "concept",
+    "体系": "concept", "concepts": "concept",
+    "事件": "event", "剧情": "event", "events": "event",
+}
+
+
+def normalize_entity_type(raw: str) -> "tuple[str, bool]":
+    """把实体类型归一到白名单。
+
+    Returns:
+        (归一后的类型, 是否在白名单内)。未知类型原样返回并置 False，
+        由调用方决定是拒绝（工具层给模型纠正机会）还是告警后继续（兜底路径）。
+    """
+    text = str(raw or "").strip().lower()
+    if not text:
+        return "character", False
+    if text in ENTITY_TYPES:
+        return text, True
+    if text in _ENTITY_TYPE_ALIASES:
+        return _ENTITY_TYPE_ALIASES[text], True
+    return text, False
+
 
 class EntityManager:
     """实体管理器"""
@@ -55,6 +94,16 @@ class EntityManager:
             entity_id: 实体 ID
         """
         try:
+            # 类型归一：把"角色/人物/Character"等写法收敛到白名单，
+            # 否则按类型过滤的代码路径（角色名单、关系、审查）永远看不到这个实体。
+            raw_type = entity_type
+            entity_type, known_type = normalize_entity_type(entity_type)
+            if not known_type:
+                logger.warning(
+                    f"[Entity] 未知实体类型 '{raw_type}'（已按原样保存）："
+                    f"按 {ENTITY_TYPES} 过滤的路径将查不到它，建议改用白名单取值"
+                )
+
             entity_id = f"{entity_type[:4]}_{uuid.uuid4().hex[:8]}"
 
             with self.db.get_session() as session:

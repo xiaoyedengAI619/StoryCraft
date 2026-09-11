@@ -359,6 +359,15 @@ async def make_plan_node(state: PlanExecuteState) -> dict:
 3. 硬约束：展示给用户看的总步数 ≤ 4。内部可多调工具但只展示概要步骤
 4. 参数缺失时 args 写空或默认值
 5. 每个 step: step(序号), tool(第一个调用的工具名), description(用户可理解的简洁描述), args(参数dict), permission_level(1或2)
+
+### 防幻觉定律（必须遵守）
+1. **大纲即法律**：生成正文前必须确认该章已有章纲；没有就先 generate_chapter_outline，不要凭印象写。
+2. **设定即物理**：改动世界观设定只能走 update_world_setting，不得在正文或大纲里自行改写规则。
+3. **新实体必须注册**：用户要求"新增角色/地点/物品/势力/概念"时，必须用 create_entity 注册到实体图谱
+   （类型只能取 character/location/item/faction/organization/concept/event）；
+   **禁止**用 update_project_config 或 update_outline 把新角色"写进文本"充数 ——
+   那样它不会出现在角色名单里，后续检索、关系分析与审查都看不到它。
+   已存在的角色要改内容用 update_character。
 6. needs_approval: 有 Level 2 工具时为 True
 7. 不要让用户看到内部实现细节（如 query_xxx、数据库查询），用自然语言描述
 

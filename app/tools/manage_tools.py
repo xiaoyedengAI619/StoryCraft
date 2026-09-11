@@ -12,6 +12,7 @@ from loguru import logger
 
 from .registry import register_tool
 from .query_tools import _svc
+from app.services.entity_manager import ENTITY_TYPES, normalize_entity_type
 
 
 def _services() -> dict[str, Any]:
@@ -189,6 +190,14 @@ async def create_entity(
     name = (name or "").strip()
     if not name:
         return "错误：实体名称不能为空"
+
+    # 类型必须在白名单内，否则实体照样落库、但按类型过滤的代码路径永远查不到它
+    entity_type, known_type = normalize_entity_type(entity_type)
+    if not known_type:
+        return (
+            f"错误：实体类型 '{entity_type}' 不在支持范围内。"
+            f"请改用其中之一：{', '.join(ENTITY_TYPES)}"
+        )
 
     try:
         existing = await entity_mgr.find_entity_by_name(project_id, name)

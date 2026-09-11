@@ -675,12 +675,30 @@ async def generate_chapter_outline(
 class UpdateOutlineArgs(BaseModel):
     project_id: str = Field(description="项目ID")
     user_request: str = Field(description="用户要求修改的内容，如'把主题改成成长与牺牲'")
+    expected_revision: str = Field(
+        default="",
+        description="可选：读取大纲时返回的指纹。传入后若大纲已被改动则拒绝执行，避免覆盖别处的修改",
+    )
+
+
+def _outline_revision(current: dict) -> str:
+    """大纲内容指纹（前 12 位），用于 read-before-write 校验。"""
+    import hashlib
+    import json as _json
+
+    payload = _json.dumps(
+        {key: current.get(key) for key in sorted(current)},
+        ensure_ascii=False,
+        default=str,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12]
 
 
 @tool(args_schema=UpdateOutlineArgs)
 async def update_outline(
     project_id: str,
     user_request: str,
+    expected_revision: str = "",
 ) -> str:
     """修改已生成的总纲：主题、核心冲突、故事弧线、世界观设定（力量体系、阵营、地理等）。
 
@@ -693,6 +711,8 @@ async def update_outline(
     参数:
         project_id: 项目ID
         user_request: 用户要求修改的内容，工具会用 LLM 读取当前大纲后智能修改
+        expected_updated_at: 可选。读取大纲时返回的版本时间戳；传入后若大纲已被改动则拒绝，
+            避免"基于旧内容生成的改写"覆盖掉别处的修改（read-before-write）
     """
     services = _services()
     db = services.get("db")
@@ -712,6 +732,7 @@ async def update_outline(
             if not outline:
                 return f"项目 {project_id} 还没有总纲，请先生成"
 
+            # read-before-write：整体重写大纲属于高危操作，必须确认改的是"你看到的那一版"
             # 读取当前大纲数据
             current = {
                 "title": outline.title or "",
@@ -719,6 +740,16 @@ async def update_outline(
                 "core_conflict": outline.core_conflict or "",
                 "sections": outline.sections or [],
             }
+
+            # read-before-write：整体重写大纲属高危操作，必须确认改的是"你看到的那一版"。
+            # Outline 表没有 updated_at，用内容指纹更稳（改任何字段指纹都会变）。
+            current_revision = _outline_revision(current)
+            if expected_revision and expected_revision != current_revision:
+                return (
+                    f"错误：大纲已被改动（当前指纹 {current_revision}，"
+                    f"你基于 {expected_revision}）。已取消本次改写，"
+                    f"请先重新读取大纲再修改，避免覆盖别处的改动。"
+                )
 
         # 使用 LLM 智能修改大纲 JSON
         from app.tools.query_tools import _svc as _get_services
@@ -816,7 +847,16 @@ async def update_outline(
             f"{k}={v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)}"[:200]
             for k, v in applied.items()
         )
-        return f"大纲已更新（{', '.join(applied.keys()) or '无字段变更'}）：{written[:800]}"
+        new_revision = _outline_revision({
+            "title": applied.get("title", ""),
+            "theme": applied.get("theme", ""),
+            "core_conflict": applied.get("core_conflict", ""),
+            "sections": applied.get("sections", []),
+        })
+        return (
+            f"大纲已更新（{', '.join(applied.keys()) or '无字段变更'}）：{written[:800]}\n"
+            f"新版本指纹: {new_revision}（下次修改请带上 expected_revision={new_revision}）"
+        )
     except Exception as e:
         logger.error(f"更新大纲失败: {e}")
         return f"更新大纲失败: {e}"
