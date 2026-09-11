@@ -123,6 +123,67 @@ def test_brief_formatter_keeps_world_constraints():
 
 
 @pytest.mark.asyncio
+async def test_quality_agent_prefers_schema_constrained_output(monkeypatch):
+    """质量审查优先走 schema 强约束：六个维度必须齐全，避免半截结果被当成审查完成。"""
+    from app.agents.quality import QualityAgent
+    from app.llm.llm_client import reset_structured_output_state
+
+    monkeypatch.delenv("DEEPSEEK_STRUCTURED_OUTPUT", raising=False)
+    reset_structured_output_state()
+    payload = {
+        "overall_score": 82,
+        "dimensions": {
+            name: {"overall_score": 80, "pass": True, "issues": [], "summary": "ok"}
+            for name in ("high_point", "consistency", "pacing", "ooc", "continuity", "reader_pull")
+        },
+        "key_issues": ["时间线轻微跳跃"],
+        "suggestions": ["补一句过渡"],
+    }
+    llm = SimpleNamespace(
+        structured_json=AsyncMock(return_value=payload),
+        generate=AsyncMock(side_effect=AssertionError("不应回退到 json_object")),
+    )
+    try:
+        result = await QualityAgent(llm).analyze("正文", 3, {})
+    finally:
+        reset_structured_output_state()
+
+    assert result["total_score"] == 82
+    assert "error" not in result
+    schema = llm.structured_json.call_args.kwargs["schema"]
+    assert sorted(schema["properties"]["dimensions"]["required"]) == [
+        "consistency", "continuity", "high_point", "ooc", "pacing", "reader_pull",
+    ]
+    llm.generate.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_genre_agent_prefers_schema_constrained_output(monkeypatch):
+    from app.agents.genre import GenreAgent
+    from app.llm.llm_client import reset_structured_output_state
+
+    monkeypatch.delenv("DEEPSEEK_STRUCTURED_OUTPUT", raising=False)
+    reset_structured_output_state()
+    llm = SimpleNamespace(
+        structured_json=AsyncMock(return_value={
+            "overall_score": 88, "genre_fit": 0.9, "pass": True,
+            "issues": [], "summary": "符合玄幻的爽点节奏",
+        }),
+        generate=AsyncMock(side_effect=AssertionError("不应回退到 json_object")),
+    )
+    try:
+        result = await GenreAgent(llm).analyze(chapter_content="正文", genre="玄幻", chapter_number=3)
+    finally:
+        reset_structured_output_state()
+
+    assert result["genre_score"] == 88
+    assert result["pass"] is True
+    schema = llm.structured_json.call_args.kwargs["schema"]
+    assert schema["properties"]["pass"]["type"] == "boolean"
+    llm.generate.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_quality_prompt_compares_outline():
     from app.agents.quality import QualityAgent
     llm = SimpleNamespace(generate=AsyncMock(return_value='{}'))

@@ -381,6 +381,7 @@ curl -N -X POST "$BASE/projects/$PID/chapters/generate/stream" \
 | 分卷 | `GET/POST /projects/{project_id}/volumes`、`GET/PUT /projects/{project_id}/volumes/{volume_id}/beats` |
 | 对话 | `POST /conversations`、`POST /conversations/{session_id}/chat` |
 | 参考资料 | `POST /projects/{project_id}/references/upload` |
+| 写作辅助 | `POST /ai/continue`（编辑器内 AI 续写，走 FIM 补全，不重建上下文） |
 
 ## 🧪 测试与质量
 

@@ -8,9 +8,28 @@ import re
 from typing import Dict, Any, Optional
 from loguru import logger
 
-from app.llm.llm_client import LLMClient
+from app.llm.llm_client import (
+    LLMClient,
+    StructuredOutputUnavailable,
+    disable_structured_output,
+    structured_output_available,
+)
 from app.knowledge.prompt_loader import PromptLoader
 from app.knowledge.genre_templates import GenreTemplates
+
+# 题材审查的结构化输出 schema（metrics 取值形态不固定，交由 _parse_response 兜底成 {}）
+GENRE_REVIEW_JSON_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["overall_score", "genre_fit", "pass", "issues", "summary"],
+    "properties": {
+        "overall_score": {"type": "number", "description": "0-100 题材符合度总分"},
+        "genre_fit": {"type": "number", "description": "0-1 题材贴合度"},
+        "pass": {"type": "boolean", "description": "是否通过题材审查"},
+        "issues": {"type": "array", "items": {"type": "string"}},
+        "summary": {"type": "string"},
+    },
+}
 
 
 class GenreAgent:
@@ -116,6 +135,26 @@ class GenreAgent:
 请根据题材创作标准，检查本章是否满足 {genre} 的关键要求，按 JSON 格式输出。"""
 
         try:
+            # 首选：服务端按 JSON Schema 强约束输出（pass/summary 等结构必须齐全）
+            if structured_output_available() and hasattr(self.llm_client, "structured_json"):
+                try:
+                    data = await self.llm_client.structured_json(
+                        instructions=system,
+                        user_input=user_prompt,
+                        schema=GENRE_REVIEW_JSON_SCHEMA,
+                        schema_name="chapter_genre_review",
+                        max_output_tokens=2048,
+                    )
+                    parsed = self._parse_response(json.dumps(data, ensure_ascii=False), genre)
+                    if parsed.get("error"):
+                        raise ValueError(parsed["error"])
+                    logger.info("题材审查完成（结构化输出）")
+                    return parsed
+                except StructuredOutputUnavailable as e:
+                    disable_structured_output(str(e))
+                except Exception as e:
+                    logger.warning(f"结构化题材审查失败，回退 json_object 路径: {type(e).__name__}: {e}")
+
             response = await self.llm_client.generate(
                 prompt=user_prompt,
                 system_prompt=system,

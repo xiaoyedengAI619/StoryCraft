@@ -277,6 +277,57 @@ class LLMClient:
 
         raise ValueError("结构化输出重试后仍失败")  # pragma: no cover - 循环内必然 return/raise
 
+    async def fim_completion(
+        self,
+        *,
+        prompt: str,
+        suffix: str = "",
+        max_tokens: int = 400,
+        temperature: float = 0.7,
+    ) -> str:
+        """FIM（Beta）补全：按给定前缀续写，可选给出后文（suffix）做中间填充。
+
+        用途是编辑器里的"按我写的开头继续写"，与整章生成的区别是**不需要大纲/上下文**，
+        直接让模型沿着已有文字往下写。
+
+        端点差异（文档 + 实测）：
+          - 路径在 `/beta/completions`，不在 `/chat/completions`
+          - 返回体是 `choices[0].text`，不是 message.content
+          - 只支持非思考模式，补全上限 4K；该端点不接受 thinking 字段
+        """
+        if not self.api_key:
+            raise ValueError("DeepSeek API Key 未设置")
+        if not prompt.strip():
+            raise ValueError("续写需要非空的上下文（prompt）")
+
+        payload: Dict[str, Any] = {
+            "model": self.model,
+            "prompt": prompt,
+            "max_tokens": max(32, min(int(max_tokens), 4000)),
+            "temperature": temperature,
+        }
+        if suffix.strip():
+            payload["suffix"] = suffix
+
+        response = await self.http_client.post(
+            f"{self.base_url}/beta/completions",
+            headers={
+                "Authorization": f"Bearer {self.api_key}",
+                "Content-Type": "application/json",
+            },
+            json=payload,
+        )
+        response.raise_for_status()
+        data = response.json()
+        choices = data.get("choices") or []
+        if not choices:
+            raise ValueError("续写接口未返回内容")
+        text = (choices[0].get("text") or "").strip()
+        if not text:
+            raise ValueError("续写接口返回空内容")
+        logger.debug(f"[LLM] FIM 续写完成 usage: {self.describe_usage(data.get('usage'))}")
+        return text
+
     async def chat(
         self,
         messages: List[Dict[str, str]],

@@ -58,6 +58,14 @@
             章纲
           </el-button>
           <el-button
+            size="small"
+            :loading="isContinuing"
+            :disabled="!editorContent.trim() || isContinuing || isGenerating"
+            @click="handleContinue"
+          >
+            {{ isContinuing ? '续写中...' : 'AI 续写' }}
+          </el-button>
+          <el-button
             type="primary"
             size="small"
             :loading="isGenerating"
@@ -185,6 +193,7 @@ import { useProjectStore } from '@/stores/project'
 import { useReviewStore } from '@/stores/review'
 import { useEntityStore } from '@/stores/entity'
 import { useGeneration } from '@/composables/useGeneration'
+import { writingAssistApi } from '@/api/writingAssist'
 import { useUndoRedo } from '@/composables/useUndoRedo'
 import { useAnalytics } from '@/composables/useAnalytics'
 import ChapterList from '@/components/writing/ChapterList.vue'
@@ -226,6 +235,7 @@ const agentCalls = ref<ToolCall[]>([])
 const genState = computed(() => getState(projectId.value, currentChapterNum.value))
 const streamText = computed(() => genState.value?.streamingText || '')
 const isGenerating = computed(() => genState.value?.status === 'generating')
+const isContinuing = ref(false)
 
 // 撤销/重做（正文编辑器，去抖：停输入 1 秒后才推栈）
 const undoRedo = useUndoRedo(
@@ -286,6 +296,37 @@ function formatSaveTime(dateLike: string | null): string {
     const d = new Date(dateLike)
     return isNaN(d.getTime()) ? dateLike : d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
   } catch { return dateLike }
+}
+
+/**
+ * AI 续写：把当前正文当作前缀让模型接着写，结果追加到末尾。
+ * 与"AI 生成"的区别：不重建上下文、不覆盖正文，只是把卡住的地方接上，随时可撤销。
+ */
+async function handleContinue() {
+  const prefix = editorContent.value
+  if (!prefix.trim()) {
+    ElMessage.info('先写一段开头，AI 才知道往哪接')
+    return
+  }
+  isContinuing.value = true
+  try {
+    const res = await writingAssistApi.continueWriting({
+      prefix,
+      max_tokens: 500,
+      project_id: projectId.value,
+    })
+    const continuation = res?.data?.continuation?.trim()
+    if (!continuation) {
+      ElMessage.warning('AI 没有返回内容，请再试一次')
+      return
+    }
+    editorContent.value = `${prefix.replace(/\s+$/, '')}\n\n${continuation}`
+    ElMessage.success('已续写，记得检查是否符合你的设定')
+  } catch (e: any) {
+    ElMessage.error('续写失败：' + (e?.message || e))
+  } finally {
+    isContinuing.value = false
+  }
 }
 
 async function init() {

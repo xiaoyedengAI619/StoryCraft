@@ -306,7 +306,7 @@ from app.api import (
     chapter_stream_routes, project_routes, chapter_routes,
     outline_routes, state_routes, entity_routes, review_routes,
     conversation_routes, volume_routes, setting_routes,
-    reference_routes,
+    reference_routes, writing_assist_routes,
 )
 
 # 项目级路由（前缀已内置 /api/v1/projects）
@@ -327,6 +327,9 @@ app.include_router(reference_routes.router, prefix="/api/v1/projects/{project_id
 
 # 对话路由（前缀已内置 /api/v1/conversations，直接使用）
 app.include_router(conversation_routes.router)
+
+# 写作辅助（编辑器内 AI 续写）
+app.include_router(writing_assist_routes.router, prefix="/api/v1/ai")
 
 
 @app.get("/")

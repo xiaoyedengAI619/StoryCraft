@@ -8,8 +8,55 @@ import re
 from typing import Dict, Any, Optional
 from loguru import logger
 
-from app.llm.llm_client import LLMClient
+from app.llm.llm_client import (
+    LLMClient,
+    StructuredOutputUnavailable,
+    disable_structured_output,
+    structured_output_available,
+)
 from app.knowledge.prompt_loader import PromptLoader
+
+# 六维审查的结构化输出 schema。
+# 六个维度都设为必需，避免"只审了两维"的半截结果被当成审查完成；
+# metrics 故意不入 schema（取值形态不固定），由 _parse_response 兜底成 {}。
+_DIMENSION_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["overall_score", "pass", "issues", "summary"],
+    "properties": {
+        "overall_score": {"type": "number"},
+        "pass": {"type": "boolean"},
+        "issues": {"type": "array", "items": {"type": "string"}},
+        "summary": {"type": "string"},
+    },
+}
+
+QUALITY_JSON_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["overall_score", "dimensions", "key_issues", "suggestions"],
+    "properties": {
+        "overall_score": {"type": "number", "description": "0-100 总分"},
+        "dimensions": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": [
+                "high_point", "consistency", "pacing",
+                "ooc", "continuity", "reader_pull",
+            ],
+            "properties": {
+                "high_point": _DIMENSION_SCHEMA,
+                "consistency": _DIMENSION_SCHEMA,
+                "pacing": _DIMENSION_SCHEMA,
+                "ooc": _DIMENSION_SCHEMA,
+                "continuity": _DIMENSION_SCHEMA,
+                "reader_pull": _DIMENSION_SCHEMA,
+            },
+        },
+        "key_issues": {"type": "array", "items": {"type": "string"}},
+        "suggestions": {"type": "array", "items": {"type": "string"}},
+    },
+}
 
 
 class QualityAgent:
@@ -168,6 +215,25 @@ class QualityAgent:
             sections.append(f"### 题材\n{genre}")
 
         user_prompt = "\n\n".join(sections)
+
+        if structured_output_available() and hasattr(self.llm_client, "structured_json"):
+            try:
+                data = await self.llm_client.structured_json(
+                    instructions=system,
+                    user_input=user_prompt,
+                    schema=QUALITY_JSON_SCHEMA,
+                    schema_name="chapter_quality_review",
+                    max_output_tokens=4096,
+                )
+                parsed = self._parse_response(json.dumps(data, ensure_ascii=False), chapter_number)
+                if parsed.get("error"):
+                    raise ValueError(parsed["error"])
+                logger.info("质量审查完成（结构化输出）")
+                return parsed
+            except StructuredOutputUnavailable as e:
+                disable_structured_output(str(e))
+            except Exception as e:
+                logger.warning(f"结构化审查失败，回退 json_object 路径: {type(e).__name__}: {e}")
 
         try:
             response = await self.llm_client.generate(
