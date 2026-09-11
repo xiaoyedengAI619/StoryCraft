@@ -557,9 +557,14 @@ async def generate_detailed_outline(
                 return
 
             # 读取大纲的章节列表
+            # 注意：必须在 session 上下文**内部**取出 sections。
+            # get_session() 退出时会 commit 并关闭会话，使 ORM 实例过期；
+            # 之后再访问 .sections 会触发懒加载并抛
+            # "Instance <Outline> is not bound to a Session; attribute refresh
+            #  operation cannot proceed"，整个细纲生成会以 SSE error 结束。
             with project_manager.db.get_session() as session:
                 db_outline = session.query(DBOutline).filter_by(outline_id=outline_id).first()
-            sections = db_outline.sections if db_outline and db_outline.sections else []
+                sections = db_outline.sections if db_outline and db_outline.sections else []
             chapter_numbers = []
             for s in (sections if isinstance(sections, list) else [sections]):
                 if isinstance(s, dict) and s.get("chapters"):
