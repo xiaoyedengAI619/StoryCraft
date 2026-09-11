@@ -103,3 +103,62 @@ async def test_fim_client_rejects_empty_prefix():
             await client.fim_completion(prompt="   ")
     finally:
         await client.close()
+
+
+def test_context_mode_uses_project_constraints(monkeypatch):
+    """带设定续写必须把总纲/世界设定交给模型，并走 chat 而不是 FIM。"""
+    from app.api import writing_assist_routes as routes
+
+    monkeypatch.setattr(
+        "app.services.writing_context.load_project_constraints",
+        lambda db, project_id: "核心冲突: 墨笑必须在契约限制下保护森林入口。禁止使用普通技能。",
+    )
+    llm = SimpleNamespace(
+        chat=AsyncMock(return_value="墨笑握紧了拳头。"),
+        fim_completion=AsyncMock(side_effect=AssertionError("带设定模式不应走 FIM")),
+    )
+    app = _app(llm)
+    app.state.db = object()
+    with TestClient(app) as client:
+        response = client.post("/api/v1/ai/continue", json={
+            "prefix": "墨笑站在界石前。",
+            "project_id": "p",
+            "use_context": True,
+        })
+
+    assert response.status_code == 200
+    assert response.json()["data"]["continuation"] == "墨笑握紧了拳头。"
+    assert response.json()["data"]["mode"] == "context"
+    prompt = llm.chat.call_args.kwargs["messages"][0]["content"]
+    assert "禁止使用普通技能" in prompt          # 设定进提示词
+    assert "墨笑站在界石前。" in prompt
+    llm.fim_completion.assert_not_awaited()
+
+
+def test_context_mode_requires_project_id():
+    llm = SimpleNamespace(chat=AsyncMock(), fim_completion=AsyncMock())
+    with TestClient(_app(llm)) as client:
+        response = client.post("/api/v1/ai/continue", json={"prefix": "开头", "use_context": True})
+    assert response.status_code == 422
+    llm.chat.assert_not_awaited()
+
+
+def test_context_mode_degrades_when_constraints_unavailable(monkeypatch):
+    """设定读取失败不能让续写不可用：退化为"按上文续写"并照常返回。"""
+    from app.api import writing_assist_routes as routes
+
+    def boom(db, project_id):
+        raise RuntimeError("数据库不可用")
+
+    monkeypatch.setattr("app.services.writing_context.load_project_constraints", boom)
+    llm = SimpleNamespace(chat=AsyncMock(return_value="他抬头看向树冠。"), fim_completion=AsyncMock())
+    app = _app(llm)
+    app.state.db = object()
+    with TestClient(app) as client:
+        response = client.post("/api/v1/ai/continue", json={
+            "prefix": "风停了。", "project_id": "p", "use_context": True,
+        })
+
+    assert response.status_code == 200
+    assert response.json()["data"]["continuation"] == "他抬头看向树冠。"
+    assert "暂无设定" in llm.chat.call_args.kwargs["messages"][0]["content"]

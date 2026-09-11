@@ -57,6 +57,9 @@
           >
             章纲
           </el-button>
+          <el-checkbox v-model="continueUseContext" size="small" class="continue-option">
+            带设定
+          </el-checkbox>
           <el-button
             size="small"
             :loading="isContinuing"
@@ -236,6 +239,8 @@ const genState = computed(() => getState(projectId.value, currentChapterNum.valu
 const streamText = computed(() => genState.value?.streamingText || '')
 const isGenerating = computed(() => genState.value?.status === 'generating')
 const isContinuing = ref(false)
+// 带设定续写：把总纲/世界设定交给模型，避免它编出书里没有的角色与规则
+const continueUseContext = ref(true)
 
 // 撤销/重做（正文编辑器，去抖：停输入 1 秒后才推栈）
 const undoRedo = useUndoRedo(
@@ -314,6 +319,7 @@ async function handleContinue() {
       prefix,
       max_tokens: 500,
       project_id: projectId.value,
+      use_context: continueUseContext.value,
     })
     const continuation = res?.data?.continuation?.trim()
     if (!continuation) {
@@ -321,7 +327,9 @@ async function handleContinue() {
       return
     }
     editorContent.value = `${prefix.replace(/\s+$/, '')}\n\n${continuation}`
-    ElMessage.success('已续写，记得检查是否符合你的设定')
+    ElMessage.success(
+      continueUseContext.value ? '已按设定续写，记得检查是否符合你的构思' : '已续写（未带设定，请重点核对人名与规则）'
+    )
   } catch (e: any) {
     ElMessage.error('续写失败：' + (e?.message || e))
   } finally {
@@ -536,7 +544,9 @@ onMounted(init)
 
 .toolbar-left { display: flex; align-items: center; gap: var(--sc-space-xs); }
 .toolbar-center { display: flex; align-items: center; gap: var(--sc-space-xs); }
-.toolbar-right { display: flex; gap: var(--sc-space-xs); }
+.toolbar-right { display: flex; gap: var(--sc-space-xs); align-items: center; }
+
+.continue-option { margin-right: 2px; }
 
 .save-time {
   font-size: var(--sc-font-size-small);
