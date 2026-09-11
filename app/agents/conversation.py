@@ -24,6 +24,12 @@ class ConversationAgent:
     CONTEXT_WINDOW = 32768  # DeepSeek 32K
     BUDGET = {"system": 0.05, "project": 0.50, "history": 0.30, "response": 0.15}
 
+    # 角色上下文策略：名单全列（便宜），详情只给最相关的若干个。
+    # 原实现是"取 15 个再砍到 60% ≈ 9 个，描述截 40 字"，导致讨论配角时模型只能编。
+    CHARACTER_ROSTER_LIMIT = 60     # 名单最多列这么多
+    CHARACTER_DETAIL_LIMIT = 12     # 详细描述最多这么多
+    CHARACTER_DETAIL_CHARS = 160    # 单人描述上限（原 40 字几乎没有信息量）
+
     # 意图分类 + 权限边界
     INTENT_DEFINITIONS = {
         "discuss": {
@@ -118,11 +124,59 @@ class ConversationAgent:
         return int(self.CONTEXT_WINDOW * self.BUDGET[key])
 
     def _apply_budget(self, text: str, budget_key: str) -> str:
-        """将文本截断到预算内（从尾部保留）"""
+        """将文本截断到预算内。
+
+        以前只保留**尾部**（`text[-(limit*2):]`）：一旦触发，书名/题材/世界观这些
+        放在开头的关键信息会被整段丢掉；而且没有说明"被省略了"，模型会以为信息本来就缺。
+        现在改为头尾都留、中段显式标注省略（对齐"先摘要后截断 + 显式声明"的做法）。
+        """
         limit = self._budget_tokens(budget_key)
         if self._estimate_tokens(text) <= limit:
             return text
-        return "…(截断)\n" + text[-(limit * 2):]
+
+        keep_chars = max(200, limit * 2)
+        head_len = int(keep_chars * 0.6)
+        tail_len = keep_chars - head_len
+        omitted = max(0, len(text) - keep_chars)
+        return (
+            f"{text[:head_len]}\n"
+            f"…【系统为控制长度省略了中段 {omitted} 字（原文完整，需要时可查询具体字段）】\n"
+            f"{text[-tail_len:]}"
+        )
+
+    # ── 角色上下文选择 ──
+
+    def _select_character_context(self, chars: list, focus: str = "") -> "tuple[list[str], list[str]]":
+        """把角色拆成"全部名单 + 最相关者的详情"。
+
+        Args:
+            chars: assemble_context 取回的角色列表
+            focus: 本轮用户消息（用于判断谁跟当前话题相关）
+
+        Returns:
+            (详细描述行列表, 全部角色名列表)
+        """
+        if not chars:
+            return [], []
+
+        roster: list[str] = []
+        for c in chars:
+            name = str(c.get("name") or "").strip()
+            if name:
+                roster.append(name)
+
+        mentioned = [c for c in chars if focus and str(c.get("name") or "") in focus]
+        rest = [c for c in chars if c not in mentioned]
+        selected = (mentioned + rest)[:self.CHARACTER_DETAIL_LIMIT]
+
+        lines: list[str] = []
+        for c in selected:
+            name = str(c.get("name") or "?").strip()
+            role = str(c.get("role") or "").strip()
+            desc = str(c.get("description") or "").strip()[:self.CHARACTER_DETAIL_CHARS]
+            tag = "（当前话题涉及）" if focus and name and name in focus else ""
+            lines.append(f"- {name}（{role or '未标注身份'}）{tag}：{desc or '暂无描述'}")
+        return lines, roster
 
     # ── 意图分类 ──
 
@@ -202,13 +256,17 @@ class ConversationAgent:
                     characters = await self.entity_manager.list_entities(
                         project_id=project_id, entity_type="character"
                     )
+                    # 全量取回（以前只取 15 个），再在组装提示词时决定"谁详细、谁只列名字"。
+                    # 角色名单很便宜（一个名字几个字），丢掉名单才是真损失：
+                    # 讨论配角时模型不知道这个人存在，只能编。
                     context["characters"] = [
                         {
                             "name": c.get("name", ""),
                             "role": (c.get("attributes") or {}).get("role", c.get("role", "")),
-                            "description": (c.get("description", "") or "")[:100],
+                            "description": (c.get("description", "") or ""),
+                            "entity_id": c.get("entity_id", ""),
                         }
-                        for c in (characters or [])[:15]
+                        for c in (characters or [])[:CHARACTER_ROSTER_LIMIT]
                     ]
                 except Exception as e:
                     logger.warning(f"对话Agent加载角色列表失败（非致命）: {e}")
@@ -325,26 +383,30 @@ class ConversationAgent:
         context["project_constraints"] = load_project_constraints(self.db, project_id)
         return context
 
-    def _build_system_prompt(self, novel_context: Dict[str, Any]) -> str:
-        """构建包含小说状态的 system prompt（受 50% 预算约束）"""
+    def _build_system_prompt(self, novel_context: Dict[str, Any], focus: str = "") -> str:
+        """构建包含小说状态的 system prompt（受 50% 预算约束）
+
+        Args:
+            novel_context: 组装好的项目上下文
+            focus: 本轮用户消息，用于挑出"当前话题涉及的角色"给详情
+        """
         project_budget = self._budget_tokens("project")
 
         # 项目摘要
         project_context = f"- 书名：{novel_context.get('title', '未知')}\n"
         project_context += f"- 题材：{novel_context.get('genre', '未知')}\n"
         ws = novel_context.get("world_setting") or "未设定"
-        project_context += f"- 世界观：{str(ws)[:200]}"
+        project_context += f"- 世界观：{str(ws)[:600]}"
 
-        # 角色摘要（预算约 60%）
+        # 角色：**全部列名字**（便宜且避免"不知道这个人存在"），
+        # 详细描述只给最相关的若干个（当前话题提到的人 + 主角前排）
         chars = novel_context.get("characters", [])
-        char_limit = max(3, int(len(chars) * 0.6))  # 最多展示 60% 角色
-        char_lines = []
-        for c in chars[:char_limit]:
-            name = c.get("name", "?")
-            role = c.get("role", "")
-            desc = (c.get("description", "") or "")[:40]
-            char_lines.append(f"- {name}（{role}）：{desc}")
-        character_context = "\n".join(char_lines) if char_lines else "暂无角色"
+        detail_lines, roster_names = self._select_character_context(chars, focus)
+        char_block = ""
+        if roster_names:
+            char_block += "全部角色名单：" + "、".join(roster_names) + "\n"
+        char_block += "\n".join(detail_lines) if detail_lines else "（暂无角色详情）"
+        character_context = char_block or "暂无角色"
 
         # 大纲摘要
         outline_summary = novel_context.get("outline_summary", "")
@@ -403,7 +465,7 @@ class ConversationAgent:
         logger.info(f"意图: {intent.intent} (confidence={intent.confidence})")
 
         # 3. 构建消息列表（控制上下文预算）
-        system_prompt = self._build_system_prompt(novel_context)
+        system_prompt = self._build_system_prompt(novel_context, focus=user_message)
 
         messages = [{"role": "system", "content": system_prompt}]
 

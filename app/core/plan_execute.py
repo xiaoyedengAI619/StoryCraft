@@ -83,6 +83,8 @@ class PlanExecuteState(TypedDict, total=False):
     user_rejection_reason: str
     # 计划未通过校验的说明（给 chat_reply 用；不再往 messages 里写，避免覆盖会话历史）
     plan_rejection_reason: str
+    # 规划失败并降级为默认计划（必须让用户看见，不能当成正常完成）
+    plan_degraded: bool
     # 重写
     rewrite_count: int
     # 结果
@@ -367,11 +369,12 @@ async def make_plan_node(state: PlanExecuteState) -> dict:
     except Exception as e:
         logger.warning(f"[PlanExecute] LLM 计划生成失败，使用默认计划: {e}")
 
-        # 回退计划
+        # 回退计划。注意：以前这里静默返回 plan_valid=True，用户看到的是"执行完成"，
+        # 而真正失败的是**规划**——用户既不知道计划没生成，也不知道后面查的是默认内容。
         plan = [{
             "step": 1,
             "tool": "query_previous_chapters",
-            "description": "查询前文内容",
+            "description": f"（规划失败，降级为默认查询）查询前文内容",
             "args": {"project_id": project_id},
             "status": "pending",
             "permission_level": 1,
@@ -381,6 +384,8 @@ async def make_plan_node(state: PlanExecuteState) -> dict:
             "current_step": 0,
             "plan_valid": True,
             "plan_retry_count": state.get("plan_retry_count", 0),
+            "plan_degraded": True,
+            "plan_rejection_reason": f"计划生成失败（{type(e).__name__}），已降级为默认查询步骤",
         }
 
 
@@ -654,6 +659,13 @@ async def aggregate_response_node(state: PlanExecuteState) -> dict:
 
     # 收集步骤结果
     results_text = ""
+    if state.get("plan_degraded"):
+        # 规划失败必须让用户看见，不能让"默认计划跑完"被当成正常完成
+        results_text += (
+            f"\n⚠️ 本次**计划生成失败**，已降级为默认查询步骤"
+            f"（{state.get('plan_rejection_reason') or '未提供原因'}）。"
+            f"请在汇报里明确说明这一点，并建议用户澄清需求或重试。\n"
+        )
     for s in plan:
         status_icon = {"completed": "✅", "error": "❌", "pending": "⏳"}.get(s.get("status", ""), "")
         results_text += f"\n{status_icon} Step {s.get('step', '?')}: {s.get('description', '')}"
@@ -715,8 +727,22 @@ async def chat_reply_node(state: PlanExecuteState) -> dict:
         ctx_parts.append(f"大纲概要: {fit_text(novel_ctx['outline_summary'], 2000, '大纲')}")
     chars = novel_ctx.get("characters", [])
     if chars:
-        char_names = ", ".join(c.get("name", "") for c in chars[:8])
-        ctx_parts.append(f"角色: {char_names}")
+        # 名单全列（便宜），详情只给本轮话题涉及的角色 + 前排角色。
+        # 原实现只拼前 8 个名字，讨论配角时模型不知道这个人存在，只能编。
+        names = [str(c.get("name") or "").strip() for c in chars if c.get("name")]
+        if names:
+            ctx_parts.append("角色名单（全部）：" + "、".join(names[:60]))
+
+        relevant = [c for c in chars if str(c.get("name") or "") and str(c.get("name")) in user_msg]
+        if not relevant:
+            relevant = chars
+        lines = []
+        for c in relevant[:12]:
+            desc = str(c.get("description") or "").strip()[:160]
+            role = str(c.get("role") or "").strip() or "未标注身份"
+            lines.append(f"- {c.get('name')}（{role}）：{desc or '暂无描述'}")
+        if lines:
+            ctx_parts.append("角色详情：\n" + "\n".join(lines))
     chapters = novel_ctx.get("recent_chapters", [])
     if chapters:
         ch_summary = ", ".join(f"第{ch['number']}章「{ch['title']}」" for ch in chapters[-3:])
@@ -787,7 +813,7 @@ def reset_turn_node(state: PlanExecuteState) -> dict:
     return {
         "plan": [], "current_step": 0, "plan_valid": False, "plan_retry_count": 0,
         "needs_user_approval": False, "user_approved": None, "user_rejection_reason": "",
-        "plan_rejection_reason": "",
+        "plan_rejection_reason": "", "plan_degraded": False,
         "rewrite_count": 0, "final_response": "", "structured_data": {},
     }
 

@@ -3,6 +3,7 @@
 负责生成章节正文，通过 DAG 编排引擎调度子任务
 """
 
+import os
 import uuid
 from typing import Optional, Dict, Any, List
 from datetime import datetime
@@ -284,6 +285,42 @@ class ChapterGenerator:
             logger.warning(f"解析卷归属失败（非致命）: {e}")
             return None
 
+    def _snapshot_previous_content(self, project_id: str, chapter_number: int, previous_text: str) -> None:
+        """把被覆盖前的正文存成一个版本（独立事务，先落盘再覆盖文件）。
+
+        失败只记日志不阻断保存：宁可这次没有快照，也不能让用户的保存整个失败；
+        但会明确报错到日志，便于发现"版本链断了"。
+        """
+        try:
+            with self.db.get_session() as session:
+                chapter = (
+                    session.query(Chapter)
+                    .filter_by(project_id=project_id, chapter_number=chapter_number)
+                    .first()
+                )
+                if chapter is None:
+                    return
+                latest = (
+                    session.query(ChapterVersion)
+                    .filter_by(chapter_id=chapter.chapter_id)
+                    .order_by(ChapterVersion.version_number.desc())
+                    .first()
+                )
+                session.add(ChapterVersion(
+                    version_id=f"ver_{uuid.uuid4().hex[:8]}",
+                    chapter_id=chapter.chapter_id,
+                    project_id=project_id,
+                    chapter_number=chapter_number,
+                    version_number=(latest.version_number + 1) if latest else 1,
+                    content=previous_text,
+                    word_count=len(previous_text),
+                    change_summary="覆盖保存前的自动快照",
+                    created_at=datetime.now(),
+                ))
+            logger.info(f"[upsert_chapter] 已为第 {chapter_number} 章留存覆盖前快照")
+        except Exception as e:
+            logger.error(f"[upsert_chapter] 覆盖前快照失败（保存继续）: {e}")
+
     async def upsert_chapter(
         self,
         project_id: str,
@@ -301,13 +338,29 @@ class ChapterGenerator:
 
         chapter_id = f"chapter_{uuid.uuid4().hex[:8]}"
 
-        # 保存正文到文件
+        # ── 正文落盘顺序与快照 ──
+        # Chapter 表没有 content 列：正文**只存在 .md 文件**里。原实现直接覆盖文件、
+        # 之前不写快照，于是"改一次旧稿永久消失"；写入过程中崩溃还会留下半截章节。
+        # 现在：① 覆盖前把旧正文存成版本（独立事务，先落盘）→ ② 临时文件 + 原子替换 → ③ 更新元数据。
         project_dir = Path(f"./projects/{project_id}/chapters")
         project_dir.mkdir(parents=True, exist_ok=True)
         file_path = project_dir / f"chapter_{chapter_number:04d}.md"
-        with open(file_path, "w", encoding="utf-8") as f:
-            f.write(f"# {title}\n\n")
-            f.write(content)
+        rendered = f"# {title}\n\n{content}"
+
+        previous_text = ""
+        if file_path.exists():
+            try:
+                previous_text = file_path.read_text(encoding="utf-8")
+            except Exception as e:
+                logger.warning(f"[upsert_chapter] 读取旧正文失败（跳过快照）: {e}")
+        content_changed = previous_text.strip() != rendered.strip()
+
+        if previous_text and content_changed:
+            self._snapshot_previous_content(project_id, chapter_number, previous_text)
+
+        tmp_path = file_path.with_name(f"{file_path.name}.tmp")
+        tmp_path.write_text(rendered, encoding="utf-8")
+        os.replace(tmp_path, file_path)
 
         # 查找匹配的卷
         volume_id = await self._resolve_volume_id(project_id, chapter_number)
