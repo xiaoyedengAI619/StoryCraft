@@ -2,72 +2,130 @@
 
 ## 📚 项目简介
 
-StoryCraft 是一个企业级 AI 小说生成系统，采用双 Agent 架构和实体图谱系统，生成高质量、逻辑连贯的长篇小说。
+StoryCraft 是一个**本地自托管**的 AI 长篇小说生成系统：用「实体图谱 + 三层大纲 + 检索增强」约束 LLM，
+让长篇创作保持设定一致、剧情连贯。
 
 ### 核心特性
 
-- **双 Agent 架构**：Context Agent（上下文读取）+ Data Agent（数据提取更新）
-- **实体图谱系统**：防止 AI 幻觉，确保角色、地点、物品的一致性
+- **多 Agent 协作**：上下文代理、数据代理、质量审查、题材审查、关系分析、对话调度、故事诊断七个领域 Agent
+  （`app/agents/` + `app/services/`），由 LangGraph Plan-and-Execute 编排
+- **三层大纲架构**：Layer 1 总纲 → Layer 2 分卷结构 → Layer 3 章纲，逐层细化
+- **实体图谱**：角色/地点/物品/势力统一注册，含别名、关系、状态变更历史与状态锁定
 - **防幻觉三定律**：大纲即法律、设定即物理、新实体必须注册
-- **双数据库架构**：SQLite（结构化数据）+ ChromaDB（向量存储）
-- **9 节写作简报**：完整的上下文包，确保生成质量
-- **Strand Weave 系统**：Quest（60%）+ Fire（20%）+ Constellation（20%）节奏控制
+- **双存储架构**：SQLite（23 张表，结构化）+ ChromaDB（向量检索）
+- **RAG 检索**：本地多语言 embedding + BM25 + CrossEncoder 重排，参考资料库、Prompt 语义索引
+- **三层记忆**：LangGraph State / 会话摘要缓冲 / 语义记忆（ChromaDB）/ 结构化记忆（SQLite）
+- **32 个 Agent 工具**，按 Level 1/2/3 权限分级（L1 查询 = 11、L2 执行 = 19、L3 破坏性 = 2）
+- **流式生成**：章节与大纲均通过 SSE 实时推送
+- **Strand Weave 节奏控制**：Quest / Fire / Constellation 三线配比与断档预警
+
 
 ## 🏗️ 技术栈
 
 ### 后端
-- **语言与框架**：Python 3.14, FastAPI
-- **AI 模型**：DeepSeek API (deepseek-chat)
-- **数据库**：SQLite（结构化数据）+ ChromaDB（向量存储）
-- **ORM**：SQLAlchemy 2.0
-- **生命周期管理**：FastAPI Lifespan
-- **依赖注入**：Depends()
+- **语言与框架**：Python 3.14、FastAPI
+- **AI 模型**：DeepSeek API（`DEEPSEEK_MODEL` 可配，默认 `deepseek-chat`）
+- **本地模型**：`paraphrase-multilingual-MiniLM-L12-v2`（Embedding）、
+  `cross-encoder/ms-marco-MiniLM-L-6-v2`（Rerank）
+- **数据库**：SQLite（结构化，23 张表）+ ChromaDB（向量检索）
+- **ORM / 迁移**：SQLAlchemy 2.0 + Alembic
+- **编排**：LangGraph（Plan-and-Execute）+ ReAct 工具调用
+- **生命周期与注入**：FastAPI Lifespan + `Depends()`
+- **检索**：BM25（jieba 分词）+ 向量 + RRF 融合 + CrossEncoder 重排
 
 ### 前端
-- **框架**：Vue 3 (Composition API)
-- **构建工具**：Vite
-- **UI 库**：Element Plus
-- **状态管理**：Pinia
+- **框架**：Vue 3（Composition API）+ TypeScript
+- **构建**：Vite 5（含 PWA / 代码分包 / 自动导入）
+- **UI / 状态**：Element Plus、Pinia、Vue Router
+- **校验**：`vue-tsc` 类型检查 + Vitest
+
+> 不依赖 Redis 或任何外部中间件；数据全部落在本地文件（SQLite + ChromaDB）。
 
 ## 📁 项目结构
 
 ```
 StoryCraft/
+├── main.py                       # FastAPI 入口（lifespan 初始化所有服务）
 ├── app/
-│   ├── ai_core/              # AI 核心模块
-│   │   ├── llm_client.py     # LLM 客户端（DeepSeek）
-│   │   ├── rag_engine.py     # RAG 检索引擎
-│   │   └── prompt_manager.py # Prompt 管理
-│   ├── db/                   # 数据库层
-│   │   ├── database.py       # 数据库管理器
-│   │   └── models.py         # SQLAlchemy 模型（23 个表）
-│   ├── models/               # Pydantic 模型
-│   │   ├── project.py        # 项目模型
-│   │   ├── outline.py        # 大纲模型
-│   │   └── character.py      # 角色模型
-│   ├── services/             # 业务逻辑层
-│   │   ├── context_agent.py  # 上下文代理
-│   │   ├── data_agent.py     # 数据代理
-│   │   ├── outline_generator.py # 大纲生成器
-│   │   ├── chapter_generator.py # 章节生成器
-│   │   ├── project_manager.py   # 项目管理器
-│   │   ├── entity_manager.py    # 实体管理器
-│   │   └── state_manager.py     # 状态管理器
-│   └── api/                  # API 接口层
-│       ├── main.py           # 主应用（使用 lifespan）
-│       ├── project_routes.py # 项目 API
-│       ├── outline_routes.py # 大纲 API
-│       ├── chapter_routes.py # 章节 API
-│       ├── entity_routes.py  # 实体 API
-│       └── state_routes.py   # 状态 API
-├── frontend/                 # Vue 3 前端
-├── data/
-│   ├── storycraft.db         # SQLite 数据库
-│   └── chroma/               # ChromaDB 向量库
-├── .env                      # 环境变量配置
-├── requirements.txt          # Python 依赖
-├── CLAUDE.md                 # Claude Code 配置
-└── README.md                 # 本文件
+│   ├── api/                      # 11 个路由模块，共 101 个端点
+│   │   ├── project_routes.py     # 项目 / 总纲 / 细纲生成
+│   │   ├── chapter_routes.py     # 章节 CRUD
+│   │   ├── chapter_stream_routes.py  # 章节流式生成（SSE）
+│   │   ├── outline_routes.py     # 大纲 / 细纲读写
+│   │   ├── entity_routes.py      # 实体 / 关系 / 状态锁定
+│   │   ├── state_routes.py       # 伏笔 / Strand / 趋势
+│   │   ├── review_routes.py      # 章节审阅
+│   │   ├── volume_routes.py      # 分卷 / 节拍表 / 时间线
+│   │   ├── setting_routes.py     # 世界观设定
+│   │   ├── reference_routes.py   # 参考资料上传
+│   │   └── conversation_routes.py # 对话 / 任务审批
+│   ├── agents/                   # 领域 Agent
+│   │   ├── conversation.py       # 对话调度（LangGraph 入口）
+│   │   ├── quality.py            # 六维质量审查
+│   │   ├── genre.py              # 题材专项审查
+│   │   ├── relationship.py       # 人物关系分析
+│   │   ├── diagnostics.py        # 故事健康诊断
+│   │   └── base.py
+│   ├── services/                 # 业务逻辑（活跃的 ContextAgent / DataAgent 在这里）
+│   │   ├── context_agent.py      # 上下文代理（生成写作任务书）
+│   │   ├── data_agent.py         # 数据代理（抽取实体 / 更新图谱 / 写 RAG）
+│   │   ├── chapter_generator.py  # 章节生成器
+│   │   ├── overall_outline_generator.py    # Layer 1：总纲
+│   │   ├── volume_structure_generator.py   # Layer 2：分卷
+│   │   ├── chapter_outline_generator.py    # Layer 3：章纲
+│   │   ├── project_manager.py / entity_manager.py / state_manager.py
+│   │   ├── volume_manager.py / setting_manager.py
+│   │   ├── status_tracker.py / word_count_controller.py
+│   │   └── character_manager.py
+│   ├── core/                     # 编排与核心组件
+│   │   ├── plan_execute.py       # LangGraph Plan-and-Execute 图
+│   │   ├── react_executor.py     # ReAct 执行器（工具调用）
+│   │   ├── memory.py             # 三层记忆管理器
+│   │   ├── chapter_analyzer.py   # 章节分析（单次 LLM）
+│   │   ├── conflict_resolver.py  # 多 Agent 冲突裁决（P0–P3）
+│   │   ├── chapter_linter.py     # 章节 Lint
+│   │   └── json_parser.py / project_definition.py
+│   ├── rag/                      # 检索
+│   │   ├── engine.py             # RAG 核心（ChromaDB）
+│   │   ├── embeddings.py         # 共享 embedding provider（含 token 切分）
+│   │   ├── hybrid_retriever.py   # BM25 + 向量 + RRF + CrossEncoder 重排
+│   │   ├── prompt_indexer.py / prompt_retriever.py
+│   │   └── reference_indexer.py / reference_retriever.py
+│   ├── tools/                    # 32 个 Agent 工具
+│   │   ├── registry.py           # 注册表 + Level 权限
+│   │   ├── query_tools.py        # Level 1 查询（11 个）
+│   │   ├── execute_tools.py      # Level 2 执行（14 个）
+│   │   └── manage_tools.py       # Level 2 管理（7 个）
+│   ├── knowledge/                # 知识库与 Prompt 模板
+│   │   ├── prompt_manager.py / prompt_loader.py
+│   │   ├── genre_templates.py
+│   │   └── community_detection.py  # Louvain 社区检测（纯 Python）
+│   ├── llm/                      # LLM 客户端
+│   │   ├── llm_client.py         # httpx 客户端（给 Agent 用）
+│   │   └── client.py             # LangChain 适配器（给 LangGraph 用）
+│   ├── pydantic_models/          # 请求/响应与领域模型
+│   │   ├── project.py / outline.py / character.py
+│   │   ├── state_models.py       # Hook / CoolPoint / Strand / 伏笔 / 时间线
+│   │   └── conversation_models.py
+│   ├── db/                       # 数据层
+│   │   ├── database.py           # 会话管理 + alembic 迁移
+│   │   └── models.py             # 23 张表的 SQLAlchemy 模型
+│   └── config/                   # 配置与 schemas
+├── frontend/                     # Vue 3 + Vite + TypeScript + Element Plus
+│   └── src/
+│       ├── api/                  # axios 封装
+│       ├── views/                # 页面
+│       ├── components/           # 组件
+│       ├── stores/               # Pinia
+│       └── composables/          # SSE / 生成 / 撤销重做 / 主题
+├── alembic/                      # 数据库迁移
+├── prompt/                       # Prompt 资产（169 个 .md）
+├── scripts/                      # 启动 / 停服 / 模型下载
+├── tools/api-contract/           # 自研：前后端接口对账工具
+├── tests/                        # pytest（25 个用例）
+└── data/                         # 运行时数据（SQLite / ChromaDB，已 gitignore）
+    ├── storycraft.db
+    └── chroma/
 ```
 
 ## 🚀 快速开始
@@ -190,380 +248,171 @@ cd frontend && npx vue-tsc --noEmit
 
 ## 📊 数据库结构
 
-### SQLite 表（23 个）
+### SQLite 表（23 张，定义于 `app/db/models.py`）
 
-- **projects** - 项目基本信息
-- **outlines** - 大纲
-- **chapters** - 章节
-- **scenes** - 场景
-- **entities** - 实体（角色、地点、物品）
-- **entity_aliases** - 实体别名
-- **relationships** - 实体关系
-- **state_changes** - 状态变化记录
-- **foreshadowing** - 伏笔
-- **plot_threads** - 情节线
-- **writing_briefs** - 写作简报
-- **generation_logs** - 生成日志
-- **rag_documents** - RAG 文档索引
-- **rag_chunks** - RAG 文档分块
+| 领域 | 表 |
+|---|---|
+| 项目 | `projects`、`project_states` |
+| 大纲 | `outlines`、`detailed_outlines`、`volumes`、`beat_sheets` |
+| 章节 | `chapters`、`chapter_versions`、`scenes` |
+| 实体图谱 | `entities`、`aliases`、`relationships`、`relationship_events`、`appearances`、`state_changes` |
+| 设定 | `world_settings`、`world_rules` |
+| 追踪 | `foreshadowing`、`review_metrics` |
+| 对话 | `conversation_sessions`、`conversation_messages` |
+| 偏好与反馈 | `user_preferences`、`user_feedback_logs` |
 
 ### ChromaDB 集合
 
-- 项目级向量存储
-- 支持语义搜索
-- 自动同步更新
+集合按用途命名（不是编号），磁盘上实际使用：
+
+| 集合 | 内容 |
+|---|---|
+| `project_{id}_content` / `project_{id}` | 章节摘要（`chapter_{n}_summary`）+ 正文分块（`chapter_{n}_chunk_{i}`） |
+| `project_{id}_characters` | 角色卡向量 |
+| `project_{id}_config` | 项目配置文本 |
+| `writing_patterns` | Prompt 语义索引（来自 `prompt/**/*.md`） |
+| `user_references` | 参考资料分块 |
+
+> 历史文档里写的「5 个 Collection A–E」只存在于 `app/core/memory.py` 的文档字符串中，
+> 仓库里并不存在名为 A–E 的集合；现在的集合命名如上表。
 
 ## 🎯 核心架构
 
-### 双 Agent 系统
+### 多 Agent 系统
 
-**Context Agent（上下文代理）**
-- 读取项目状态和历史
-- 生成 9 节写作简报
-- 提供完整上下文包
+| Agent | 职责 | 位置 |
+|---|---|---|
+| ContextAgent | 读取上下文，组装写作任务书（含长期记忆板块） | `app/services/context_agent.py` |
+| DataAgent | 抽取实体/伏笔/Strand，更新图谱与 RAG 索引 | `app/services/data_agent.py` |
+| ConversationAgent | 多轮创作对话 + LangGraph Plan-and-Execute 调度 | `app/agents/conversation.py` |
+| QualityAgent | 六维质量审查（单次 LLM 调用） | `app/agents/quality.py` |
+| GenreAgent | 题材专项审查 | `app/agents/genre.py` |
+| RelationshipAgent | 人物关系与情感分析 | `app/agents/relationship.py` |
+| StoryDiagnosticsAgent | 故事健康诊断（人物消失/伏笔悬空/子剧情不均） | `app/agents/diagnostics.py` |
 
-**Data Agent（数据代理）**
-- 提取生成内容中的结构化信息
-- 更新实体图谱
-- 维护 RAG 索引
+编排层：`app/core/plan_execute.py`（LangGraph 图：意图分类 → 计划 → 校验 → 审批 → 执行 → 汇总）
++ `app/core/react_executor.py`（工具调用），共 **32 个工具**按 Level 1/2/3 分级。
 
 ### 防幻觉机制
 
-1. **大纲即法律** - 严格遵循大纲，不偏离主线
-2. **设定即物理** - 世界观设定不可违背
-3. **新实体必须注册** - 所有新角色/地点/物品必须先注册到实体图谱
+1. **大纲即法律** — 严格遵循大纲，不偏离主线
+2. **设定即物理** — 世界观设定（`world_rules`，含 immutable/strong/soft 优先级）不可违背
+3. **新实体必须注册** — 新角色/地点/物品须先注册进实体图谱
 
-### 9 节写作简报
+### 写作任务书板块
 
-1. 基本信息（项目、章节、目标）
-2. 大纲上下文（当前章节在整体中的位置）
-3. 实体信息（相关角色、地点、物品）
-4. 关系网络（角色关系图）
-5. 状态快照（当前世界状态）
-6. 伏笔提醒（需要埋下或回收的伏笔）
-7. 情节线索（Quest/Fire/Constellation）
-8. 前文摘要（最近章节内容）
-9. 写作约束（风格、禁忌、注意事项）
+由 `ContextAgent._assemble_task_brief` 组装，包含：
 
-## 🔧 开发状态
+1. 本章核心任务（goal / obstacle / cost / conflict / 必须完成与禁止项）
+2. 接住上章（上一章摘要尾部 + 开场建议）
+3. 出场角色（含当前状态）
+4. 角色状态冲突预警
+5. 场景与力量约束（可用/禁用能力）
+6. 世界设定硬约束
+7. 时间约束（时间锚点、跨度、倒计时）
+8. 风格指导
+9. 连续性与伏笔（必须处理 / 可选）
+10. 追读力策略（钩子类型与强度、微回报）
+11. 节奏控制（Strand 建议与预警）
+12. 热点实体、分卷约束（节拍表 + 时间线）、题材指导
+13. **长期记忆**（语义检索到的历史片段）
 
-### 已完成 ✅
-- 双数据库架构（SQLite + ChromaDB）
-- 14 个数据库表设计
-- 双 Agent 架构实现
-- DeepSeek API 集成
-- FastAPI Lifespan 生命周期管理
-- 依赖注入系统
-- Python 3.14 兼容性
 
-### 进行中 🔄
-- 大纲生成功能测试
-- 章节生成流程
-- 前端界面开发
+## 🔌 API 使用
 
-### 待开发 📋
-- 实体图谱可视化
-- 批量生成功能
-- 导出功能（Markdown/EPUB）
-- 用户认证系统
+后端入口是仓库根目录的 `main:app`，所有业务端点挂在 `/api/v1` 下，共 **101 个端点**。
+完整交互式文档见启动后的 http://localhost:8000/docs
 
-## 📝 配置说明
-
-环境变量配置（`.env`）：
-
-| 配置项 | 说明 | 默认值 |
-|--------|------|--------|
-| `DEEPSEEK_API_KEY` | DeepSeek API Key | 必填 |
-| `DEEPSEEK_BASE_URL` | API Base URL | `https://api.deepseek.com/v1` |
-| `DEEPSEEK_MODEL` | 模型名称 | `deepseek-chat` |
-| `EMBEDDING_MODEL` | Embedding 模型 | `paraphrase-multilingual-MiniLM-L12-v2` |
-| `CHROMA_PATH` | ChromaDB 路径 | `./data/chroma` |
-| `DEFAULT_MAX_TOKENS` | 最大 Token 数 | `2000` |
-| `DEFAULT_TEMPERATURE` | 温度参数 | `0.7` |
-
-## 🐛 常见问题
-
-### Python 3.14 UTF-8 问题
-
-如果遇到 `UnicodeDecodeError`，运行：
+### 创作主流程（按顺序调用）
 
 ```bash
-rebuild_venv_simple.bat
-```
+BASE=http://localhost:8000/api/v1
+PID=<project_id>          # 先 POST /projects 创建并取得
 
-### 端口占用
-
-如果 8000 端口被占用：
-
-```bash
-# 查找进程
-netstat -ano | findstr :8000
-
-# 停止进程
-taskkill /F /PID <进程ID>
-```
-
-## 📖 相关文档
-
-- [CLAUDE.md](CLAUDE.md) - Claude Code 项目配置
-- [API 文档](http://localhost:8000/docs) - FastAPI 自动生成的 API 文档
-
-## 许可证
-
-MIT License
-```
-
-后端 API 将在 `http://localhost:8000` 启动。
-
-访问 API 文档：`http://localhost:8000/docs`
-
-#### 5. 启动前端服务
-
-```bash
-cd frontend
-npm run dev
-```
-
-前端将在 `http://localhost:5173` 启动。
-
-#### 6. 构建生产版本
-
-```bash
-cd frontend
-npm run build
-```
-
-## API 使用
-
-### 流式生成
-
-```bash
-curl -X POST "http://localhost:8000/api/v1/generate/stream" \
+# 1) 生成总纲（SSE 流式；同时会尝试生成分卷结构）
+curl -N -X POST "$BASE/projects/$PID/outline/generate" \
   -H "Content-Type: application/json" \
-  -d '{
-    "novel_id": "novel_001",
-    "chapter_id": "chapter_001",
-    "user_instruction": "描写主角第一次进入修仙宗门",
-    "current_context": "林枫站在山门前...",
-    "max_tokens": 1500,
-    "temperature": 0.8
-  }'
+  -d '{"num_chapters": 50}'
+
+# 2) 生成细纲（需先有总纲；接口要求 outline_id 属于该项目）
+curl -N -X POST "$BASE/projects/$PID/detailed-outline/generate" \
+  -H "Content-Type: application/json" \
+  -d '{"outline_id": "<outline_id>"}'
+
+# 3) 生成章纲
+curl -N -X POST "$BASE/projects/$PID/chapters/1/outline/generate" \
+  -H "Content-Type: application/json" \
+  -d '{}'
+
+# 4) 生成章节正文（SSE 流式：brief → progress → content → post_processing → result → done）
+curl -N -X POST "$BASE/projects/$PID/chapters/generate/stream" \
+  -H "Content-Type: application/json" \
+  -d '{"project_id": "'"$PID"'", "chapter_number": 1, "genre": "玄幻",
+       "user_instruction": "第一章要有爽点"}'
 ```
 
-### 非流式生成
+### 其它常用端点
+
+| 用途 | 端点 |
+|---|---|
+| 项目 CRUD | `GET/POST /projects`、`GET/PUT/DELETE /projects/{project_id}` |
+| 大纲读写 | `GET/PUT /projects/{project_id}/outline` |
+| 细纲读写 | `GET/PUT /projects/{project_id}/detailed-outline` |
+| 章节 CRUD | `GET/POST /projects/{project_id}/chapters`、`GET/PUT/DELETE /projects/{project_id}/chapters/{chapter_number}` |
+| 实体图谱 | `GET/POST /projects/{project_id}/entities`、`GET /projects/{project_id}/entities/status-board` |
+| 关系图 | `GET /projects/{project_id}/graph`、`GET /projects/{project_id}/graph/subplots` |
+| 状态锁定 | `POST /projects/{project_id}/entities/{entity_id}/status/{status_id}/lock` |
+| 伏笔 / Strand | `GET /projects/{project_id}/foreshadowing`、`/strands`、`/trends` |
+| 故事诊断 | `GET/POST /projects/{project_id}/diagnostics` |
+| 分卷 | `GET/POST /projects/{project_id}/volumes`、`GET/PUT /projects/{project_id}/volumes/{volume_id}/beats` |
+| 对话 | `POST /conversations`、`POST /conversations/{session_id}/chat` |
+| 参考资料 | `POST /projects/{project_id}/references/upload` |
+
+## 🧪 测试与质量
 
 ```bash
-curl -X POST "http://localhost:8000/api/v1/generate" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "novel_id": "novel_001",
-    "chapter_id": "chapter_001",
-    "user_instruction": "描写主角第一次进入修仙宗门",
-    "current_context": "林枫站在山门前...",
-    "max_tokens": 1500,
-    "temperature": 0.8
-  }'
+# 后端单元测试（25 个用例）
+.venv\Scripts\python.exe -m pytest -q
+
+# 前端类型检查
+cd frontend && npm run typecheck
+
+# 前端构建（含 PWA 产物）
+cd frontend && npm run build
 ```
 
-## 核心模块说明
+### 自研工具：前后端接口对账
 
-### 1. AIOrchestrator (核心编排器)
+`tools/api-contract/` 下有两个脚本，用于在重构后快速发现前后端契约漂移：
 
-负责协调整个生成流程：
+```bash
+# 1) 从 FastAPI 应用导出权威契约（app.openapi()，而非静态解析路由）
+node tools/api-contract/extract-backend.mjs --repo . --out openapi.json
 
-```python
-from app.ai_core import AIOrchestrator, GenerateRequest
-
-orchestrator = AIOrchestrator(
-    deepseek_api_key="your_key",
-    deepseek_base_url="https://api.deepseek.com/v1",
-    model_name="deepseek-chat"
-)
-
-request = GenerateRequest(
-    novel_id="novel_001",
-    chapter_id="chapter_001",
-    user_instruction="描写战斗场景"
-)
-
-# 流式生成
-async for chunk in orchestrator.generate_novel_content(request):
-    print(chunk, end="")
+# 2) 扫描前端 axios / EventSource / fetch 调用并与契约对账
+node tools/api-contract/diff.mjs --repo . --backend openapi.json
 ```
 
-### 2. RAGEngine (检索引擎)
-
-管理世界观设定和历史剧情：
-
-```python
-# 添加世界观设定
-await orchestrator.rag_engine.add_lore(
-    novel_id="novel_001",
-    lore_id="lore_001",
-    content="青云宗是修仙界三大宗门之一..."
-)
-
-# 添加历史剧情
-await orchestrator.rag_engine.add_history(
-    novel_id="novel_001",
-    chapter_id="chapter_001",
-    paragraph_id="para_001",
-    content="林枫通过了入门测试..."
-)
-
-# 检索相关知识
-rag_context = await orchestrator.rag_engine.retrieve_knowledge(
-    query="林枫在青云宗的修炼",
-    novel_id="novel_001"
-)
-```
-
-### 3. MemoryManager (记忆管理)
-
-维护短期对话历史：
-
-```python
-# 获取最近的对话上下文
-memory = await orchestrator.memory_manager.get_recent_context(
-    novel_id="novel_001",
-    chapter_id="chapter_001"
-)
-
-# 添加消息
-await orchestrator.memory_manager.add_message(
-    novel_id="novel_001",
-    chapter_id="chapter_001",
-    role="user",
-    content="描写战斗场景"
-)
-```
-
-### 4. PromptManager (Prompt 管理)
-
-组装最终的 Prompt：
-
-```python
-messages = orchestrator.prompt_manager.build_final_prompt(
-    instruction="描写战斗场景",
-    rag_context=rag_context,
-    short_memory=memory,
-    current_context="当前正文..."
-)
-```
-
-## 配置说明
-
-所有配置项都可以通过环境变量设置：
-
-| 配置项 | 说明 | 默认值 |
-|--------|------|--------|
-| `DEEPSEEK_API_KEY` | DeepSeek API Key | 必填 |
-| `DEEPSEEK_BASE_URL` | API Base URL | `https://api.deepseek.com/v1` |
-| `DEEPSEEK_MODEL` | 模型名称 | `deepseek-chat` |
-| `REDIS_URL` | Redis 连接 URL | `redis://localhost:6379` |
-| `CHROMA_PATH` | ChromaDB 数据路径 | `./data/chroma` |
-| `DEFAULT_MAX_TOKENS` | 默认最大 Token 数 | `2000` |
-| `DEFAULT_TEMPERATURE` | 默认温度参数 | `0.7` |
-
-## 📖 详细文档
-
-- [面试指南](INTERVIEW_GUIDE.md) - 包含所有面试高频考点
-- [前端文档](frontend/README.md) - Vue 3 前端详细说明
-
-## 🎯 核心特性
-
-### 1. 分层架构设计
-
-```
-API 层 → 服务层 → AI 核心层 → 数据层
-```
-
-- **API 层**：FastAPI 路由，处理 HTTP 请求
-- **服务层**：业务逻辑封装，可复用的服务
-- **AI 核心层**：LLM 调用、RAG 检索、记忆管理
-- **数据层**：ChromaDB、Redis、JSON 配置
-
-### 2. RAG 检索策略
-
-- **分层检索**：不同阶段检索不同粒度的内容
-- **人物检索**：保证人物性格一致性
-- **关系检索**：保证人物互动合理性
-- **上下文检索**：保证前后文连贯性
-
-### 3. 提示词模板系统
-
-- 支持多题材模板（玄幻、言情、科幻等）
-- 动态变量替换
-- 用户自定义模板
-- 热更新支持
-
-### 4. 完整的创作流程
-
-```
-题材选择 → 人物创建 → 大纲生成 → 细纲生成 → 章纲生成 → 正文生成
-```
-
-每个阶段都有对应的 AI 辅助和 RAG 检索支持。
+它曾实际抓出一个前端调用但后端不存在的端点，以及一个被路由注册顺序遮蔽的 404 端点。
 
 ## 🎓 面试准备
 
-### 项目亮点
+更完整的说明见 [docs/INTERVIEW_GUIDE.md](docs/INTERVIEW_GUIDE.md)。
 
-1. **完整的全栈项目**：前后端分离，技术栈现代化
-2. **RAG 技术应用**：实际解决 LLM 的知识局限问题
-3. **分层架构设计**：清晰的代码组织，易于维护
-4. **提示词工程**：模板化管理，支持多题材
-5. **流式响应优化**：提升用户体验
+### 可讲的技术点
 
-### 技术考点
+- **多 Agent 编排**：LangGraph Plan-and-Execute（意图分类 → 计划 → 校验 → 人工审批 → 执行 → 汇总）
+  + ReAct 工具调用，32 个工具按 Level 1/2/3 分级授权
+- **检索链路**：本地多语言 embedding + BM25 + RRF 加权融合 + CrossEncoder 重排
+- **向量一致性**：统一 embedding provider 与归一化，避免同一集合内多套向量空间导致检索失效
+- **分块策略**：按 token 窗口（而非字符数）切分，避免超出模型窗口导致内容"索引不到"
+- **长文本一致性**：实体图谱 + 状态锁定 + 伏笔追踪 + 三层大纲约束
+- **工程实践**：alembic 迁移、FastAPI lifespan 依赖注入、SSE 流式、PWA 前端
 
-- **后端**：FastAPI、Pydantic、异步编程、RAG、向量数据库
-- **前端**：Vue 3、Composition API、Pinia、Vue Router
-- **架构**：分层设计、依赖注入、设计模式
-- **AI**：LLM 调用、提示词工程、RAG 检索
-
-详见 [INTERVIEW_GUIDE.md](INTERVIEW_GUIDE.md)
-
-## 开发计划
-
-### 已完成
-- ✅ 后端核心架构
-- ✅ 数据模型设计
-- ✅ 混合检索系统（BM25 + Vector + Rerank）
-- ✅ 自适应权重调整
-- ✅ 人物管理服务（完整 CRUD + 语义搜索）
-- ✅ 项目管理服务
-- ✅ 提示词模板系统（支持多题材）
-- ✅ RAG 检索引擎
-- ✅ Vue 3 前端框架
-- ✅ 项目管理页面（ProjectList, CreateProject, ProjectDetail）
-- ✅ 人物管理页面（CharacterManage - 完整功能）
-- ✅ 大纲生成页面（OutlineGenerate - AI 生成）
-- ✅ 内容创作页面（ContentWrite - 流式生成 + RAG）
-- ✅ 服务层完整集成
-- ✅ Redis 客户端连接和缓存
-- ✅ ChromaDB 向量存储集成
-- ✅ API 路由完整注册
-- ✅ 模型下载脚本和文档
-- ✅ 启动脚本（start.sh / start.bat）
-
-### 待完善
-- 🔄 大纲生成 AI 实现（当前为占位符）
-- 🔄 细纲和章纲生成
-- 🔄 章节内容持久化
-- 🔄 RAG 上下文实时获取
-
-### 未来计划
-- [ ] 人物关系图谱可视化
-- [ ] 项目导出功能（Markdown/EPUB）
-- [ ] 用户认证和权限
-- [ ] 多人协作功能
-- [ ] 版本控制和历史记录
-
-## 许可证
+## 📄 许可证
 
 MIT License
 
-## 联系方式
+## 📮 反馈
 
-如有问题或建议，请提交 Issue。
+问题或建议请提交 Issue。
