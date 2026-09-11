@@ -27,17 +27,14 @@
 首次运行与离线部署
 ------------------
 模型目录约 1.4GB（单个 safetensors 达 448MB），**不可能随仓库分发**（超 GitHub
-单文件 100MB 硬限）。因此本模块提供可配置的加载策略：
+单文件 100MB 硬限）。加载策略统一由 `app/hf_offline.py` 决定（离线标志必须在导入
+huggingface_hub **之前**设置，本模块被导入时已经太晚），本模块只负责按策略加载：
 
-  1. 先用 `MODEL_CACHE_DIR`（默认 `./models`）做本地离线加载 —— 快且不联网；
-  2. 本地不存在且 `ALLOW_MODEL_DOWNLOAD` 为真（默认）时，联网下载到该目录 ——
-     全新 clone 的用户无需手动准备模型；
+  1. 先按 `MODEL_CACHE_DIR`（默认 `./models`）做本地离线加载 —— 快且不联网；
+  2. 策略允许联网且本地不存在时，下载到该目录 —— 全新 clone 的用户无需手动准备；
   3. 两者都失败时抛出带修复指引的异常。
 
-可用环境变量覆盖：
-  MODEL_CACHE_DIR        模型缓存目录（默认 ./models）
-  HF_HUB_OFFLINE         设为 1 强制离线（不尝试下载）
-  ALLOW_MODEL_DOWNLOAD   设为 0 禁止自动下载（与上面等价）
+环境变量见 `app/hf_offline.py` 的模块说明。
 """
 from __future__ import annotations
 
@@ -47,31 +44,46 @@ from typing import List, Optional
 
 from loguru import logger
 
-DEFAULT_EMBEDDING_MODEL = "paraphrase-multilingual-MiniLM-L12-v2"
-DEFAULT_MODEL_CACHE_DIR = "./models"
+from app.hf_offline import (
+    EMBEDDING_MODEL_ID,
+    configure_hf_offline,
+    download_allowed,
+    get_model_cache_dir,
+    is_hf_offline,
+)
+
+# 单一定义在 app/hf_offline.py（必须带组织名的完整 repo id），此处仅作兼容别名。
+DEFAULT_EMBEDDING_MODEL = EMBEDDING_MODEL_ID
+
+# 允许的"省略组织名"简称 → 完整 repo id。历史上 settings / .env 用的是短名，
+# 而 hub 的缓存查找不会自动补前缀，于是本地有模型也会去联网、无网时直接失败。
+_SHORT_MODEL_ALIASES = {
+    "paraphrase-multilingual-MiniLM-L12-v2": "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+    "paraphrase-multilingual-mpnet-base-v2": "sentence-transformers/paraphrase-multilingual-mpnet-base-v2",
+    "all-MiniLM-L6-v2": "sentence-transformers/all-MiniLM-L6-v2",
+    "all-mpnet-base-v2": "sentence-transformers/all-mpnet-base-v2",
+    "distiluse-base-multilingual-cased-v2": "sentence-transformers/distiluse-base-multilingual-cased-v2",
+}
+
+
+def normalize_model_id(model_name: str) -> str:
+    """把省略组织名的简称补全为完整 repo id（本地目录路径原样返回）。"""
+    if not model_name or "/" in model_name or os.path.isdir(model_name):
+        return model_name
+    return _SHORT_MODEL_ALIASES.get(model_name, model_name)
+
+
+# 二次确认：正常路径下 app/__init__.py 已决定好策略，这里只是保证单独加载本模块时同样生效。
+configure_hf_offline()
 
 _lock = threading.Lock()
 _model = None
 _model_name: Optional[str] = None
 
 
-def get_model_cache_dir() -> str:
-    """模型缓存目录。默认 ./models，可用 MODEL_CACHE_DIR 覆盖。"""
-    return os.getenv("MODEL_CACHE_DIR") or DEFAULT_MODEL_CACHE_DIR
-
-
 def _download_allowed() -> bool:
-    """是否允许联网下载模型。
-
-    任一条成立即视为禁止：
-      - HF_HUB_OFFLINE 为真值
-      - ALLOW_MODEL_DOWNLOAD 为假值
-    """
-    if os.getenv("HF_HUB_OFFLINE", "").strip().lower() in ("1", "true", "yes", "on"):
-        return False
-    if os.getenv("ALLOW_MODEL_DOWNLOAD", "1").strip().lower() in ("0", "false", "no", "off"):
-        return False
-    return True
+    """是否允许联网下载模型（离线时恒为 False）。"""
+    return download_allowed()
 
 
 def get_embedding_model(model_name: str = DEFAULT_EMBEDDING_MODEL):
@@ -79,6 +91,7 @@ def get_embedding_model(model_name: str = DEFAULT_EMBEDDING_MODEL):
 
     加载策略见模块文档：本地离线优先 → 允许时下载 → 失败给出可操作的报错。
     """
+    model_name = normalize_model_id(model_name)
     global _model, _model_name
     if _model is not None and _model_name == model_name:
         return _model
@@ -91,10 +104,12 @@ def get_embedding_model(model_name: str = DEFAULT_EMBEDDING_MODEL):
 
         cache_dir = get_model_cache_dir()
         os.makedirs(cache_dir, exist_ok=True)
+        offline = is_hf_offline()
 
-        # 第一层：本地离线加载（快，不联网）
-        prev_offline = os.environ.get("HF_HUB_OFFLINE")
-        os.environ["HF_HUB_OFFLINE"] = "1"
+        # 第一层：本地缓存加载（离线模式，不联网）。
+        # local_files_only=True 只在 hub 处于离线态时才真正阻止网络访问（transformers
+        # 5.x 的 mistral tokenizer 补丁会绕过该参数直接调 model_info()），离线态由
+        # app/hf_offline.py 在导入期决定，此处只读取不切换。
         try:
             model = SentenceTransformer(
                 model_name,
@@ -102,19 +117,16 @@ def get_embedding_model(model_name: str = DEFAULT_EMBEDDING_MODEL):
                 cache_folder=cache_dir,
                 local_files_only=True,
             )
-            logger.info(f"[Embeddings] 从本地缓存加载成功: {model_name} ({cache_dir})")
+            logger.info(
+                f"[Embeddings] 从本地缓存加载成功: {model_name} ({cache_dir}, offline={offline})"
+            )
             _model, _model_name = model, model_name
             return _model
         except Exception as local_err:
             logger.info(f"[Embeddings] 本地缓存无 {model_name}，原因: {local_err}")
-        finally:
-            if prev_offline is None:
-                os.environ.pop("HF_HUB_OFFLINE", None)
-            else:
-                os.environ["HF_HUB_OFFLINE"] = prev_offline
 
-        # 第二层：按需下载（全新 clone 的用户走这条）
-        if _download_allowed():
+        # 第二层：按需下载（全新 clone 且允许联网的用户走这条）
+        if _download_allowed() and not offline:
             try:
                 logger.info(
                     f"[Embeddings] 正在下载模型 {model_name} 到 {cache_dir}"
@@ -124,6 +136,7 @@ def get_embedding_model(model_name: str = DEFAULT_EMBEDDING_MODEL):
                     model_name,
                     device="cpu",
                     cache_folder=cache_dir,
+                    local_files_only=False,
                 )
                 logger.info(f"[Embeddings] 下载并加载成功: {model_name}")
                 _model, _model_name = model, model_name
@@ -137,6 +150,16 @@ def get_embedding_model(model_name: str = DEFAULT_EMBEDDING_MODEL):
                     f"  2) 若已有模型，用环境变量指定目录：MODEL_CACHE_DIR=/path/to/models\n"
                     f"  3) 若需强制离线：设 HF_HUB_OFFLINE=1"
                 ) from dl_err
+
+        raise RuntimeError(
+            f"Embedding 模型 {model_name} 在本地缓存（{cache_dir}）中不存在，"
+            f"且当前进程处于离线模式（HF_HUB_OFFLINE 已生效）。\n"
+            f"离线标志由模块导入期决定，无法在运行中解除——请选择其一：\n"
+            f"  1) 先下载模型再启动：python scripts/download_models.py\n"
+            f"     （该脚本在未设 HF_HUB_OFFLINE 的独立进程中运行，可以联网）\n"
+            f"  2) 已下载到别处时，用环境变量指向它：MODEL_CACHE_DIR=/path/to/models\n"
+            f"  3) 允许本进程联网下载：设 ALLOW_MODEL_DOWNLOAD=1（且不要设 HF_HUB_OFFLINE）"
+        )
 
         # 第三层：离线且本地缺失 —— 给出可操作的报错，而不是让调用方猜
         raise RuntimeError(

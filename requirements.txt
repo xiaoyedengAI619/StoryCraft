@@ -16,7 +16,7 @@ python-dotenv>=1.0.0
 # ── 数据库（结构化）──
 sqlalchemy>=2.0.0
 alembic>=1.18.0
-# 说明：langgraph-checkpoint-sqlite 会自行拉入 aiosqlite，无需在此声明。
+aiosqlite>=0.20.0             # 异步检查点存储直接依赖
 
 # ── 向量检索 ──
 chromadb>=0.4.15
@@ -42,7 +42,6 @@ json_repair>=0.30.0            # 修复 LLM 返回的不规范 JSON
 #   redis[hiredis]>=5.0  MemoryManager 已改为 ChromaDB + SQLite，不再使用 Redis
 #   instructor>=1.0.0    app/llm/structured_output.py 仅用 pydantic，未使用 instructor
 #   tenacity>=8.2.3      由各依赖库自行引入，本项目未直接使用
-#   aiosqlite>=0.20.0    由 langgraph-checkpoint-sqlite 传递依赖
 #
 # 另：FlagEmbedding 曾用于 Rerank，但需编译 zlib-state、在 Windows 上不可用，
 # 现改用 sentence-transformers 的 CrossEncoder，因此无需安装。

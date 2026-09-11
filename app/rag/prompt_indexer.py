@@ -22,8 +22,10 @@ class PromptIndexer:
     COLLECTION_NAME = "writing_patterns"
     PROMPT_ROOT = Path(__file__).parent.parent.parent / "prompt"
 
-    # 使用项目已有的多语言 embedding 模型
-    EMBEDDING_MODEL = "paraphrase-multilingual-MiniLM-L12-v2"
+    # 使用项目已有的多语言 embedding 模型。
+    # 单一来源：app/rag/embeddings.py 的 DEFAULT_EMBEDDING_MODEL（含组织名的完整
+    # repo id），否则 huggingface_hub 找不到本地缓存会去联网；见 app/hf_offline.py。
+    EMBEDDING_MODEL = DEFAULT_EMBEDDING_MODEL
 
     def __init__(self, chroma_path: str = "./data/chroma", chroma_client=None):
         """

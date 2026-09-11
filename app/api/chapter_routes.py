@@ -284,10 +284,13 @@ async def generate_chapter_outline_sse(
                 project_id=project_id,
                 chapter_number=chapter_number,
                 volume_structure=volume_structure,
+                user_input=request_body.user_input,
             )
 
             # 持久化章纲到 DB
-            await chapter_outline_gen.save_chapter_outline(project_id, chapter_number, outline_data)
+            saved = await chapter_outline_gen.save_chapter_outline(project_id, chapter_number, outline_data)
+            if not saved:
+                raise RuntimeError("章纲保存失败，请确认章节存在后重试")
 
             yield f"data: {json.dumps({'type': 'complete', 'data': {'outline': outline_data}})}\n\n"
 

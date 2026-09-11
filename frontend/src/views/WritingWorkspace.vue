@@ -402,11 +402,37 @@ async function handleGenerate() {
       onEvent: (eventType, data) => {
         if (eventType === 'post_processing') {
           agentCalls.value.push({
-            tool_name: (data as any).tool || 'data_agent',
+            tool_name: (data as any).tool || '章节后处理',
             permission: 'auto',
-            status: 'done',
+            status: 'running',
             result: typeof data === 'string' ? data : JSON.stringify(data),
           })
+          return true
+        }
+        if (eventType === 'result') {
+          const failed = Array.isArray((data as any)?.failed_components)
+            ? (data as any).failed_components as string[]
+            : []
+          const failures: Array<{ component: string; message?: string; hint?: string }> =
+            Array.isArray((data as any)?.failures) ? (data as any).failures : []
+          // 用 failure.message 里的真实错误原文，而不是只说"部分失败"——否则用户无从判断原因
+          const details = failures
+            .map(f => `${f.component}: ${f.message || '未知错误'}`)
+            .join('；')
+          const running = agentCalls.value.find(call => call.status === 'running')
+          if (running) {
+            running.status = failed.length ? 'error' : 'done'
+            running.result = failed.length
+              ? `部分失败：${details || failed.join('、')}${failures[0]?.hint ? `（${failures[0].hint}）` : ''}`
+              : '数据提取、关系分析、质量审查和 Lint 已完成'
+          }
+          if (failed.length) {
+            ElMessage.warning({
+              message: `章节已保存，但后处理部分失败：${details || failed.join('、')}`,
+              duration: 8000,
+            })
+          }
+          // result 不是终止事件，继续等待 done，确保正文完成回调正常执行
           return true
         }
         return false

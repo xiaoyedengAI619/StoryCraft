@@ -5,7 +5,7 @@
  * - 每章独立生成状态，切换章节不中断、不串内容
  * - SSE 连接挂在模块级 reactive 上，页面卸载不影响后台生成
  * - 页面只负责触发和读取状态，不持有连接生命周期
- * - 网络中断自动重连（最多 2 次，指数退避）
+ * - 生成 POST 不自动重发，避免断网时重复生成和覆盖正文
  */
 import { reactive } from 'vue'
 import { ElMessage } from 'element-plus'
@@ -221,15 +221,8 @@ export function useGeneration() {
         }
       }
 
-      // 流式连接意外关闭（无 done 事件）
-      if (state.streamingText) {
-        state.status = 'done'
-        ElMessage.success(`${label} 生成完成`)
-        pendingOptions.delete(k)
-      } else {
-        // 无内容 → 可能是网络中断，尝试重连
-        throw new Error('连接意外关闭')
-      }
+      // 保留收到的草稿，但没有服务端完成事件不能认定生成和保存成功。
+      throw new Error('连接提前结束，未收到完成确认；请检查已保存内容后再重试')
     } catch (e: any) {
       if (e.name === 'AbortError') {
         userAborted = true
@@ -238,7 +231,7 @@ export function useGeneration() {
       }
 
       // 网络错误 → 尝试重连
-      if (retryCount < MAX_RETRIES && !userAborted) {
+      if ((options.method || 'POST').toUpperCase() === 'GET' && !state.streamingText && retryCount < MAX_RETRIES && !userAborted) {
         const delay = Math.pow(2, retryCount) * 1000 // 1s, 2s
 
         // 离线时等待恢复
@@ -249,6 +242,7 @@ export function useGeneration() {
 
         ElMessage.info(`${label} 正在重连... (${retryCount + 1}/${MAX_RETRIES})`)
         await sleep(delay)
+        if (abort.signal.aborted) return
 
         // 重建 AbortController
         activeAborts.delete(k)

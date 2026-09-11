@@ -263,31 +263,19 @@ class RAGEngine:
             return 0
 
     def delete_by_chapter(self, project_id: str, chapter_number: int) -> int:
-        """删除某章节的所有 RAG 切片"""
-        total = 0
-        collection_name = f"project_{project_id}"
+        """按章节元数据精确清理正文集合，不用编号子串匹配相邻章节。"""
+        collection_name = f"project_{project_id}_content"
         try:
             collection = self._get_collection(collection_name)
-            # 获取所有文档
-            all_docs = collection.get()
-            if not all_docs or not all_docs.get("ids"):
-                return 0
-            # 筛选属于该章节的文档 ID
-            ids_to_delete = []
-            for i, doc_id in enumerate(all_docs["ids"]):
-                if str(chapter_number) in doc_id:
-                    ids_to_delete.append(doc_id)
-                elif all_docs.get("metadatas") and i < len(all_docs["metadatas"]):
-                    meta = all_docs["metadatas"][i] or {}
-                    if meta.get("chapter") == chapter_number:
-                        ids_to_delete.append(doc_id)
+            documents = collection.get(where={"chapter": chapter_number}, include=[])
+            ids_to_delete = documents.get("ids", [])
             if ids_to_delete:
                 collection.delete(ids=ids_to_delete)
-                total += len(ids_to_delete)
-            logger.info(f"已清理第 {chapter_number} 章的 {total} 个 RAG 切片")
+            logger.info(f"已清理第 {chapter_number} 章的 {len(ids_to_delete)} 个 RAG 切片")
+            return len(ids_to_delete)
         except Exception as e:
-            logger.warning(f"按章节删除 RAG 失败: {e}")
-        return total
+            logger.error(f"按章节删除 RAG 失败: {e}")
+            raise
 
     async def retrieve_knowledge(
         self,

@@ -14,6 +14,7 @@ from loguru import logger
 from langgraph.prebuilt import create_react_agent
 
 from app.llm.client import LLMAdapter
+from app.llm.llm_client import ensure_tools_compatible_with_thinking
 from app.tools.registry import get_tools_for_level, get_tool, get_level
 from app.core.permission_manager import PermissionLevel
 
@@ -49,6 +50,9 @@ class ReActExecutor:
         tools = get_tools_for_level(permission_level)
         if not tools:
             logger.warning(f"[ReAct] 无可用工具 (Level <= {permission_level})")
+
+        # 思考模式与工具调用不兼容（必须回传 reasoning_content，否则 400），提前拦住
+        ensure_tools_compatible_with_thinking()
 
         # 使用 langgraph prebuilt create_react_agent
         agent = create_react_agent(

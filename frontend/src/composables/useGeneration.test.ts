@@ -47,6 +47,27 @@ function makeMockFetch(events: { type: string; data: any }[]) {
 }
 
 describe('useGeneration', () => {
+  it('有部分正文但没有完成事件时保留草稿并报错', async () => {
+    const mockFetch = makeMockFetch([{ type: 'content', data: '部分正文' }])
+    globalThis.fetch = mockFetch as any
+    const { startGeneration, getState } = useGeneration()
+    const onDone = vi.fn()
+    await startGeneration('interrupted', 1, '第1章', { url: '/test', onDone })
+    expect(getState('interrupted', 1).status).toBe('error')
+    expect(getState('interrupted', 1).streamingText).toBe('部分正文')
+    expect(onDone).not.toHaveBeenCalled()
+    expect(mockFetch).toHaveBeenCalledTimes(1)
+  })
+
+  it('生成 POST 断网时不得自动重发造成重复生成', async () => {
+    const mockFetch = vi.fn().mockRejectedValue(new TypeError('网络中断'))
+    globalThis.fetch = mockFetch
+    const { startGeneration, getState } = useGeneration()
+    await startGeneration('failed-post', 1, '第1章', { url: '/test' })
+    expect(mockFetch).toHaveBeenCalledTimes(1)
+    expect(getState('failed-post', 1).status).toBe('error')
+  })
+
   afterEach(() => {
     vi.restoreAllMocks()
   })

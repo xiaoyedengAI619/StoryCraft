@@ -70,37 +70,37 @@ class ChapterAnalyzer:
 
 **返回格式（严格 JSON）：**
 ```json
-{{{{
-  "hook": {{{{
+{{
+  "hook": {{
     "type": "危机钩",
     "strength": "strong",
     "content": "主角被强敌包围，生死未卜",
     "genre_fit": 0.9
-  }}}},
+  }},
   "cool_points": [
-    {{{{
+    {{
       "type": "装逼打脸",
       "quality": "high",
       "description": "主角展示隐藏实力，震惊全场",
       "chapter_position": "中间"
-    }}}}
+    }}
   ],
   "strand": "quest",
   "ending_emotion": "紧张",
   "entities": [
-    {{{{
+    {{
       "type": "character",
       "name": "张三",
       "description": "神秘高手"
-    }}}}
+    }}
   ],
   "foreshadowing": [
-    {{{{
+    {{
       "content": "神秘玉佩发出微光",
       "target_chapter_offset": 10
-    }}}}
+    }}
   ]
-}}}}
+}}
 ```
 
 **注意：**
@@ -131,7 +131,7 @@ class ChapterAnalyzer:
         try:
             # 构建 Prompt
             prompt = self.ANALYSIS_PROMPT_TEMPLATE.format(
-                content=content[:5000],  # 限制长度，避免超出 token 限制
+                content=content,  # 章末包含钩子和状态变化，不能静默截掉
                 genre=genre
             )
 
@@ -140,7 +140,8 @@ class ChapterAnalyzer:
             response = await self.llm.chat(
                 messages=[{"role": "user", "content": prompt}],
                 temperature=0.3,  # 降低温度，提高稳定性
-                max_tokens=2000
+                max_tokens=4096,
+                response_format={"type": "json_object"},
             )
 
             # 提取 JSON
@@ -241,4 +242,3 @@ class ChapterAnalyzer:
                 continue
 
         return results
-

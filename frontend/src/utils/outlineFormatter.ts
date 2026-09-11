@@ -42,6 +42,11 @@ interface ChapterOutline {
   foreshadowing_resolve?: string
   word_budget?: number
   pacing_label?: string
+  time_anchor?: string
+  time_span?: string
+  gap_with_prev?: string
+  countdown_status?: string
+  antagonist_level?: string
 }
 
 /** 防御性 stringify：防止 AI 返回对象数组时渲染为 [object Object] */
@@ -219,6 +224,18 @@ export function chapterOutlineToMarkdown(data: ChapterOutline): string {
     const label = PACING_LABELS[data.pacing_label] || data.pacing_label
     lines.push(`**节奏类型**：${label}`)
     lines.push('')
+  }
+
+  // 时间与反派约束也会随 Markdown 自动保存，不能在展示时丢弃。
+  const constraints: Array<[string, string | undefined]> = [
+    ['时间锚点', data.time_anchor],
+    ['章内时间跨度', data.time_span],
+    ['与上章时间间隔', data.gap_with_prev],
+    ['倒计时状态', data.countdown_status],
+    ['反派层级', data.antagonist_level],
+  ]
+  for (const [label, value] of constraints) {
+    if (value) lines.push(`**${label}**：${value}`, '')
   }
 
   return lines.join('\n').trim()

@@ -125,7 +125,7 @@ class GenreAgent:
             return self._parse_response(response, genre)
         except Exception as e:
             logger.error(f"GenreAgent 审查失败: {e}")
-            return None
+            return self._empty_result(genre)
 
     @staticmethod
     def _parse_response(response: str, genre: str) -> Dict[str, Any]:
@@ -153,9 +153,10 @@ class GenreAgent:
     @staticmethod
     def _empty_result(genre: str) -> Dict[str, Any]:
         return {
+            "error": f"{genre} 题材审查未获取到有效结果",
             "genre_score": 0,
             "genre_fit": 0,
-            "pass": True,
+            "pass": False,
             "issues": [],
             "metrics": {},
             "summary": f"{genre} 题材审查未获取到有效结果",

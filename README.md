@@ -24,7 +24,7 @@ StoryCraft 是一个**本地自托管**的 AI 长篇小说生成系统：用「�
 
 ### 后端
 - **语言与框架**：Python 3.14（已实测版本；依赖层面最低要求 3.10）、FastAPI
-- **AI 模型**：DeepSeek API（`DEEPSEEK_MODEL` 可配，默认 `deepseek-chat`）
+- **AI 模型**：DeepSeek API（`DEEPSEEK_MODEL` 可配，默认 `deepseek-flash`，思考模式默认关闭）
 - **本地模型**：`paraphrase-multilingual-MiniLM-L12-v2`（Embedding）、
   `cross-encoder/ms-marco-MiniLM-L-6-v2`（Rerank）
 - **数据库**：SQLite（结构化，23 张表）+ ChromaDB（向量检索）
@@ -169,11 +169,17 @@ cp .env.example .env
 ```env
 DEEPSEEK_API_KEY=sk-你的密钥
 DEEPSEEK_BASE_URL=https://api.deepseek.com
-DEEPSEEK_MODEL=deepseek-chat
+DEEPSEEK_MODEL=deepseek-flash
 ```
 
 > `DEEPSEEK_MODEL` 会被实际使用：客户端在未显式传参时读取该值，缺省回退到
-> `deepseek-chat`。改这里即可切换模型。
+> `deepseek-flash`。模型名以 `GET /models` 返回的列表为准（当前为 `deepseek-flash` 与
+> `deepseek-v4-pro`）；一键启动脚本会校验该值，写错模型名时每次调用都会返回 HTTP 400。
+>
+> 思考模式由 `DEEPSEEK_THINKING` 控制，**默认关闭**：官方默认 `enabled` +
+> `reasoning_effort=high`，思维链会计入输出预算并可能吃光 `max_tokens`，表现为返回空内容。
+> 注意 `enabled` 与工具调用不兼容（带 `tools` 的请求必须回传 `reasoning_content`，否则 400），
+> 因此启动脚本会拒绝该组合。
 
 ### 步骤 3：下载 AI 模型（**首次运行必做**）
 

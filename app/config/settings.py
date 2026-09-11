@@ -17,10 +17,12 @@ class AIConfig(BaseSettings):
     # DeepSeek API 配置
     DEEPSEEK_API_KEY: str
     DEEPSEEK_BASE_URL: str = "https://api.deepseek.com/v1"
-    DEEPSEEK_MODEL: str = "deepseek-chat"
+    DEEPSEEK_MODEL: str = "deepseek-flash"
 
     # Embedding 配置（本地 sentence-transformers 模型）
-    EMBEDDING_MODEL: str = "paraphrase-multilingual-MiniLM-L12-v2"
+    # ⚠️ 必须是**带组织名的完整 repo id**，否则 huggingface_hub 找不到本地缓存会去联网。
+    # 见 app/hf_offline.py。短名/别名由 app/rag/embeddings.normalize_model_id() 兜底。
+    EMBEDDING_MODEL: str = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 
     # ChromaDB 配置
     CHROMA_PATH: str = "./data/chroma"

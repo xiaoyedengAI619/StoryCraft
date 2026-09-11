@@ -474,6 +474,9 @@ export interface RhythmControl {
 // --- 后处理结果 ---
 export interface PostProcessingResult {
   word_count: number
+  status?: 'success' | 'partial_failed'
+  failed_components?: string[]
+  failures?: Array<{ component: string; error_type: string; message: string; hint?: string }>
   new_entities: EntityCreateRequest[]
   relationship_changes: RelationshipCreateRequest[]
   foreshadowing_updates: ForeshadowingUpdate[]

@@ -211,7 +211,7 @@ async def lifespan(app: FastAPI):
 
     # ── Phase B: LangGraph Plan-and-Execute 基础设施注入 ──
     from app.llm.client import LLMAdapter
-    from app.core.plan_execute import set_plan_llm, get_conversation_graph
+    from app.core.plan_execute import set_plan_llm, get_conversation_graph, get_checkpointer
     from app.core.react_executor import ReActExecutor, set_react_executor
     from app.core.memory import MemoryManager, set_memory_manager
     from app.tools.query_tools import set_services
@@ -267,19 +267,20 @@ async def lifespan(app: FastAPI):
     logger.info("[Phase B] MemoryManager 已注入")
 
     # 5. ConversationAgent 注入 LangGraph 图
-    app.state.conversation_graph = get_conversation_graph()
-    app.state.conversation_agent.set_graph(app.state.conversation_graph)
-    logger.info("[Phase B] ConversationAgent ← LangGraph 图已注入")
-
-    logger.success("StoryCraft 应用初始化完成")
-
-    yield
-
-    # 关闭时清理
-    logger.info("正在关闭 StoryCraft 应用...")
-    await app.state.llm_client.close()
-    app.state.db.close()
-    logger.success("✅ StoryCraft 应用已关闭")
+    try:
+        async with get_checkpointer() as checkpointer:
+            app.state.conversation_graph = get_conversation_graph(checkpointer)
+            app.state.conversation_agent.set_graph(app.state.conversation_graph)
+            logger.info("[Phase B] ConversationAgent ← LangGraph 图已注入")
+            logger.success("StoryCraft 应用初始化完成")
+            yield
+    finally:
+        logger.info("正在关闭 StoryCraft 应用...")
+        try:
+            await app.state.llm_client.close()
+        finally:
+            app.state.db.close()
+        logger.success("✅ StoryCraft 应用已关闭")
 
 
 # 创建 FastAPI 应用

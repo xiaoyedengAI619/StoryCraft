@@ -109,6 +109,8 @@ class DataAgent:
                 analysis.get("entities", [])
             )
 
+            # 先清理再写入；失败向上传递，不能保存成功缓存掩盖缺失索引。
+            await self._cleanup_rag_for_chapter(project_id, chapter_number)
             await self._update_rag(
                 project_id,
                 chapter_number,
@@ -122,6 +124,8 @@ class DataAgent:
 
             # 统一读取一次 State
             state = await self.state_manager.load_state(project_id)
+            previous_meta = state.chapter_meta.get(chapter_number)
+            previous_word_count = previous_meta.word_count if previous_meta else 0
 
             # 🛡️ 幂等性防御：如果该章节已经处理过，先清理旧数据
             if chapter_number in state.chapter_meta:
@@ -131,8 +135,6 @@ class DataAgent:
                     r for r in state.strand_tracker.recent_chapters
                     if r.chapter != chapter_number
                 ]
-                # 清理 RAG 中的旧切片
-                await self._cleanup_rag_for_chapter(project_id, chapter_number)
 
             # A. 更新 Strand
             new_strand = StrandType(analysis["strand"])
@@ -171,7 +173,7 @@ class DataAgent:
                 generated_at=datetime.now().isoformat()
             )
             state.total_chapters = max(state.total_chapters, chapter_number)
-            state.total_words += len(chapter_content)
+            state.total_words = max(0, state.total_words - previous_word_count) + len(chapter_content)
 
             # 统一保存一次 State
             await self.state_manager.save_state(project_id, state)
@@ -341,7 +343,8 @@ class DataAgent:
             if count > 0:
                 logger.info(f"已清理第 {chapter_number} 章的 {count} 个旧 RAG 切片")
         except Exception as e:
-            logger.warning(f"清理 RAG 旧切片失败（非致命）: {e}")
+            logger.error(f"清理 RAG 旧切片失败: {e}")
+            raise
 
     async def _update_rag(
         self,
@@ -400,3 +403,4 @@ class DataAgent:
 
         except Exception as e:
             logger.error(f"更新 RAG 失败: {e}")
+            raise

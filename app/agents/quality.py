@@ -142,6 +142,10 @@ class QualityAgent:
         if known_settings:
             sections.append(f"### 已知世界观设定\n{known_settings}")
 
+        chapter_outline = ctx.get("chapter_outline", "")
+        if chapter_outline:
+            sections.append(f"### 本章章纲（逐项核对）\n{chapter_outline}\n请核对必须发生的场景、时间、伏笔与禁止事项；区分遗漏、直接矛盾和允许的细节扩写，在一致性问题中列出具体原文证据、违反的规则及修复建议。")
+
         # 角色人设（ooc）
         character_profiles = ctx.get("character_profiles", "")
         if character_profiles:
@@ -266,6 +270,7 @@ class QualityAgent:
     @staticmethod
     def _error_result(error_msg: str) -> Dict[str, Any]:
         return {
+            "error": error_msg,
             "total_score": 0,
             "dimension_scores": {},
             "overall_assessment": "审查失败",

@@ -7,10 +7,13 @@ Plan-and-Execute 引擎 — LangGraph StateGraph
               │               └─ discuss → chat_reply
               └─ query → execute_step (快速通道)
 
-thread_id = project_id: 每个项目一个 checkpoint 恢复链
+thread_id = session_id: 每个会话独立保存 checkpoint 恢复链
 """
 
 from typing import TypedDict, Annotated, Any
+from contextlib import asynccontextmanager
+from pathlib import Path
+import os
 import operator
 from loguru import logger
 from langgraph.graph import StateGraph, END
@@ -71,11 +74,13 @@ class PlanExecuteState(TypedDict, total=False):
     plan_retry_count: int
     is_fast_path: bool
     # 对话
-    messages: Annotated[list, operator.add]
+    messages: list  # 每轮由会话记录提供，避免 checkpoint 再次累加整段历史
     # 交互
     needs_user_approval: bool
     user_approved: bool | None
     user_rejection_reason: str
+    # 计划未通过校验的说明（给 chat_reply 用；不再往 messages 里写，避免覆盖会话历史）
+    plan_rejection_reason: str
     # 重写
     rewrite_count: int
     # 结果
@@ -444,10 +449,14 @@ async def validate_plan_node(state: PlanExecuteState) -> dict:
         critical = [i for i in issues if "不存在" in i or "权限" in i or "依赖" in i or "破坏性" in i]
         if critical:
             logger.warning(f"[ValidatePlan] 计划被拒 (重试{retry_count+1}次): {critical}")
+            # 历史 bug：这里曾返回 "messages": [...]。messages 现在没有 operator.add 归约器，
+            # 该写法会**替换**掉本轮注入的会话历史（去掉归约器是为了避免跨轮累加），
+            # 于是校验失败后走到 chat_reply 的分支只能看到这条提示、丢掉上下文。
+            # 改为写入专用字段，由 chat_reply_node 读取后拼进系统提示。
             return {
                 "plan_valid": False,
                 "plan_retry_count": retry_count + 1,
-                "messages": [{"role": "system", "content": f"计划校验失败: {'; '.join(critical)}"}],
+                "plan_rejection_reason": f"计划校验失败: {'; '.join(critical)}",
             }
         logger.info(f"[ValidatePlan] 计划有建议: {issues}")
 
@@ -612,6 +621,11 @@ async def chat_reply_node(state: PlanExecuteState) -> dict:
 
     # 构建项目上下文（不暴露内部 ID 给用户）
     ctx_parts = []
+    if novel_ctx.get("project_constraints"):
+        ctx_parts.append(novel_ctx["project_constraints"])
+    # 上一轮计划未通过校验时，让回复知道原因（否则只会给出无上下文的兜底回答）
+    if state.get("plan_rejection_reason"):
+        ctx_parts.append(f"上一轮计划未执行：{state['plan_rejection_reason']}")
     if novel_ctx.get("title"):
         ctx_parts.append(f"书名: {novel_ctx['title']}")
     if novel_ctx.get("genre"):
@@ -633,6 +647,8 @@ async def chat_reply_node(state: PlanExecuteState) -> dict:
         "保持专业但自然的对话风格，回答要简洁有建设性。\n\n"
         f"当前项目信息:\n" + "\n".join(ctx_parts)
     )
+    history = state.get("messages", [])[-10:]
+    discussion_messages = [("system", system_prompt), *history, ("user", user_msg)]
 
     try:
         from app.core.react_executor import get_react_executor
@@ -642,10 +658,7 @@ async def chat_reply_node(state: PlanExecuteState) -> dict:
             # 使用 ReAct Agent + Level 1 工具进行有查询能力的讨论
             agent = executor._build_agent(permission_level=1)
             result = await agent.ainvoke({
-                "messages": [
-                    ("system", system_prompt),
-                    ("user", user_msg),
-                ]
+                "messages": discussion_messages
             })
             messages = result.get("messages", [])
             reply = ""
@@ -657,11 +670,10 @@ async def chat_reply_node(state: PlanExecuteState) -> dict:
                 reply = str(messages[-1].content) if hasattr(messages[-1], "content") else str(messages[-1])
         else:
             llm = _get_llm()
-            response = await llm.lc_model.ainvoke([
-                ("system", system_prompt),
-                ("user", user_msg),
-            ])
+            response = await llm.lc_model.ainvoke(discussion_messages)
             reply = response.content
+        if not reply or not reply.strip():
+            raise ValueError("模型未返回对话内容")
     except Exception as e:
         logger.warning(f"[PlanExecute] 讨论回复失败: {e}")
         reply = f"抱歉，处理消息时出错：{e}"
@@ -672,28 +684,36 @@ async def chat_reply_node(state: PlanExecuteState) -> dict:
 # ── 图构建 ──
 
 
-def get_checkpointer():
-    """获取 checkpoint 持久化存储。
+@asynccontextmanager
+async def get_checkpointer():
+    """异步持久化检查点；连接由应用 lifespan 管理，不跨事件循环复用。"""
+    from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
-    使用 SqliteSaver 持久化到本地 SQLite，重启后 interrupt 状态不丢失。
-    """
-    import sqlite3
-    import os
-    from langgraph.checkpoint.sqlite import SqliteSaver
-
-    db_path = os.getenv("CHROMA_PATH", "./data").replace("chroma", "storycraft_checkpoint.db")
-    os.makedirs(os.path.dirname(db_path), exist_ok=True)
-    conn = sqlite3.connect(db_path, check_same_thread=False)
-    cp = SqliteSaver(conn)
-    logger.info(f"[PlanExecute] 使用 SqliteSaver checkpointer: {db_path}")
-    return cp
+    default_path = Path(os.getenv("CHROMA_PATH", "./data/chroma")).with_name("storycraft_checkpoint.db")
+    db_path = Path(os.getenv("CHECKPOINT_DB_PATH") or default_path)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    async with AsyncSqliteSaver.from_conn_string(str(db_path)) as saver:
+        await saver.setup()
+        logger.info(f"[PlanExecute] 使用异步检查点存储: {db_path}")
+        yield saver
 
 
-def build_conversation_graph() -> StateGraph:
-    """构建 ConversationAgent 主图"""
+def reset_turn_node(state: PlanExecuteState) -> dict:
+    """新消息清空上一轮执行状态；中断恢复不会经过入口节点。"""
+    return {
+        "plan": [], "current_step": 0, "plan_valid": False, "plan_retry_count": 0,
+        "needs_user_approval": False, "user_approved": None, "user_rejection_reason": "",
+        "plan_rejection_reason": "",
+        "rewrite_count": 0, "final_response": "", "structured_data": {},
+    }
+
+
+def build_conversation_graph(checkpointer=None):
+    """构建主图；生产环境注入持久化存储，独立脚本默认仅保存在内存。"""
     graph = StateGraph(PlanExecuteState)
 
     # 节点
+    graph.add_node("reset_turn", reset_turn_node)
     graph.add_node("classify_intent", classify_intent_node)
     graph.add_node("make_plan", make_plan_node)
     graph.add_node("validate_plan", validate_plan_node)
@@ -703,7 +723,8 @@ def build_conversation_graph() -> StateGraph:
     graph.add_node("chat_reply", chat_reply_node)
 
     # 入口
-    graph.set_entry_point("classify_intent")
+    graph.set_entry_point("reset_turn")
+    graph.add_edge("reset_turn", "classify_intent")
 
     # 意图路由
     graph.add_conditional_edges(
@@ -752,18 +773,9 @@ def build_conversation_graph() -> StateGraph:
     graph.add_edge("aggregate_response", END)
     graph.add_edge("chat_reply", END)
 
-    return graph.compile(checkpointer=get_checkpointer())
+    return graph.compile(checkpointer=checkpointer if checkpointer is not None else MemorySaver())
 
 
-# ── 全局图实例 ──
-
-_conversation_graph = None
-
-
-def get_conversation_graph() -> StateGraph:
-    """获取全局 ConversationAgent 图（单例）"""
-    global _conversation_graph
-    if _conversation_graph is None:
-        _conversation_graph = build_conversation_graph()
-        logger.info("[PlanExecute] ConversationAgent 图已构建")
-    return _conversation_graph
+def get_conversation_graph(checkpointer):
+    """为当前应用生命周期构建图，避免复用已关闭连接。"""
+    return build_conversation_graph(checkpointer)

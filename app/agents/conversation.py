@@ -191,9 +191,10 @@ class ConversationAgent:
                     if project:
                         context["title"] = project.title or ""
                         if project.config:
-                            g = getattr(project.config, 'genre', '')
+                            cfg = project.config if isinstance(project.config, dict) else {}
+                            g = cfg.get('genre', '')
                             context["genre"] = str(g.value) if hasattr(g, 'value') else str(g) if g else ''
-                            context["world_setting"] = getattr(project.config, 'world_setting', '') or ''
+                            context["world_setting"] = cfg.get('world_setting', '') or ''
 
             # 角色列表
             if self.entity_manager:
@@ -320,6 +321,8 @@ class ConversationAgent:
         except Exception as e:
             logger.warning(f"部分上下文装配失败: {e}")
 
+        from app.services.writing_context import load_project_constraints
+        context["project_constraints"] = load_project_constraints(self.db, project_id)
         return context
 
     def _build_system_prompt(self, novel_context: Dict[str, Any]) -> str:
@@ -371,7 +374,7 @@ class ConversationAgent:
             character_context=character_context,
             chapter_context=chapter_context,
         )
-        return self._apply_budget(full, "project")
+        return self._apply_budget(full, "project") + "\n\n" + novel_context.get("project_constraints", "")
 
     # ── 主对话方法 ──
 
@@ -392,7 +395,7 @@ class ConversationAgent:
             history = []
 
         # 1. 装配小说上下文（首次对话或缓存过期时）
-        if novel_context is None or not novel_context.get("title"):
+        if self.db or novel_context is None or not novel_context.get("title"):
             novel_context = await self.assemble_context(project_id)
 
         # 2. 意图分类
@@ -493,11 +496,11 @@ class ConversationAgent:
             return await self.chat(project_id, user_message, history, novel_context)
 
         # 装配上下文
-        if novel_context is None or not novel_context.get("title"):
+        if self.db or novel_context is None or not novel_context.get("title"):
             novel_context = await self.assemble_context(project_id)
 
         config = {"configurable": {"thread_id": session_id or project_id}}
-        msg_lower = user_message.strip().lower()
+        msg_lower = user_message.strip().lower().strip("。！!，, ")
 
         # ── 检查是否有 pending interrupt（优先 checkpoint，后备 pending_proposals）──
         has_interrupt = False
@@ -510,20 +513,20 @@ class ConversationAgent:
                         break
 
             if has_interrupt:
-                if any(kw in msg_lower for kw in self.CONFIRM_KEYWORDS):
-                    logger.info(f"[ConversationAgent] 检测到确认关键词，恢复图执行")
-                    return await self.resume_with_approval(
+                if msg_lower in self.CONFIRM_KEYWORDS or any(kw in msg_lower for kw in self.REJECT_KEYWORDS):
+                    approved = msg_lower in self.CONFIRM_KEYWORDS
+                    logger.info(f"[ConversationAgent] 恢复用户决策: approved={approved}")
+                    response = await self.resume_with_approval(
                         project_id=project_id,
-                        approved=True,
+                        approved=approved,
                         novel_context=novel_context,
+                        session_id=session_id,
                     )
-                if any(kw in msg_lower for kw in self.REJECT_KEYWORDS):
-                    logger.info(f"[ConversationAgent] 检测到拒绝关键词，取消执行")
-                    return await self.resume_with_approval(
-                        project_id=project_id,
-                        approved=False,
-                        novel_context=novel_context,
-                    )
+                    for proposal in pending_proposals or []:
+                        if proposal.status == "pending":
+                            # 与路由层一致：缺字段时按 failed 处理，避免 KeyError 打断整轮对话
+                            proposal.status = response.message.metadata.get("execution_status", "failed")
+                    return response
                 pending_plan = state.values.get("plan", [])
                 if pending_plan:
                     plan_lines = "\n".join(f"{i+1}. {s.get('description', '')}" for i, s in enumerate(pending_plan))
@@ -555,7 +558,7 @@ class ConversationAgent:
                 first_plan = active[0].params.get("plan", []) if hasattr(active[0], 'params') else (
                     active[0].params.get("plan", []) if isinstance(active[0], dict) else []
                 )
-                if any(kw in msg_lower for kw in self.CONFIRM_KEYWORDS):
+                if msg_lower in self.CONFIRM_KEYWORDS:
                     logger.info(f"[ConversationAgent] 从会话恢复 {len(active)} 个待确认提案（checkpoint 丢失）")
                     return await self._execute_proposal_plan(project_id, active[0], novel_context)
                 if any(kw in msg_lower for kw in self.REJECT_KEYWORDS):
@@ -594,18 +597,10 @@ class ConversationAgent:
             for msg in history[-10:]:
                 role = "assistant" if msg.role == "agent" else msg.role
                 graph_input["messages"].append(
-                    ("user" if role == "user" else "assistant", msg.content[:500])
+                    ("user" if role == "user" else "assistant", msg.content)
                 )
 
         try:
-            # DEBUG: 打印实际 checkpointer 类型
-            try:
-                from langgraph.constants import CONF, CONFIG_KEY_CHECKPOINTER
-                full_cfg = {**config}
-                cp = getattr(self._graph, 'checkpointer', None)
-                logger.warning(f"[DEBUG] graph.checkpointer = {type(cp).__module__}.{type(cp).__name__ if cp else None}")
-            except Exception as debug_e:
-                logger.warning(f"[DEBUG] checkpointer check failed: {debug_e}")
             result = await self._graph.ainvoke(graph_input, config)
         except Exception as e:
             # LangGraph interrupt() 抛出的异常由内部捕获，此处仅处理其他异常
@@ -776,15 +771,19 @@ class ConversationAgent:
             logger.error(f"[ConversationAgent] 恢复执行失败: {e}")
             return ChatResponse(
                 session_id="",
-                message=Message(role="agent", content=f"执行失败：{e}"),
+                message=Message(role="agent", content=f"执行失败：{e}", metadata={"execution_status": "failed"}),
                 novel_context=novel_context,
             )
 
+        execution_status = "executed" if approved else "cancelled"
+        if any(step.get("status") == "error" for step in result.get("plan", [])):
+            execution_status = "failed"
         return ChatResponse(
             session_id="",
             message=Message(
                 role="agent",
                 content=result.get("final_response", "执行完成。"),
+                metadata={"execution_status": execution_status},
             ),
             novel_context=novel_context,
         )
@@ -809,6 +808,7 @@ class ConversationAgent:
         resume_value = {"approved": approved}
 
         final_response = ""
+        execution_status = "executed" if approved else "cancelled"
         try:
             async for event in self._graph.astream(
                 Command(resume=resume_value),
@@ -821,6 +821,8 @@ class ConversationAgent:
                 if node_name == "execute_step":
                     current = node_data.get("current_step", 0)
                     plan = node_data.get("plan", [])
+                    if any(step.get("status") == "error" for step in plan):
+                        execution_status = "failed"
                     if current > 0 and plan:
                         step = plan[current - 1]
                         yield {
@@ -854,7 +856,7 @@ class ConversationAgent:
 
         yield {
             "type": "result",
-            "data": {"content": final_response or "执行完成。"},
+            "data": {"content": final_response or "执行完成。", "execution_status": execution_status},
         }
 
     async def _execute_proposal_plan(

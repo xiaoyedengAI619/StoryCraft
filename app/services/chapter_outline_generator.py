@@ -8,9 +8,14 @@ Layer 3: 章纲生成器 (ChapterOutlineGenerator)
 """
 
 import json
-import re
-from typing import Dict, Any, Optional, List
+import asyncio
+import httpx
+from typing import Dict, Any, Optional, List, Literal, Annotated
+from pydantic import BaseModel, Field, StringConstraints, ValidationError
 from loguru import logger
+
+# 占位内容规则与 writing_context 共用一份，避免两处判断漂移。
+from app.services.writing_context import find_placeholder_fields
 
 # 512K 窗口下可参考最近 15 章
 CHAPTER_OUTLINE_CONTEXT_LIMIT = 15
@@ -75,6 +80,7 @@ class ChapterOutlineGenerator:
         chapter_number: int,
         volume_structure: Optional[Dict[str, Any]] = None,
         writing_brief: Optional[Dict[str, Any]] = None,
+        user_input: str = "",
     ) -> Dict[str, Any]:
         """生成单章章纲
 
@@ -94,6 +100,8 @@ class ChapterOutlineGenerator:
         # 收集上下文（最近 5-15 章前文摘要）
         context_range_start = max(1, chapter_number - CHAPTER_OUTLINE_CONTEXT_LIMIT) if chapter_number > 1 else 1
         context_text = await self._build_context(project_id, chapter_number, context_range_start)
+        if volume_structure:
+            context_text += "\n补充分卷规划（仅执行当前章节所在阶段）:\n" + json.dumps(volume_structure, ensure_ascii=False)[:16000]
 
         brief_text = ""
         if writing_brief:
@@ -111,63 +119,83 @@ class ChapterOutlineGenerator:
 {context_text}
 {brief_text}
 
-## 输出（JSON）
+## 用户本次要求
+{user_input or '按已有规划推进'}
+
+## 策划要求
+遵守总纲、设定及当前章节安排，承接前章已经发生的事件，不要重复前章剧情。
+远期剧情仅作为方向，不得提前兑现。每个关键场景写明具体角色、行动、阻碍与结果。
+信息不足时不要虚构已有事实；没有内容的字段留空字符串 ""，不要写“可选”“（有则填）”这类说明文字。
+pacing_label 必填，只能取三者之一：quest（任务推进）／fire（爆点密集）／constellation（多线并行）。
+antagonist_level 只能取：强／中／弱／无。
+key_scenes 给 3~5 条具体场景；不要把示例里的文字、模板串或候选值列表原样当作内容返回。
+下面的示例只说明字段写法（角色、地点、事件都来自另一个故事），必须全部替换为本书实际的人物、地点与事件，不得沿用示例里的名字和情节。
+
+## 输出（JSON，只输出这个对象，不要代码块和解释）
 {{
-  "goal": "本章目标（20字内）",
-  "conflict": "本章核心冲突",
-  "key_scenes": ["场景1", "场景2", "场景3"],
-  "pov_character": "主视角角色",
-  "locations": ["地点1", "地点2"],
-  "foreshadowing_plant": "伏笔种植（可选）",
-  "foreshadowing_resolve": "伏笔回收（可选）",
-  "word_budget": 3000-5000,
-  "pacing_label": "quest/fire/constellation",
-  "time_anchor": "本章时间点",
-  "time_span": "章内时间跨度",
-  "gap_with_prev": "与上章时间间隔",
-  "countdown_status": "倒计时状态（有则填）",
-  "antagonist_level": "反派层级（强/中/弱/无）"
+  "goal": "夺回被劫的粮车并揪出内应",
+  "conflict": "粮车是诱饵，正面夺回必踩埋伏，而城内断粮只剩三日",
+  "key_scenes": [
+    "林砚在城门口清点残粮，发现押车名单上多出一个不存在的人名",
+    "他借巡夜名义带走名单上的人，用粮袋重量诈出对方袖中的火漆印",
+    "伏兵提前发动，他烧掉自家粮车把埋伏逼出暗巷，城门守住"
+  ],
+  "pov_character": "林砚",
+  "locations": ["青石城门", "粮仓暗巷"],
+  "foreshadowing_plant": "火漆印上的家徽属于三年前被灭门的沈氏",
+  "foreshadowing_resolve": "",
+  "word_budget": 3500,
+  "pacing_label": "quest",
+  "time_anchor": "断粮第三日清晨",
+  "time_span": "一日之内",
+  "gap_with_prev": "紧接上章当夜",
+  "countdown_status": "城内存粮剩余三日",
+  "antagonist_level": "中"
 }}"""
 
         from app.core.json_parser import parse_json
-        try:
-            raw = await self.llm_client.chat(
-                messages=[{"role": "system", "content": "你是章纲策划师，只返回JSON，不要加解释文字。"},
-                          {"role": "user", "content": prompt}],
-                temperature=0.6, max_tokens=2048,
-                response_format={"type": "json_object"},
-            )
-            data = parse_json(raw)
-            logger.info(f"[Layer3] 第{chapter_number}章章纲生成完成: pacing={data.get('pacing_label', 'N/A')}")
-            return data
-
-        except Exception as e:
-            logger.error(f"[Layer3] 章纲生成失败: {e}")
-            return _fallback_outline(chapter_number)
+        messages = [{"role": "system", "content": "你是章纲策划师，只返回JSON，不要加解释文字。"},
+                    {"role": "user", "content": prompt}]
+        for attempt in range(3):
+            try:
+                raw = await self.llm_client.chat(
+                    messages=messages,
+                    temperature=0.6, max_tokens=4096,
+                    response_format={"type": "json_object"},
+                )
+                data = validate_chapter_outline(parse_json(raw))
+                logger.info(f"[Layer3] 第{chapter_number}章章纲生成完成: pacing={data['pacing_label']}")
+                return data
+            except Exception as e:
+                retryable = isinstance(e, (ValueError, httpx.TransportError))
+                reason = "内部处理异常"
+                if isinstance(e, httpx.HTTPStatusError):
+                    status = e.response.status_code
+                    retryable = status in (408, 429) or status >= 500
+                    reason = f"模型接口返回 HTTP {status}"
+                elif isinstance(e, httpx.TimeoutException):
+                    reason = "模型请求超时"
+                elif isinstance(e, httpx.TransportError):
+                    reason = "模型接口连接失败"
+                elif isinstance(e, ValidationError):
+                    details = _format_validation_error(e)
+                    reason = f"章纲字段校验失败：{details}"
+                    messages = messages[:2] + [{"role": "user", "content": f"上次输出字段校验失败：{details}。请修正这些字段并返回完整JSON对象。"}]
+                elif isinstance(e, ValueError):
+                    reason = "模型响应为空、JSON格式错误或包含占位内容"
+                    messages = messages[:2] + [{"role": "user", "content": "上次输出不是有效的完整章纲。请返回完整JSON对象，包含具体目标、冲突、3至5个非空场景、主视角、非空地点、正数字数预算和合法节奏类型，不得使用占位模板。"}]
+                logger.error(f"[Layer3] project={project_id} chapter={chapter_number} attempt={attempt + 1} 异常类型={type(e).__name__}: {reason}")
+                if not retryable or attempt == 2:
+                    raise RuntimeError(f"第{chapter_number}章章纲生成失败：{reason}（{type(e).__name__}），请检查后重试") from e
+                await asyncio.sleep(attempt + 1)
 
     async def _build_context(
         self, project_id: str, chapter_number: int, range_start: int
     ) -> str:
         """构建章纲上下文——DB 查询 + RAG 检索"""
-        lines = []
-
-        # 1. 查询总纲
-        if self.db:
-            try:
-                from app.db.models import Outline
-                with self.db.get_session() as session:
-                    outline = (
-                        session.query(Outline)
-                        .filter_by(project_id=project_id)
-                        .order_by(Outline.created_at.desc())
-                        .first()
-                    )
-                    if outline:
-                        lines.append(f"总纲-主题: {outline.theme or 'N/A'}")
-                        if outline.core_conflict:
-                            lines.append(f"核心冲突: {outline.core_conflict[:200]}")
-            except Exception as e:
-                logger.debug(f"[Layer3] 获取总纲失败: {e}")
+        from app.services.writing_context import load_project_constraints
+        constraints = load_project_constraints(self.db, project_id)
+        lines = [constraints] if constraints else []
 
         # 2. 查询分卷信息 + 节拍表 + 时间线
         if self.db:
@@ -236,6 +264,11 @@ class ChapterOutlineGenerator:
             from app.db.models import Chapter as ChModel
             from app.db.models import Foreshadowing as FsModel
             with self.db.get_session() as session:
+                current = session.query(ChModel).filter_by(project_id=project_id, chapter_number=chapter_number).first()
+                if current:
+                    lines.append(f"当前章节标题: {current.title or ''}")
+                    if current.summary:
+                        lines.append(f"当前章节摘要: {current.summary}")
                 # 最近 5 章的章纲
                 recent_start = max(1, chapter_number - 5)
                 recent_chs = session.query(ChModel).filter(
@@ -250,9 +283,12 @@ class ChapterOutlineGenerator:
                         co = ch.chapter_outline or {}
                         if isinstance(co, str):
                             try: co = json.loads(co)
-                            except: co = {}
+                            except (ValueError, TypeError): pass
                         if isinstance(co, dict):
-                            lines.append(f"第{ch.chapter_number}章「{ch.title or ''}」目标:{co.get('goal', '?')} 冲突:{co.get('conflict', '?')[:50]}")
+                            co = json.dumps(co, ensure_ascii=False)
+                        lines.append(f"第{ch.chapter_number}章「{ch.title or ''}」章纲:\n{str(co)[:6000]}")
+                        if ch.summary:
+                            lines.append(f"已发生剧情摘要: {ch.summary[:6000]}")
                 
                 # 活跃伏笔（未回收的）
                 fss = session.query(FsModel).filter(
@@ -324,20 +360,20 @@ class ChapterOutlineGenerator:
 # ── 模块级工具函数 ──
 
 
-from pydantic import BaseModel, Field
+_NonEmptyText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 
 class _ChapterOutlineSchema(BaseModel):
     """章纲结构化输出"""
-    goal: str = Field(description="本章目标（20字内）")
-    conflict: str = Field(description="本章核心冲突")
-    key_scenes: List[str] = Field(description="关键场景（3~5个）")
-    pov_character: str = Field(description="主视角角色")
-    locations: List[str] = Field(description="出现地点")
+    goal: _NonEmptyText = Field(description="本章目标（20字内）")
+    conflict: _NonEmptyText = Field(description="本章核心冲突")
+    key_scenes: List[_NonEmptyText] = Field(min_length=3, max_length=5, description="关键场景（3~5个）")
+    pov_character: _NonEmptyText = Field(description="主视角角色")
+    locations: List[_NonEmptyText] = Field(min_length=1, description="出现地点")
     foreshadowing_plant: str = Field(default="", description="伏笔种植")
     foreshadowing_resolve: str = Field(default="", description="伏笔回收")
-    word_budget: str = Field(default="3000-5000", description="字数预算")
-    pacing_label: str = Field(default="quest", description="节奏类型: quest/fire/constellation")
+    word_budget: Annotated[int, Field(strict=True, gt=0)] | Annotated[str, StringConstraints(pattern=r"^[1-9]\d*(?:-[1-9]\d*)?$")] = Field(description="字数预算")
+    pacing_label: Literal["quest", "fire", "constellation"] = Field(description="节奏类型")
     time_anchor: str = Field(default="", description="本章时间点")
     time_span: str = Field(default="", description="章内时间跨度")
     gap_with_prev: str = Field(default="", description="与上章时间间隔")
@@ -345,27 +381,23 @@ class _ChapterOutlineSchema(BaseModel):
     antagonist_level: str = Field(default="中", description="反派层级: 强/中/弱/无")
 
 
-def _parse_json(text: str) -> dict:
-    """解析 LLM 返回的 JSON，带正则兜底提取"""
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        match = re.search(r'\{[\s\S]*\}', text)
-        if match:
-            return json.loads(match.group())
-        raise ValueError("无法从AI响应中提取JSON")
+def _format_validation_error(error: ValidationError) -> str:
+    """将 Pydantic 错误压缩成可定位且不包含模型原文的字段提示。"""
+    details = []
+    for item in error.errors(include_url=False, include_input=False):
+        field = ".".join(str(part) for part in item.get("loc", ())) or "root"
+        details.append(f"{field}: {item.get('msg', '值不合法')}")
+    return "；".join(details[:8])
 
 
-def _fallback_outline(chapter_number: int) -> Dict[str, Any]:
-    """章纲生成失败时的兜底——提供有意义的默认值"""
-    return {
-        "goal": f"第{chapter_number}章核心剧情推进",
-        "conflict": f"主角面临的第{chapter_number}章挑战",
-        "key_scenes": [f"第{chapter_number}章关键场景"],
-        "pov_character": "主角",
-        "locations": ["待定"],
-        "foreshadowing_plant": "",
-        "foreshadowing_resolve": "",
-        "word_budget": 3500,
-        "pacing_label": "quest",
-    }
+def validate_chapter_outline(data: Dict[str, Any]) -> Dict[str, Any]:
+    """验证并规范化章纲；无效数据必须抛错，禁止进入正文生成。
+
+    占位内容用 writing_context 的共用规则判断（prompt 模板串、候选值串、历史兜底文案），
+    避免“示例写什么、模型抄什么、校验却只拦旧兜底文案”这种自相矛盾。
+    """
+    result = _ChapterOutlineSchema.model_validate(data).model_dump()
+    placeholders = find_placeholder_fields(result)
+    if placeholders:
+        raise ValueError(f"章纲包含占位内容: {', '.join(placeholders)}")
+    return result

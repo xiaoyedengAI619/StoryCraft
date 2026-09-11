@@ -80,6 +80,90 @@ def preflight(project_root):
             "        cd frontend && npm install"
         )
 
+    # 4) 大模型接口：模型名 / 余额 / 思考模式
+    #    这三样任一不对，应用能起来但"生成"整条链路必失败，因此也在启动前拦下来。
+    notes = []
+    try:
+        from dotenv import dotenv_values
+        import httpx
+
+        env = dotenv_values(env_file) if env_file.exists() else {}
+        api_key = (env.get("DEEPSEEK_API_KEY") or os.getenv("DEEPSEEK_API_KEY") or "").strip()
+        base_url = (env.get("DEEPSEEK_BASE_URL") or os.getenv("DEEPSEEK_BASE_URL") or "https://api.deepseek.com").rstrip("/")
+        model = (env.get("DEEPSEEK_MODEL") or os.getenv("DEEPSEEK_MODEL") or "deepseek-flash").strip()
+
+        if api_key:
+            headers = {"Authorization": f"Bearer {api_key}"}
+            try:
+                resp = httpx.get(f"{base_url}/models", headers=headers, timeout=15)
+                if resp.status_code == 200:
+                    supported = [m.get("id") for m in (resp.json().get("data") or []) if m.get("id")]
+                    if supported and model not in supported:
+                        # 不做硬失败：文档用的 deepseek-v4-flash 这类名字与服务端 /models 不一致，
+                        # 但别名通常仍可用（实测可解析）。这里只提示，避免把能跑的配置拦在门外。
+                        import re as _re
+
+                        candidates = [
+                            _re.sub(r"-v\d+", "", model, count=1),
+                            _re.sub(r"v\d+-", "", model, count=1),
+                        ]
+                        suggestion = next((c for c in candidates if c in supported), None)
+                        hint = f"，建议改成 {suggestion}" if suggestion else ""
+                        notes.append(
+                            f"DEEPSEEK_MODEL={model} 不在 /models 返回的列表（{', '.join(supported)}）中{hint}；"
+                            "别名通常仍可用，但改名后可能直接返回 HTTP 400"
+                        )
+                elif resp.status_code == 401:
+                    problems.append("DEEPSEEK_API_KEY 无效（HTTP 401）。请检查 .env 中的 Key。")
+                else:
+                    notes.append(f"未能确认模型列表（HTTP {resp.status_code}），跳过模型名校验")
+            except Exception as e:
+                notes.append(f"未能连接 {base_url}（{type(e).__name__}），跳过模型名/余额校验；用代理时请确认代理可用")
+
+            try:
+                resp = httpx.get(f"{base_url}/user/balance", headers=headers, timeout=15)
+                if resp.status_code == 200:
+                    payload = resp.json()
+                    infos = payload.get("balance_infos") or []
+                    total = infos[0].get("total_balance") if infos else None
+                    currency = infos[0].get("currency", "") if infos else ""
+                    try:
+                        exhausted = total is not None and float(total) <= 0
+                    except (TypeError, ValueError):
+                        exhausted = False
+                    if payload.get("is_available") is False or exhausted:
+                        problems.append(
+                            f"DeepSeek 余额不足（total_balance={total} {currency}）。生成类接口会返回 HTTP 402。\n"
+                            f"        请先充值后再启动：https://platform.deepseek.com/top_up"
+                        )
+                    else:
+                        notes.append(f"DeepSeek 余额可用：{total} {currency}")
+            except Exception:
+                pass
+    except Exception as e:
+        notes.append(f"跳过大模型接口检查：{e}")
+
+    # 5) 思考模式：默认关闭；显式开启会与工具调用（ReAct）冲突
+    try:
+        sys.path.insert(0, str(project_root))
+        from app.llm.llm_client import deepseek_thinking_mode
+
+        try:
+            mode = deepseek_thinking_mode()
+        except ValueError as e:
+            problems.append(f"{e}\n        请修正或删除 .env 中的 DEEPSEEK_THINKING。")
+            mode = "disabled"
+        if mode == "enabled":
+            problems.append(
+                "DEEPSEEK_THINKING=enabled 与工具调用不兼容：DeepSeek 要求携带 tools 的请求在后续每一轮\n"
+                "        完整回传 reasoning_content，否则返回 HTTP 400，工具链会直接断。\n"
+                "        请删除该配置或设为 disabled（默认）。"
+            )
+        else:
+            notes.append("已显式关闭思考模式（thinking=disabled，避免思维链吃光输出预算）")
+    except Exception as e:
+        notes.append(f"跳过思考模式检查：{e}")
+
     if problems:
         print_header("启动前检查未通过")
         for i, p in enumerate(problems, 1):
@@ -87,7 +171,9 @@ def preflight(project_root):
         print("\n修复后再重新运行本脚本。")
         return False
 
-    print("✓ 启动前检查通过（.env / 模型缓存 / 前端依赖）")
+    print("✓ 启动前检查通过（.env / 模型缓存 / 前端依赖 / 大模型接口）")
+    for note in notes:
+        print(f"  · {note}")
     return True
 
 def start_backend():

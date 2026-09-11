@@ -47,16 +47,20 @@ async def _prepare_context(
     """准备审查所需的上下文"""
     context: Dict[str, Any] = {}
 
-    from app.db.models import Project as ProjectModel
+    from app.db.models import Project as ProjectModel, Chapter
+    from app.services.writing_context import load_project_constraints, read_chapter_outline, format_chapter_outline
+    context["known_settings"] = load_project_constraints(state_manager.db, project_id)
     with state_manager.db.get_session() as session:
         project = session.query(ProjectModel).filter_by(project_id=project_id).first()
         if project and project.config:
-            g = getattr(project.config, 'genre', '')
+            g = project.config.get('genre', '') if isinstance(project.config, dict) else getattr(project.config, 'genre', '')
             context["genre"] = str(g.value) if hasattr(g, 'value') else str(g) if g else ''
-            context["known_settings"] = getattr(project.config, 'world_setting', '') or ''
         else:
-            context["known_settings"] = ""
             context["genre"] = ""
+        chapter = session.query(Chapter).filter_by(project_id=project_id, chapter_number=chapter_number).first()
+        outline = read_chapter_outline(chapter.chapter_outline) if chapter else None
+        if outline:
+            context["chapter_outline"] = format_chapter_outline(outline)
 
     try:
         characters = await entity_manager.list_entities(
@@ -176,11 +180,13 @@ async def review_chapter(
         entity_manager = _get_entity_manager(request)
         state_manager = _get_state_manager(request)
 
-        context = request_body.get("context")
-        if not isinstance(context, dict):
-            context = await _prepare_context(
-                project_id, chapter_number, entity_manager, state_manager
-            )
+        context = await _prepare_context(
+            project_id, chapter_number, entity_manager, state_manager
+        )
+        supplied_context = request_body.get("context")
+        if isinstance(supplied_context, dict):
+            # 用户补充可覆盖参考信息，但不能移除项目设定和本章章纲。
+            context.update({key: value for key, value in supplied_context.items() if key not in ("known_settings", "chapter_outline")})
 
         genre = context.get("genre", "")
 

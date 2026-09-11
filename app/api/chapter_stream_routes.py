@@ -7,8 +7,8 @@ Phase 3: 已接入完整 DAG 管道（保存→数据提取→关系分析→审
 
 from fastapi import APIRouter, HTTPException, Depends, BackgroundTasks, Request
 from fastapi.responses import StreamingResponse
-from typing import AsyncGenerator, Optional
-from pydantic import BaseModel
+from typing import AsyncGenerator, Optional, Literal
+from pydantic import BaseModel, Field
 import json
 import asyncio
 import uuid
@@ -21,6 +21,8 @@ from app.services.data_agent import DataAgent
 from app.services.chapter_generator import ChapterGenerator
 from app.llm.llm_client import LLMClient
 from app.api.chapter_routes import get_chapter_generator
+from app.services.chapter_outline_generator import validate_chapter_outline
+from app.services.writing_context import read_chapter_outline, format_chapter_outline, load_project_constraints
 
 
 router = APIRouter(tags=["chapters-stream"])
@@ -43,6 +45,15 @@ class GenerateChapterResponse(BaseModel):
     hook_type: str
     strand: str
     cool_points_count: int
+
+
+class PostProcessRequest(BaseModel):
+    """按组件补跑后处理；关系分析为增量更新，未实现幂等前不允许重放。"""
+    genre: str = "玄幻"
+    components: list[Literal["data_agent", "quality_agent", "genre_agent", "chapter_linter"]] = Field(
+        default_factory=lambda: ["data_agent", "quality_agent", "genre_agent", "chapter_linter"],
+        min_length=1,
+    )
 
 
 # 依赖注入（从 App State 获取）
@@ -95,78 +106,72 @@ async def generate_chapter_stream(
             if await req.is_disconnected():
                 return
 
-            # Step 1: 生成写作简报
-            logger.info(f"开始生成第 {body.chapter_number} 章的写作简报...")
-            brief = await context_agent.generate_writing_brief(
-                project_id=project_id,
-                chapter_number=body.chapter_number
-            )
-
-            if await req.is_disconnected():
-                return
-
-            try:
-                yield f"data: {json.dumps({'type': 'brief', 'data': brief['task_brief']}, ensure_ascii=False)}\n\n"
-            except (ConnectionError, BrokenPipeError):
-                return
-
-            # Step 2: 确保章纲存在（不存在则自动生成）
+            # Step 1: 确认最终章纲，之后再构建写作简报
             chapter_outline_text = ""
             review_feedback = ""
             word_budget = 0
+            db = getattr(req.app.state, "db", None)
+            chapter_outline_gen = getattr(req.app.state, "chapter_outline_generator", None)
+
+            # 2a. 读取并校验已有章纲
+            existing_outline = None
+            if db:
+                from app.db.models import Chapter as ChModel
+                with db.get_session() as s:
+                    ch = s.query(ChModel).filter_by(
+                        project_id=project_id, chapter_number=body.chapter_number
+                    ).first()
+                    if ch and ch.chapter_outline:
+                        existing_outline = read_chapter_outline(ch.chapter_outline)
+                    s.expunge_all()
+
+            # 2b. 无有效章纲则自动生成；失败必须终止正文生成
+            if not existing_outline:
+                if not chapter_outline_gen:
+                    raise RuntimeError("当前章节没有有效章纲，且章纲生成器未初始化")
+                try:
+                    yield f"data: {json.dumps({'type': 'progress', 'message': f'自动生成第{body.chapter_number}章章纲...'}, ensure_ascii=False)}\n\n"
+                except (ConnectionError, BrokenPipeError):
+                    return
+                outline_data = await chapter_outline_gen.generate(
+                    project_id=project_id,
+                    chapter_number=body.chapter_number,
+                    user_input=body.user_instruction or "",
+                )
+                outline_data = validate_chapter_outline(outline_data)
+                saved = await chapter_outline_gen.save_chapter_outline(
+                    project_id, body.chapter_number, outline_data
+                )
+                if not saved:
+                    raise RuntimeError(f"第{body.chapter_number}章章纲保存失败，正文生成已停止")
+                existing_outline = outline_data
+                logger.info(f"第{body.chapter_number}章章纲自动生成完成")
+
+            # Step 2: 简报与正文均使用本次确认的章纲，避免混入旧任务
+            chapter_outline_text = format_chapter_outline(existing_outline)
+            brief = await context_agent.generate_writing_brief(
+                project_id=project_id,
+                chapter_number=body.chapter_number,
+                chapter_outline=existing_outline,
+            )
+            if await req.is_disconnected():
+                return
             try:
-                db = getattr(req.app.state, "db", None)
-                chapter_outline_gen = getattr(req.app.state, "chapter_outline_generator", None)
+                yield f"data: {json.dumps({'type': 'brief', 'data': brief['task_brief']}, ensure_ascii=False)}\n\n"
+            except (ConnectionError, BrokenPipeError):
+                # 客户端已断开：与其它 yield 保持一致，直接收工而不是走进错误分支
+                return
+            task = brief.get("task_brief", {})
+            review_context = {
+                "known_settings": task.get("project_constraints", "") + "\n" + json.dumps(task.get("world_constraints", {}), ensure_ascii=False),
+                "chapter_outline": chapter_outline_text,
+                "genre": body.genre,
+            }
 
-                # 2a. 读取已有章纲
-                existing_outline = None
-                if db:
-                    from app.db.models import Chapter as ChModel
-                    with db.get_session() as s:
-                        ch = s.query(ChModel).filter_by(
-                            project_id=project_id, chapter_number=body.chapter_number
-                        ).first()
-                        if ch and ch.chapter_outline:
-                            co = ch.chapter_outline
-                            if isinstance(co, str):
-                                try: co = json.loads(co)
-                                except: co = {}
-                            if isinstance(co, dict) and co.get("goal"):
-                                existing_outline = co
-                        s.expunge_all()
-
-                # 2b. 无章纲则自动生成
-                if not existing_outline and chapter_outline_gen:
-                    try:
-                        yield f"data: {json.dumps({'type': 'progress', 'message': f'自动生成第{body.chapter_number}章章纲...'}, ensure_ascii=False)}\n\n"
-                    except (ConnectionError, BrokenPipeError):
-                        return
-                    outline_data = await chapter_outline_gen.generate(
-                        project_id=project_id,
-                        chapter_number=body.chapter_number,
-                    )
-                    await chapter_outline_gen.save_chapter_outline(
-                        project_id, body.chapter_number, outline_data
-                    )
-                    existing_outline = outline_data
-                    logger.info(f"第{body.chapter_number}章章纲自动生成完成")
-                elif not existing_outline:
-                    logger.warning(f"第{body.chapter_number}章无章纲且生成器未初始化，使用 ContextAgent 兜底")
-
-                # 2c. 格式化章纲文本
-                if existing_outline:
-                    chapter_outline_text = (
-                        f"本章目标: {existing_outline.get('goal', '')}\n"
-                        f"核心冲突: {existing_outline.get('conflict', '')}\n"
-                        f"关键场景: {', '.join(existing_outline.get('key_scenes', []))}\n"
-                        f"主视角: {existing_outline.get('pov_character', '')}\n"
-                        f"地点: {', '.join(existing_outline.get('locations', []))}\n"
-                        f"节奏类型: {existing_outline.get('pacing_label', '')}\n"
-                        f"反派层级: {existing_outline.get('antagonist_level', '')}"
-                    )
-
-                # 2d. 查询上一章审查反馈
+            # 2d. 查询上一章审查反馈（失败不影响已验证的章纲）
+            try:
                 if db and body.chapter_number > 1:
+                    from app.db.models import Chapter as ChModel
                     from app.db.models import ReviewMetric
                     from sqlalchemy import and_ as sa_and
                     with db.get_session() as s:
@@ -202,7 +207,7 @@ async def generate_chapter_stream(
                                 review_feedback = f"上一章质量评分 {avg:.0f}/100。主要问题：{'；'.join(flat_issues) or '质量不达标'}。请在本章中避免这些问题。"
                         s.expunge_all()
             except Exception as e:
-                logger.warning(f"章纲/审查准备过程异常（非致命）: {e}")
+                logger.warning(f"上一章审查反馈读取失败（非致命）: {e}")
 
             # 字数预算
             wc = getattr(req.app.state, "word_count_controller", None)
@@ -262,6 +267,7 @@ async def generate_chapter_stream(
                 chapter_id=chapter_id,
                 chapter_content=full_content,
                 genre=body.genre,
+                review_context=review_context,
             )
 
             # 发送后处理结果
@@ -298,6 +304,32 @@ async def generate_chapter_stream(
     )
 
 
+@router.post("/{chapter_number}/post-process")
+async def rerun_chapter_post_processing(
+    project_id: str,
+    chapter_number: int,
+    req: Request,
+    body: PostProcessRequest,
+    chapter_gen: ChapterGenerator = Depends(get_chapter_generator),
+):
+    """补跑指定组件；关系分析暂不支持重试，避免重复增加关系强度。"""
+    chapter = await chapter_gen.get_chapter_by_number(project_id, chapter_number)
+    if not chapter:
+        raise HTTPException(status_code=404, detail="章节不存在")
+    content = chapter.get("content", "")
+    if not content.strip():
+        raise HTTPException(status_code=400, detail="章节正文为空，无法执行后处理")
+    return await _run_post_processing(
+        req=req,
+        project_id=project_id,
+        chapter_number=chapter_number,
+        chapter_id=chapter["chapter_id"],
+        chapter_content=content,
+        genre=body.genre,
+        components=set(body.components),
+    )
+
+
 def _build_generation_prompt(
     chapter_number: int,
     brief: dict,
@@ -314,7 +346,7 @@ def _build_generation_prompt(
     if chapter_outline:
         sections.append(f"""
 **章纲要求（必须严格遵循）：**
-{chapter_outline[:2000]}
+{chapter_outline}
 """)
 
     if user_instruction:
@@ -385,6 +417,8 @@ async def _run_post_processing(
     chapter_id: str,
     chapter_content: str,
     genre: str = "玄幻",
+    review_context: Optional[dict] = None,
+    components: Optional[set[str]] = None,
 ) -> dict:
     """
     执行完整后处理管道（DataAgent + RelationshipAgent + QualityAgent + GenreAgent + Linter）
@@ -398,6 +432,9 @@ async def _run_post_processing(
         "relationship": None,
         "review": None,
         "lint_issues": 0,
+        "status": "success",
+        "failed_components": [],
+        "failures": [],
     }
 
     app_state = req.app.state
@@ -408,8 +445,31 @@ async def _run_post_processing(
     chapter_linter = getattr(app_state, "chapter_linter", None)
     entity_manager = getattr(app_state, "entity_manager", None)
     state_manager = getattr(app_state, "state_manager", None)
+    if components is not None:
+        data_agent = data_agent if "data_agent" in components else None
+        relationship_agent = relationship_agent if "relationship_agent" in components else None
+        quality_agent = quality_agent if "quality_agent" in components else None
+        genre_agent = genre_agent if "genre_agent" in components else None
+        chapter_linter = chapter_linter if "chapter_linter" in components else None
+        result["requested_components"] = sorted(components)
 
     parallel_tasks = []
+
+    def record_failure(component: str, error: Exception) -> None:
+        logger.error(f"{component} 后处理失败: {error}")
+        # 真实错误原文必须回传：只给错误类型和固定文案，用户无法判断是自己配错了什么、
+        # 还是模型/索引抽风，也无从决定要不要重试。
+        detail = str(error).strip() or type(error).__name__
+        result["failures"].append({
+            "component": component,
+            "error_type": type(error).__name__,
+            "message": detail[:300],
+            "hint": (
+                "关系分析含增量写入，暂不支持直接重试"
+                if component == "relationship_agent"
+                else f'可通过 POST /chapters/{chapter_number}/post-process 指定 components=["{component}"] 重试'
+            ),
+        })
 
     # DataAgent 处理
     if data_agent:
@@ -422,7 +482,7 @@ async def _run_post_processing(
                     genre=genre,
                 )
             except Exception as e:
-                logger.error(f"DataAgent 后处理失败: {e}")
+                record_failure("data_agent", e)
                 return None
         parallel_tasks.append(("data", run_data()))
 
@@ -437,7 +497,7 @@ async def _run_post_processing(
                     chapter_content=chapter_content,
                 )
             except Exception as e:
-                logger.error(f"RelationshipAgent 后处理失败: {e}")
+                record_failure("relationship_agent", e)
                 return None
         parallel_tasks.append(("relationship", run_relationship()))
 
@@ -446,7 +506,18 @@ async def _run_post_processing(
         async def run_quality():
             try:
                 import asyncio
-                ctx = {}
+                ctx = dict(review_context or {})
+                if review_context is None:
+                    db = getattr(app_state, "db", None)
+                    ctx["known_settings"] = load_project_constraints(db, project_id)
+                    ctx["genre"] = genre
+                    if db:
+                        from app.db.models import Chapter
+                        with db.get_session() as session:
+                            chapter = session.query(Chapter).filter_by(project_id=project_id, chapter_number=chapter_number).first()
+                            outline = read_chapter_outline(chapter.chapter_outline) if chapter else None
+                            if outline:
+                                ctx["chapter_outline"] = format_chapter_outline(outline)
                 if entity_manager and state_manager:
                     try:
                         characters = await entity_manager.list_entities(project_id, "character")
@@ -462,7 +533,7 @@ async def _run_post_processing(
                     context=ctx,
                 )
             except Exception as e:
-                logger.error(f"QualityAgent 后处理失败: {e}")
+                record_failure("quality_agent", e)
                 return None
         parallel_tasks.append(("quality", run_quality()))
 
@@ -476,7 +547,7 @@ async def _run_post_processing(
                     chapter_number=chapter_number,
                 )
             except Exception as e:
-                logger.error(f"GenreAgent 后处理失败: {e}")
+                record_failure("genre_agent", e)
                 return None
         parallel_tasks.append(("genre", run_genre()))
 
@@ -485,6 +556,10 @@ async def _run_post_processing(
         names, coros = zip(*parallel_tasks)
         results_list = await asyncio.gather(*coros)
         for name, res in zip(names, results_list):
+            if isinstance(res, dict) and res.get("error"):
+                component = {"data": "data_agent", "relationship": "relationship_agent", "quality": "quality_agent", "genre": "genre_agent"}[name]
+                record_failure(component, ValueError(str(res["error"])))
+                res = None
             if name == "data":
                 result["data_agent"] = res
             elif name == "relationship":
@@ -515,7 +590,7 @@ async def _run_post_processing(
                 for i in lint_issues
             ]
         except Exception as e:
-            logger.error(f"Lint 后处理失败: {e}")
+            record_failure("chapter_linter", e)
 
     # 合并审查结果
     quality_res = result.get("quality")
@@ -523,7 +598,12 @@ async def _run_post_processing(
     if quality_res or genre_res:
         result["review"] = _merge_review(quality_res, genre_res)
 
-    logger.info(f"后处理管道完成: 第{chapter_number}章")
+    result["failed_components"] = [item["component"] for item in result["failures"]]
+    if result["failures"]:
+        result["status"] = "partial_failed"
+        logger.warning(f"后处理管道部分失败: 第{chapter_number}章, components={result['failed_components']}")
+    else:
+        logger.info(f"后处理管道完成: 第{chapter_number}章")
     return result
 
 

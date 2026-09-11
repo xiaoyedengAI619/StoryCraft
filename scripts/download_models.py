@@ -17,6 +17,15 @@ import os
 import sys
 from pathlib import Path
 
+# 本脚本的用途就是联网下载，必须**在导入 app 之前**解除离线策略：
+# app 包会在导入时（app/__init__.py）按环境变量决定是否置 HF_HUB_OFFLINE=1，
+# 一旦置上，huggingface_hub 的常量就被固化，本进程再也无法下载。
+os.environ["ALLOW_MODEL_DOWNLOAD"] = "1"
+if os.getenv("HF_HUB_OFFLINE", "").strip().lower() in ("1", "true", "yes", "on"):
+    print("注意：检测到环境变量 HF_HUB_OFFLINE=1，下载脚本已临时覆盖为联网模式。")
+os.environ.pop("HF_HUB_OFFLINE", None)
+os.environ.pop("TRANSFORMERS_OFFLINE", None)
+
 # 允许直接以脚本方式运行（把项目根加入 sys.path）
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 

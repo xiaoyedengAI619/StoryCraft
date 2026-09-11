@@ -60,7 +60,8 @@ class ContextAgent:
     async def generate_writing_brief(
         self,
         project_id: str,
-        chapter_number: int
+        chapter_number: int,
+        chapter_outline: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         生成创作任务书
@@ -80,7 +81,7 @@ class ContextAgent:
             logger.info(f"开始生成第 {chapter_number} 章的创作任务书...")
 
             # Step 1: 收集基础信息
-            basic_info = await self._collect_basic_info(project_id, chapter_number)
+            basic_info = await self._collect_basic_info(project_id, chapter_number, chapter_outline)
 
             # Step 1.5: 加载世界设定硬约束（"设定即物理"）
             world_constraints = await self._load_world_constraints(project_id)
@@ -133,7 +134,8 @@ class ContextAgent:
     async def _collect_basic_info(
         self,
         project_id: str,
-        chapter_number: int
+        chapter_number: int,
+        chapter_outline: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """收集基础信息"""
         logger.info("收集基础信息...")
@@ -141,8 +143,10 @@ class ContextAgent:
         # 1. 获取项目配置
         project = await self.project_manager.get_project(project_id)
 
-        # 2. 获取大纲（简化版，实际应该从 outline 表获取）
-        outline = await self._get_chapter_outline(project_id, chapter_number)
+        # 2. 使用本次确认的章纲，并读取共享大纲与世界设定
+        outline = chapter_outline if chapter_outline is not None else await self._get_chapter_outline(project_id, chapter_number)
+        from app.services.writing_context import load_project_constraints
+        project_constraints = load_project_constraints(self.db, project_id)
 
         # 3. 获取出场人物
         characters = await self._get_chapter_characters(project_id)
@@ -168,6 +172,7 @@ class ContextAgent:
             "characters": characters,
             "project_state": project_state,
             "project_definition_ctx": project_definition_ctx,
+            "project_constraints": project_constraints,
         }
 
     async def _collect_context(
@@ -261,6 +266,7 @@ class ContextAgent:
 
             # 板块 4b：世界设定硬约束（"设定即物理"防幻觉）
             "world_constraints": world_constraints or {},
+            "project_constraints": basic_info.get("project_constraints", ""),
 
             # 板块 5：时间约束
             "time_constraints": await self._build_time_constraints(
@@ -399,14 +405,9 @@ class ContextAgent:
                     project_id=project_id, chapter_number=chapter_number
                 ).first()
                 if chapter and chapter.chapter_outline:
-                    import json
-                    co = chapter.chapter_outline
-                    if isinstance(co, str) and co.strip():
-                        try:
-                            co = json.loads(co)
-                        except json.JSONDecodeError:
-                            co = None
-                    if isinstance(co, dict) and co.get("goal"):
+                    from app.services.writing_context import read_chapter_outline
+                    co = read_chapter_outline(chapter.chapter_outline)
+                    if co:
                         logger.info(f"从 Chapter 表加载第{chapter_number}章章纲: goal={co.get('goal', '')[:30]}")
                         session.expunge_all()
                         return co
@@ -1233,7 +1234,7 @@ class ContextAgent:
             )
 
         # 使用模板生成完整输出
-        return ContextAgentTemplate.build_complete_brief(
+        formatted = ContextAgentTemplate.build_complete_brief(
             task_brief_params=task_brief_params,
             contract_params=contract_params,
             execution_params=execution_params,
@@ -1242,6 +1243,13 @@ class ContextAgent:
             hot_section=hot_section,
             memory_section=memory_section,
         )
+        import json
+        constraints = task_brief.get("world_constraints") or {}
+        return "\n\n".join(part for part in (
+            task_brief.get("project_constraints", ""),
+            "## 世界观硬约束（必须遵守）\n" + json.dumps(constraints, ensure_ascii=False) if constraints else "",
+            formatted,
+        ) if part)
 
     # ==================== 新增：整合状态系统的方法 ====================
 

@@ -339,11 +339,10 @@ async def send_message_stream(
 
             # 2. 如果图可用，流式执行
             if agent._graph is not None:
-                novel_context = session.novel_context
-                if not novel_context or not novel_context.get("title"):
-                    novel_context = await agent.assemble_context(session.project_id)
+                novel_context = await agent.assemble_context(session.project_id)
+                session.novel_context = novel_context
 
-                config = {"configurable": {"thread_id": session.project_id}}
+                config = {"configurable": {"thread_id": session_id}}
                 graph_input = {
                     "project_id": session.project_id,
                     "user_message": req.message,
@@ -352,14 +351,27 @@ async def send_message_stream(
                 }
 
                 # 注入历史消息
-                for msg in session.messages[-10:]:
+                for msg in session.messages[:-1][-10:]:
                     role = "assistant" if msg.role == "agent" else msg.role
                     graph_input["messages"].append(
-                        ("user" if role == "user" else "assistant", msg.content[:500])
+                        ("user" if role == "user" else "assistant", msg.content)
                     )
+
+                # 与普通聊天使用同一会话检查点，待确认时不得启动新计划覆盖旧计划。
+                snapshot = await agent._graph.aget_state(config)
+                if any(getattr(task, "interrupts", ()) for task in (snapshot.tasks or [])):
+                    from langgraph.types import Command
+                    decision = req.message.strip().lower().strip("。！!，, ")
+                    if decision in agent.CONFIRM_KEYWORDS:
+                        graph_input = Command(resume={"approved": True})
+                    elif any(word in decision for word in agent.REJECT_KEYWORDS):
+                        graph_input = Command(resume={"approved": False})
+                    else:
+                        graph_input = None
 
                 final_response = ""
                 task_proposals = []
+                execution_failed = False
 
                 # 使用 astream 获取每个节点的输出
                 async for event in agent._graph.astream(graph_input, config, stream_mode="updates"):
@@ -376,6 +388,7 @@ async def send_message_stream(
                     elif node_name == "execute_step":
                         current = node_data.get("current_step", 0)
                         plan = node_data.get("plan", [])
+                        execution_failed = execution_failed or any(step.get("status") == "error" for step in plan)
                         if current > 0 and plan:
                             step = plan[current - 1]
                             yield f"data: {json.dumps({'type': 'step_done', 'data': {'step': step.get('step'), 'tool': step.get('tool'), 'description': step.get('description'), 'status': step.get('status'), 'result': str(step.get('result', ''))[:500]}}, ensure_ascii=False)}\n\n"
@@ -441,6 +454,11 @@ async def send_message_stream(
 
                 # 记录 AI 回复
                 if final_response:
+                    from langgraph.types import Command
+                    if isinstance(graph_input, Command):
+                        for proposal in session.task_proposals:
+                            if proposal.status == "pending":
+                                proposal.status = "failed" if execution_failed else ("executed" if graph_input.resume["approved"] else "cancelled")
                     ai_msg = Message(role="agent", content=final_response)
                     session.messages.append(ai_msg)
                     _save_session(session)
@@ -499,7 +517,7 @@ async def resume_graph(
         # 确认/拒绝后，更新 session 中提案状态
         for p in session.task_proposals:
             if getattr(p, 'status', '') == 'pending':
-                p.status = 'executed' if approved else 'cancelled'
+                p.status = response.message.metadata.get("execution_status", "failed")
 
         _save_session(session)
 
@@ -544,7 +562,7 @@ async def resume_graph_stream(
                 # 更新提案状态
                 for p in session.task_proposals:
                     if getattr(p, 'status', '') == 'pending':
-                        p.status = 'executed' if approved else 'cancelled'
+                        p.status = event["data"].get("execution_status", "failed")
                 _save_session(session)
 
     return StreamingResponse(event_stream(), media_type="text/event-stream")
@@ -597,14 +615,14 @@ async def execute_task(
                             novel_context=session.novel_context,
                             session_id=session_id,
                         )
-                        proposal.status = "executed"
+                        proposal.status = response.message.metadata.get("execution_status", "failed")
                         proposal.result = {"message": response.message.content}
                         _save_session(session)
                         return {
                             "success": True,
                             "data": {
                                 "task_id": task_id,
-                                "status": "executed",
+                                "status": proposal.status,
                                 "message": response.message.content,
                             },
                         }
@@ -621,14 +639,14 @@ async def execute_task(
                     novel_context=session.novel_context,
                     session_id=session_id,
                 )
-                proposal.status = "executed"
+                proposal.status = response.message.metadata.get("execution_status", "failed")
                 proposal.result = {"message": response.message.content}
                 _save_session(session)
                 return {
                     "success": True,
                     "data": {
                         "task_id": task_id,
-                        "status": "executed",
+                        "status": proposal.status,
                         "message": response.message.content,
                     },
                 }
