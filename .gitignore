@@ -41,6 +41,10 @@ data/
 *.db
 *.sqlite
 
+# 用户的小说正文（运行时生成，属于使用者自己的创作内容，不进仓库）
+# 后端保存章节时会自行 mkdir，全新 clone 没有该目录也能正常运行。
+projects/
+
 # Logs
 *.log
 logs/
