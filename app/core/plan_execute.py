@@ -384,6 +384,45 @@ async def make_plan_node(state: PlanExecuteState) -> dict:
         }
 
 
+def _ensure_entity_extraction(plan: list) -> tuple[list, bool]:
+    """写正文的计划必须包含 extract_entities（防幻觉定律③：新实体必须注册）。
+
+    为什么由代码补而不是靠提示词：模型经常把"生成并保存正文"当成终点，
+    于是正文里新出现的角色/地点永远不进实体图谱，后续检索、审查、防幻觉全部失真。
+    这里在计划校验阶段确定性地补一步，而不是再让模型重规划（重试可能又漏）。
+
+    Returns:
+        (可能被追加过步骤的 plan, 是否追加)
+    """
+    write_tools = {"save_chapter", "generate_chapter_content"}
+    if not any(step.get("tool") in write_tools for step in plan):
+        return plan, False
+    if any(step.get("tool") == "extract_entities" for step in plan):
+        return plan, False
+
+    # 需要章节号；从写步骤的参数里取，取不到就不补（补了也无法执行）
+    chapter_number = None
+    for step in plan:
+        args = step.get("args") or {}
+        if step.get("tool") in write_tools and args.get("chapter_number") is not None:
+            chapter_number = args["chapter_number"]
+            break
+    if chapter_number is None:
+        logger.info("[ValidatePlan] 写正文但拿不到 chapter_number，跳过自动补 extract_entities")
+        return plan, False
+
+    new_plan = list(plan)
+    new_plan.append({
+        "step": len(plan) + 1,
+        "tool": "extract_entities",
+        "args": {"project_id": "", "chapter_number": chapter_number},
+        "description": f"注册第 {chapter_number} 章新出现的实体（新实体必须注册）",
+        "permission_level": 2,
+    })
+    logger.info(f"[ValidatePlan] 自动补一步 extract_entities（第 {chapter_number} 章）")
+    return new_plan, True
+
+
 async def validate_plan_node(state: PlanExecuteState) -> dict:
     """校验计划合理性（5 项检查，对齐 ARCHITECTURE_REDESIGN.md §3 validate_plan）
 
@@ -462,6 +501,9 @@ async def validate_plan_node(state: PlanExecuteState) -> dict:
             }
         logger.info(f"[ValidatePlan] 计划有建议: {issues}")
 
+    auto_plan, appended = _ensure_entity_extraction(plan)
+    if appended:
+        return {"plan": auto_plan, "plan_valid": True, "plan_retry_count": 0}
     return {"plan_valid": True, "plan_retry_count": 0}
 
 
@@ -653,6 +695,13 @@ async def chat_reply_node(state: PlanExecuteState) -> dict:
     ctx_parts = []
     if novel_ctx.get("project_constraints"):
         ctx_parts.append(novel_ctx["project_constraints"])
+    # 长期记忆以带来源标记的独立块注入（区别于"用户刚说的话"），并限定条数与长度
+    if novel_ctx.get("long_term_memory"):
+        ctx_parts.append(
+            "<memory source=\"long_term\">\n"
+            f"{fit_text(novel_ctx['long_term_memory'], 1200, '长期记忆')}\n"
+            "</memory>\n（以上是系统检索到的历史记忆，与用户当前发言区分开）"
+        )
     # 上一轮计划未通过校验时，让回复知道原因（否则只会给出无上下文的兜底回答）
     if state.get("plan_rejection_reason"):
         ctx_parts.append(f"上一轮计划未执行：{state['plan_rejection_reason']}")

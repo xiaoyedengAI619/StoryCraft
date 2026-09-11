@@ -267,7 +267,12 @@ async def generate_chapter_content(
             content=content,
         )
 
-        return f"第{chapter_number}章生成完成（{len(content)} 字）"
+        return (
+            f"第{chapter_number}章生成完成（{len(content)} 字）。\n"
+            f"⚠️ 尚未做实体抽取与一致性校验（新实体必须注册）：请紧接着调用 "
+            f"extract_entities（project_id={project_id}, chapter_number={chapter_number}），"
+            f"否则本章出现的新角色/地点不会进实体图谱，后续检索与审查都会失真。"
+        )
     except Exception as e:
         logger.error(f"生成章节失败: {e}")
         return f"生成失败: {e}"
@@ -309,14 +314,19 @@ async def save_chapter(
                 title=title or f"第{chapter_number}章",
                 content=content,
             )
-            return f"第 {chapter_number} 章已保存（chapter_id: {chapter_id}）"
+            saved_receipt = f"第 {chapter_number} 章已保存（chapter_id: {chapter_id}）"
         else:
             # 直接写文件作为 fallback
             from pathlib import Path
             chapter_path = Path(f"data/projects/{project_id}/chapters/chapter_{chapter_number:04d}.md")
             chapter_path.parent.mkdir(parents=True, exist_ok=True)
             chapter_path.write_text(content, encoding="utf-8")
-            return f"第 {chapter_number} 章已保存到 {chapter_path}"
+            saved_receipt = f"第 {chapter_number} 章已保存到 {chapter_path}（未落库）"
+        return (
+            f"{saved_receipt}\n"
+            f"⚠️ 尚未做实体抽取与一致性校验（新实体必须注册）：请紧接着调用 "
+            f"extract_entities（project_id={project_id}, chapter_number={chapter_number}）。"
+        )
     except Exception as e:
         logger.error(f"保存章节失败: {e}")
         return f"保存失败: {e}"
@@ -326,16 +336,19 @@ async def save_chapter(
 async def extract_entities(
     project_id: str,
     chapter_number: int,
-    chapter_content: str,
+    chapter_content: str = "",
 ) -> str:
-    """从章节中提取实体、关系变更、伏笔、状态变化。
+    """从章节中提取实体、关系变更、伏笔、状态变化（新实体必须注册）。
 
-    必须在 save_chapter 之后调用。
+    必须在 save_chapter / generate_chapter_content 之后调用。
+    正文不传则由本工具自己按 chapter_number 从库里读——
+    以前强制要求把整章正文当参数传，而正文是上游工具内部生成的，
+    planner 根本拿不到，实际调用时只能传空字符串，于是这一步形同虚设。
 
     参数:
         project_id: 项目ID
         chapter_number: 章节编号
-        chapter_content: 章节正文内容
+        chapter_content: 章节正文（可选，留空则从数据库读取）
     """
     services = _services()
     data_agent = services.get("data_agent")
@@ -343,19 +356,42 @@ async def extract_entities(
     if not data_agent:
         return "错误：data_agent 未注入"
 
+    content = (chapter_content or "").strip()
+
+    if not content:
+        chapter_gen = services.get("chapter_generator")
+        if chapter_gen:
+            try:
+                chapter = await chapter_gen.get_chapter_by_number(project_id, chapter_number)
+                content = str((chapter or {}).get("content") or "").strip()
+            except Exception as e:
+                logger.warning(f"[extract_entities] 读取第 {chapter_number} 章正文失败: {e}")
+        if not content:
+            return (
+                f"错误：第 {chapter_number} 章没有可分析的正文（库里为空且未传 chapter_content）。"
+                f"请先 save_chapter 或传入 chapter_content。"
+            )
+
     try:
         result = await data_agent.process_chapter(
             project_id=project_id,
             chapter_number=chapter_number,
-            chapter_content=chapter_content,
+            chapter_content=content,
         )
-        return (
-            f"实体提取完成：\n"
-            f"  新实体: {result.get('entities_count', 0)} 个\n"
+        if result.get("status") == "cached":
+            return f"实体提取跳过：第 {chapter_number} 章内容未变化（{result.get('reason', '')}）"
+        warnings = result.get("warnings") or []
+        receipt = (
+            f"实体提取完成（第 {chapter_number} 章，分析 {len(content)} 字）：\n"
+            f"  新实体: {result.get('entities', 0)} 个\n"
             f"  伏笔种植: {result.get('foreshadowing_planted', 0)}\n"
             f"  伏笔回收: {result.get('foreshadowing_resolved', 0)}\n"
-            f"  Strand: {result.get('strand', 'N/A')}"
+            f"  Strand: {result.get('strand', 'N/A')}\n"
+            f"  钩子: {(result.get('hook') or {}).get('type', 'N/A') if isinstance(result.get('hook'), dict) else result.get('hook', 'N/A')}"
         )
+        if warnings:
+            receipt += f"\n  ⚠️ 提示: {'；'.join(str(w) for w in warnings[:3])}"
+        return receipt
     except Exception as e:
         logger.error(f"提取实体失败: {e}")
         return f"提取失败: {e}"

@@ -5,6 +5,7 @@
 
 import json
 import os
+from datetime import datetime
 from pathlib import Path
 from fastapi import APIRouter, HTTPException, Request, Depends, Body
 from fastapi.responses import StreamingResponse
@@ -39,6 +40,128 @@ def _session_path(session_id: str) -> Path:
 
 # DB 引用（启动时注入，由 main.py lifespan 调用 set_db_manager）
 _db_mgr = None
+
+# ── 对话历史的窗口与摘要 ──
+# 以前每次只把 session.messages[-10:] 送进模型，更早的内容无声消失；
+# 40 轮以后的话题等于永久失忆，模型还会以为"我们才聊了几句"。
+HISTORY_WINDOW = 10       # 最近这么多条消息保留原文
+HISTORY_SUMMARY_TRIGGER = 24   # 超过这么多条才开始压缩（避免短会话也花一次 LLM）
+HISTORY_SUMMARY_MAX_CHARS = 1200   # 摘要本身的长度上限
+
+
+def _role_of(msg) -> str:
+    role = getattr(msg, "role", "user")
+    return "assistant" if role == "agent" else role
+
+
+async def _summarize_history(agent, older_messages: list) -> str:
+    """把较早的对话压成摘要（保留关键决策、专有名词、用户偏好）。"""
+    if not older_messages:
+        return ""
+    lines = []
+    for msg in older_messages:
+        role = "用户" if _role_of(msg) == "user" else "助手"
+        lines.append(f"{role}: {getattr(msg, 'content', '')}")
+    text = "\n".join(lines)[:8000]
+
+    prompt = (
+        "把下面的小说创作对话压缩成要点摘要，供后续对话继续使用。\n"
+        "必须保留：用户明确提出的设定/偏好/修改指令、已确认的剧情决定、"
+        "出现过的角色名与地名（逐字保留，不要改写）、未完成的待办。\n"
+        "不要编造原文没有的信息；用中文，条目式，控制在 300 字内。\n\n"
+        f"对话：\n{text}"
+    )
+    llm = getattr(agent, "llm_client", None)
+    if llm is None:
+        return ""
+    try:
+        summary = await llm.chat(messages=[{"role": "user", "content": prompt}], temperature=0.3, max_tokens=600)
+        return (summary or "").strip()[:HISTORY_SUMMARY_MAX_CHARS]
+    except Exception as e:
+        logger.warning(f"[对话] 历史摘要生成失败，本次用占位说明: {e}")
+        return ""
+
+
+async def build_model_history(agent, session) -> list[tuple[str, str]]:
+    """构造送进模型的历史：滚动摘要 + 最近窗口（+ 显式省略声明）。
+
+    要点（对齐业界做法）：
+      - 长会话"先摘要后截断"，而不是直接砍掉；
+      - 摘要只对新增的旧消息增量生成，不每次重摘（避免摘要漂移）；
+      - 无论能否生成摘要，都要显式告诉模型"更早的消息被省略了"，
+        否则模型会把"看不到上下文"误判成"用户的内容有问题"。
+    """
+    messages = list(session.messages)
+    if messages and _role_of(messages[-1]) == "user":
+        messages = messages[:-1]   # 本轮用户消息由 graph_input 单独带上
+
+    if len(messages) <= HISTORY_WINDOW:
+        return [(_role_of(m), getattr(m, "content", "")) for m in messages]
+
+    recent = messages[-HISTORY_WINDOW:]
+    older = messages[:-HISTORY_WINDOW]
+
+    ctx = dict(session.novel_context or {})
+    summary = str(ctx.get("history_summary") or "")
+    summarized_count = int(ctx.get("history_summarized_count") or 0)
+
+    if len(older) > summarized_count and len(messages) >= HISTORY_SUMMARY_TRIGGER:
+        new_part = await _summarize_history(agent, older[summarized_count:])
+        if new_part:
+            summary = f"{summary}\n{new_part}".strip() if summary else new_part
+            ctx["history_summary"] = summary
+        ctx["history_summarized_count"] = len(older)
+        ctx["history_summary_updated_at"] = datetime.now().isoformat()
+        session.novel_context = ctx
+
+    prefix: list[tuple[str, str]] = []
+    if summary:
+        prefix.append((
+            "system",
+            f"[会话历史摘要] 更早的 {len(older)} 条消息已压缩，以下是其要点：\n{summary}",
+        ))
+    else:
+        prefix.append((
+            "system",
+            f"（更早的 {len(older)} 条消息已省略，未生成摘要；如需旧内容请让用户重述要点）",
+        ))
+
+    return prefix + [(_role_of(m), getattr(m, "content", "")) for m in recent]
+
+
+async def attach_long_term_memory(session, query: str) -> None:
+    """把长期语义记忆检索结果挂到会话上下文（带来源标记）。
+
+    以前 Tier2 记忆只在章节生成时读、在对话里既不读也不写，等于没有。
+    """
+    if not query.strip():
+        return
+    try:
+        from app.core.memory import get_memory_manager
+
+        manager = get_memory_manager()
+        if manager is None:
+            return
+        hits = await manager.search_semantic(query=query, project_id=session.project_id, top_k=3)
+    except Exception as e:
+        logger.warning(f"[对话] 长期记忆检索失败（非致命）: {e}")
+        return
+    if not hits:
+        return
+
+    lines = []
+    for hit in hits[:3]:
+        content = str(hit.get("content") or "").strip().replace("\n", " ")
+        if not content:
+            continue
+        lines.append(
+            f"- {content[:300]}（来源: {hit.get('memory_type') or '长期记忆'}"
+            f"{f'，相关度 {hit.get('score'):.2f}' if isinstance(hit.get('score'), (int, float)) else ''}）"
+        )
+    if lines:
+        ctx = dict(session.novel_context or {})
+        ctx["long_term_memory"] = "\n".join(lines)
+        session.novel_context = ctx
 
 
 def set_db_manager(db_mgr):
@@ -267,12 +390,16 @@ async def send_message(
         if session.title == "新对话" and len(session.messages) == 1:
             session.title = req.message.strip()[:30]
 
+        # 三层记忆：长期语义记忆检索 + 长会话滚动摘要（替代"只取最近 10 条"）
+        await attach_long_term_memory(session, req.message)
+        model_history = await build_model_history(agent, session)
+
         # Agent 使用 LangGraph 图处理
         # 传递 pending task_proposals 作为 checkpoint 丢失时的后备
         response: ChatResponse = await agent.chat_via_graph(
             project_id=session.project_id,
             user_message=req.message,
-            history=session.messages[:-1],
+            history=model_history,
             novel_context=session.novel_context,
             pending_proposals=session.task_proposals,
             session_id=session_id,
@@ -364,7 +491,12 @@ async def send_message_stream(
 
             # 2. 如果图可用，流式执行
             if agent._graph is not None:
+                # 三层记忆：先检索长期语义记忆，再组装上下文，最后压历史
+                await attach_long_term_memory(session, req.message)
                 novel_context = await agent.assemble_context(session.project_id)
+                long_term = (session.novel_context or {}).get("long_term_memory")
+                if long_term:
+                    novel_context["long_term_memory"] = long_term
                 session.novel_context = novel_context
 
                 config = {"configurable": {"thread_id": session_id}}
@@ -375,12 +507,9 @@ async def send_message_stream(
                     "novel_context": novel_context,
                 }
 
-                # 注入历史消息
-                for msg in session.messages[:-1][-10:]:
-                    role = "assistant" if msg.role == "agent" else msg.role
-                    graph_input["messages"].append(
-                        ("user" if role == "user" else "assistant", msg.content)
-                    )
+                # 注入历史消息：滚动摘要 + 最近窗口（不再只取最后 10 条、更早的无声消失）
+                for role, content in await build_model_history(agent, session):
+                    graph_input["messages"].append((role, content))
 
                 # 与普通聊天使用同一会话检查点，待确认时不得启动新计划覆盖旧计划。
                 snapshot = await agent._graph.aget_state(config)
@@ -497,7 +626,7 @@ async def send_message_stream(
                 response = await agent.chat(
                     project_id=session.project_id,
                     user_message=req.message,
-                    history=session.messages[:-1],
+                    history=await build_model_history(agent, session),
                     novel_context=novel_context,
                 )
                 session.messages.append(response.message)
