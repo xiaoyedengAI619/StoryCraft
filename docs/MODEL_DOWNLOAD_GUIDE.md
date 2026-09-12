@@ -28,23 +28,40 @@ python scripts/download_models.py
 
 下载完成后，模型会保存在 `./models` 目录，后续启动不再需要联网下载。
 
-### 方案 2：配置代理
+### 方案 2：使用国内镜像（推荐，不需要代理）
 
-如果你有代理服务器，可以配置环境变量：
+把 HuggingFace 的下载端点换成镜像站即可，不需要任何代理软件：
 
 ```bash
 # Windows
-set HTTP_PROXY=http://127.0.0.1:7890
-set HTTPS_PROXY=http://127.0.0.1:7890
+set HF_ENDPOINT=https://hf-mirror.com
 
 # Linux/Mac
-export HTTP_PROXY=http://127.0.0.1:7890
-export HTTPS_PROXY=http://127.0.0.1:7890
+export HF_ENDPOINT=https://hf-mirror.com
 ```
+
+然后重新运行 `python scripts/download_models.py`（脚本会自动临时关闭离线模式）。
+
+### 方案 3：配置代理
+
+如果你本地已经跑着代理客户端（Clash / sing-box / v2ray 等），可以把**它自己的端口**通过环境变量告诉 Python：
+
+```bash
+# Windows（把 <端口> 换成你客户端真实监听的端口）
+set HTTP_PROXY=http://127.0.0.1:<端口>
+set HTTPS_PROXY=http://127.0.0.1:<端口>
+
+# Linux/Mac
+export HTTP_PROXY=http://127.0.0.1:<端口>
+export HTTPS_PROXY=http://127.0.0.1:<端口>
+```
+
+> ⚠️ 不要照抄端口：7890 只是 Clash 的常见默认值，很多机器上并没有进程在监听它。
+> 端口填错或代理没启动时，下载会以"连接被拒绝"失败，比不设代理更难看懂。
 
 然后重新启动服务。
 
-### 方案 3：手动下载模型
+### 方案 4：手动下载模型
 
 1. 访问 HuggingFace 模型页面：
    - Embedding 模型：https://huggingface.co/sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2
@@ -58,7 +75,7 @@ export HTTPS_PROXY=http://127.0.0.1:7890
 
 3. 修改代码，使用本地路径加载模型
 
-### 方案 4：使用备用模型
+### 方案 5：使用备用模型
 
 如果主模型下载失败，系统会自动尝试使用更小的备用模型 `all-MiniLM-L6-v2`。
 
