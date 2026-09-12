@@ -121,7 +121,6 @@ StoryCraft/
 ├── alembic/                      # 数据库迁移
 ├── prompt/                       # Prompt 资产（169 个 .md）
 ├── scripts/                      # 启动 / 停服 / 模型下载
-├── tools/api-contract/           # 自研：前后端接口对账工具
 ├── tests/                        # pytest（25 个用例）
 └── data/                         # 运行时数据（SQLite / ChromaDB，已 gitignore）
     ├── storycraft.db
@@ -395,20 +394,6 @@ cd frontend && npm run typecheck
 # 前端构建（含 PWA 产物）
 cd frontend && npm run build
 ```
-
-### 自研工具：前后端接口对账
-
-`tools/api-contract/` 下有两个脚本，用于在重构后快速发现前后端契约漂移：
-
-```bash
-# 1) 从 FastAPI 应用导出权威契约（app.openapi()，而非静态解析路由）
-node tools/api-contract/extract-backend.mjs --repo . --out openapi.json
-
-# 2) 扫描前端 axios / EventSource / fetch 调用并与契约对账
-node tools/api-contract/diff.mjs --repo . --backend openapi.json
-```
-
-它曾实际抓出一个前端调用但后端不存在的端点，以及一个被路由注册顺序遮蔽的 404 端点。
 
 ## 🎓 面试准备
 

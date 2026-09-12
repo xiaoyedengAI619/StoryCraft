@@ -84,3 +84,11 @@ htmlcov/
 # Jupyter
 .ipynb_checkpoints/
 node_modules
+
+# AI 协作工具副产物（本机配置 / 会话记录，属于开发者个人环境，不进仓库）
+# 这些目录由 Claude Code / Codex / Reasonix 等工具在本机生成；曾误入版本库，
+# 现已停止追踪（本地文件保留，工具可继续使用）。
+.claude/
+.agents/
+.reasonix/
+skills-lock.json
