@@ -366,7 +366,7 @@ class WorldRule(Base):
 
 
 # ══════════════════════════════════════════════
-# Phase D 补充表（ARCHITECTURE_REDESIGN.md §4.4）
+# Phase D 补充表
 # ══════════════════════════════════════════════
 
 class BeatSheet(Base):

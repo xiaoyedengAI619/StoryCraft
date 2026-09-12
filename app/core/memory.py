@@ -164,7 +164,7 @@ class SessionSummaryBuffer:
 
     async def compress(self, state: dict) -> dict:
         """
-        三区渐进式压缩对话历史（对齐 ARCHITECTURE_REDESIGN.md §4.1.5）
+        三区渐进式压缩对话历史（对齐三层记忆压缩设计）
 
         三区模型:
           Zone 1: 最近 5 轮 — 保留完整原文
@@ -509,7 +509,7 @@ class MemoryManager:
     ) -> list:
         """对话历史超预算时压缩旧消息为摘要存入 ChromaDB
 
-        对齐 ARCHITECTURE_REDESIGN.md §4.7 MemoryManager.summarize_if_needed()
+        对齐 MemoryManager.summarize_if_needed() 的设计
         """
         if not messages or not self.summary_buffer:
             return messages
@@ -532,7 +532,7 @@ class MemoryManager:
     ) -> dict | None:
         """从 LangGraph checkpoint 恢复会话状态
 
-        对齐 ARCHITECTURE_REDESIGN.md §4.7 MemoryManager.restore_from_checkpoint()
+        对齐 MemoryManager.restore_from_checkpoint() 的设计
         """
         # LangGraph MemorySaver 自动处理 checkpoint
         # 此方法提供接口供 ConversationAgent 调用

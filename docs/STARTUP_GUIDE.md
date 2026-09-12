@@ -70,7 +70,7 @@ cp .env.example .env
 ```env
 DEEPSEEK_API_KEY=sk-your-api-key-here
 DEEPSEEK_BASE_URL=https://api.deepseek.com/v1
-DEEPSEEK_MODEL=deepseek-chat
+DEEPSEEK_MODEL=deepseek-flash
 ```
 
 #### 4. 下载 AI 模型（可选）
@@ -78,7 +78,7 @@ DEEPSEEK_MODEL=deepseek-chat
 如果网络较慢，可以提前下载 Rerank 模型：
 
 ```bash
-python scripts/download_rerank_model.py
+python scripts/download_models.py
 ```
 
 ### 启动服务
@@ -191,7 +191,7 @@ python stop_all.py
 
 **解决方案**：
 - 使用国内镜像：脚本已配置 `https://hf-mirror.com`
-- 提前下载模型：`python scripts/download_rerank_model.py`
+- 提前下载模型：`python scripts/download_models.py`
 - 系统会自动降级，不影响核心功能
 
 ### 4. 前端无法连接后端

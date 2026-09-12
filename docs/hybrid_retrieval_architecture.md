@@ -168,7 +168,7 @@ RRF_score = Σ (weight_i / (k + rank_i))
 ### 基础使用
 
 ```python
-from app.ai_core.rag_engine import RAGEngine
+from app.rag.engine import RAGEngine
 
 # 初始化 RAG 引擎（自动启用混合检索）
 rag_engine = RAGEngine(
@@ -195,7 +195,7 @@ for result in results["characters"]:
 ### 自适应检索
 
 ```python
-from app.ai_core.hybrid_retriever import AdaptiveRetriever
+from app.rag.hybrid_retriever import AdaptiveRetriever
 
 # 自适应检索器会根据查询特征自动调整权重
 adaptive_retriever = AdaptiveRetriever(hybrid_retriever)

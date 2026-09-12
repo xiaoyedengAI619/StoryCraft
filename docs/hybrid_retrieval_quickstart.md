@@ -59,7 +59,7 @@ python test_hybrid_retrieval.py
 ### 方式一：通过 RAG 引擎
 
 ```python
-from app.ai_core.rag_engine import RAGEngine
+from app.rag.engine import RAGEngine
 
 # 初始化（自动启用混合检索）
 rag_engine = RAGEngine(
@@ -83,7 +83,7 @@ for result in results["characters"]:
 ### 方式二：直接使用混合检索器
 
 ```python
-from app.ai_core.hybrid_retriever import HybridRetriever, AdaptiveRetriever
+from app.rag.hybrid_retriever import HybridRetriever, AdaptiveRetriever
 from sentence_transformers import SentenceTransformer
 
 # 1. 加载 Embedding 模型
@@ -210,7 +210,6 @@ print(f"NDCG: {ndcg:.4f}")
 ## 7. 下一步
 
 - 查看 [混合检索架构文档](hybrid_retrieval_architecture.md) 了解详细原理
-- 查看 [混合检索总结](hybrid_retrieval_summary.md) 了解性能对比
 - 集成到你的项目中，提升检索质量
 
 ## 8. 技术支持

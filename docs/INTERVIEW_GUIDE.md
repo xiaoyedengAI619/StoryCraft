@@ -34,27 +34,29 @@ StoryCraft 是一个基于 AI 的智能小说创作辅助平台，帮助作者�
 
 ### 核心模块
 
-#### 1. 数据模型层 (`app/models/`)
+#### 1. 数据模型层 (`app/pydantic_models/` + `app/db/`)
 - **character.py**: 人物数据模型
 - **project.py**: 项目数据模型
 - **outline.py**: 大纲/细纲/章纲数据模型
+- **db/models.py**: SQLAlchemy ORM 表结构（23 张表）
 
 #### 2. 服务层 (`app/services/`)
 - **character_manager.py**: 人物管理服务
 - **project_manager.py**: 项目管理服务
-- **content_generator.py**: 内容生成服务
+- **chapter_generator.py**: 章节生成与落盘（快照 + 原子写入）
 - **prompt_template_engine.py**: 提示词模板引擎
 
-#### 3. AI 核心层 (`app/ai_core/`)
-- **orchestrator.py**: AI 编排器
-- **rag_engine.py**: RAG 检索引擎
-- **memory.py**: 记忆管理器
-- **prompt_manager.py**: 提示词管理器
+#### 3. Agent 与核心层 (`app/agents/` + `app/core/` + `app/rag/`)
+- **agents/conversation.py**: 对话 Agent（中央调度器）
+- **core/plan_execute.py**: LangGraph Plan-and-Execute（意图分类 → 计划 → 校验 → 人工审批 → 执行 → 汇总）
+- **core/react_executor.py**: ReAct 执行器（33 个 LangChain Tool）
+- **rag/engine.py**: RAG 检索引擎（SQLite 真源 + ChromaDB 向量检索）
+- **core/memory.py**: 三层记忆管理
 
 #### 4. API 层 (`app/api/`)
 - **project_routes.py**: 项目相关 API
-- **generation_routes.py**: 内容生成 API
-- **routes.py**: 原有的生成 API
+- **chapter_routes.py / chapter_stream_routes.py**: 章节读写与流式生成
+- **conversation_routes.py**: 对话与人工审批（含 SSE 流）
 
 ## 🎯 核心功能
 

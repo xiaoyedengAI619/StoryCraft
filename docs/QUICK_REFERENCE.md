@@ -71,32 +71,32 @@ curl -X POST "http://localhost:8000/api/v1/generate/stream" \
 ### 基础使用
 
 ```python
-from app.ai_core import AIOrchestrator, GenerateRequest
+from app.llm.llm_client import LLMClient
 
-# 初始化编排器
-orchestrator = AIOrchestrator(
-    deepseek_api_key="your_api_key",
-    deepseek_base_url="https://api.deepseek.com/v1",
-    model_name="deepseek-chat"
+# 配置从 .env 读取：DEEPSEEK_API_KEY / DEEPSEEK_BASE_URL / DEEPSEEK_MODEL
+client = LLMClient()
+
+text = await client.generate(
+    prompt="描写一场雪夜中的追逐战",
+    system_prompt="你是网文作者，画面感强、节奏克制",
+    temperature=0.8,
+    max_tokens=2000,
 )
-
-# 创建请求
-request = GenerateRequest(
-    novel_id="novel_001",
-    chapter_id="chapter_001",
-    user_instruction="描写战斗场景"
-)
-
-# 流式生成
-async for chunk in orchestrator.generate_novel_content(request):
-    print(chunk, end="")
+await client.close()
 ```
+
+> 章节正文建议走 `ChapterGenerator`（自动带上章纲、设定与写作简报），
+> 或直接调用 HTTP 接口 `POST /api/v1/chapters/generate/stream`。
 
 ### 添加世界观设定
 
 ```python
+from app.rag.engine import RAGEngine
+
+rag = RAGEngine(chroma_path="./data/chroma", enable_hybrid_search=True, db_manager=db)
+
 # 添加角色设定
-await orchestrator.rag_engine.add_lore(
+await rag.add_lore(
     novel_id="novel_001",
     lore_id="character_001",
     content="主角林枫，16岁，天赋平平但心性坚韧...",
@@ -104,7 +104,7 @@ await orchestrator.rag_engine.add_lore(
 )
 
 # 添加世界观设定
-await orchestrator.rag_engine.add_lore(
+await rag.add_lore(
     novel_id="novel_001",
     lore_id="world_001",
     content="青云宗是修仙界三大宗门之一...",
@@ -115,7 +115,7 @@ await orchestrator.rag_engine.add_lore(
 ### 添加历史剧情
 
 ```python
-await orchestrator.rag_engine.add_history(
+await rag.add_history(
     novel_id="novel_001",
     chapter_id="chapter_001",
     paragraph_id="para_001",
@@ -127,17 +127,18 @@ await orchestrator.rag_engine.add_history(
 ### 管理短期记忆
 
 ```python
-# 获取最近的对话
-memory = await orchestrator.memory_manager.get_recent_context(
-    novel_id="novel_001",
-    chapter_id="chapter_001"
-)
+from app.core.memory import MemoryManager
 
-# 清除记忆
-await orchestrator.memory_manager.clear_context(
-    novel_id="novel_001",
-    chapter_id="chapter_001"
-)
+memory = MemoryManager(chroma_client=chroma_client, db_manager=db_manager)
+
+# 按预算组装上下文（大纲 + 设定 + 角色卡 + 前 N 章摘要）
+context = await memory.build_context(project_id="proj_001", chapter_number=3)
+
+# 超过阈值时压缩历史，生成滚动摘要
+state = await memory.summarize_if_needed(state)
+
+# 会话结束：把本轮要点写入长期记忆
+await memory.finalize_session("proj_001", state)
 ```
 
 ---
@@ -150,8 +151,7 @@ await orchestrator.memory_manager.clear_context(
 |--------|------|--------|
 | `DEEPSEEK_API_KEY` | DeepSeek API Key | 必填 |
 | `DEEPSEEK_BASE_URL` | API Base URL | `https://api.deepseek.com/v1` |
-| `DEEPSEEK_MODEL` | 模型名称 | `deepseek-chat` |
-| `REDIS_URL` | Redis 连接 URL | `redis://localhost:6379` |
+| `DEEPSEEK_MODEL` | 模型名称 | `deepseek-flash` |
 | `CHROMA_PATH` | ChromaDB 数据路径 | `./data/chroma` |
 | `DEFAULT_MAX_TOKENS` | 默认最大 Token 数 | `2000` |
 | `DEFAULT_TEMPERATURE` | 默认温度参数 | `0.7` |
@@ -196,29 +196,19 @@ orchestrator.prompt_manager.update_system_prompt(
 ### Q3: 如何注册自定义工具？
 
 ```python
-from app.ai_core.tools import tool_registry
+from langchain_core.tools import tool
 
+from app.tools.registry import register_tool
+
+
+@tool
 async def my_custom_tool(param: str) -> str:
+    """我的自定义工具：处理 param。"""
     return f"处理结果: {param}"
 
-tool_registry.register_tool(
-    name="my_tool",
-    func=my_custom_tool,
-    schema={
-        "type": "function",
-        "function": {
-            "name": "my_tool",
-            "description": "我的自定义工具",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "param": {"type": "string"}
-                },
-                "required": ["param"]
-            }
-        }
-    }
-)
+
+# level 1=查询（免审批）/ 2=执行与管理（需审批）/ 3=高危（双重确认）
+register_tool(name="my_tool", tool=my_custom_tool, level=2)
 ```
 
 ### Q4: 如何调整 RAG 检索数量？
@@ -342,7 +332,5 @@ server {
 
 - **项目文档**: [README.md](../README.md)
 - **架构设计**: [ARCHITECTURE.md](ARCHITECTURE.md)
-- **项目总结**: [SUMMARY.md](SUMMARY.md)
-- **文件树**: [FILE_TREE.md](FILE_TREE.md)
 - **使用示例**: [examples/usage_example.py](../examples/usage_example.py)
 - **单元测试**: [tests/test_ai_core.py](../tests/test_ai_core.py)

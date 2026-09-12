@@ -5,7 +5,7 @@
 **问题**：`prompt/` 目录 112 个精心设计的 markdown 提示词文件，代码完全不使用，硬编码了简化版。
 
 **已完成**：
-- 新建 `app/ai_core/prompt_loader.py` —— 加载 `.md` 文件，剥离 agent 操作指令，保留领域知识
+- 新建 `app/knowledge/prompt_loader.py` —— 加载 `.md` 文件，剥离 agent 操作指令，保留领域知识
 - 重构 `SixDimensionalChecker` —— 6 个 checker 从 `prompt/agents/*-checker.md` 加载 200-300 行详细检测知识
 - 修复 Pacing KeyError（缺失 quest_ratio 等字段）
 - 统一 checker 输出格式为 `checker-output-schema.md`
@@ -28,8 +28,8 @@
 ## 3. RAG 提示词检索 ✅ 已完成
 
 **已完成**：
-- 新建 `app/ai_core/prompt_indexer.py` —— 索引 prompt/ 下 112 个 .md 文件到 ChromaDB（1415 个文档片段）
-- 新建 `app/ai_core/prompt_retriever.py` —— 语义检索 prompt 片段，7 个维度全部覆盖
+- 新建 `app/rag/prompt_indexer.py` —— 索引 prompt/ 下 112 个 .md 文件到 ChromaDB（1415 个文档片段）
+- 新建 `app/rag/prompt_retriever.py` —— 语义检索 prompt 片段，7 个维度全部覆盖
 - 替代手写 `GENRE_DIR_MAP` 映射，未知题材自动覆盖
 
 ---
