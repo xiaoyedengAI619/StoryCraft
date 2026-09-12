@@ -1,8 +1,8 @@
 /**
  * 用户行为埋点 — 轻量级
  *
- * VITE_ENABLE_ANALYTICS=true 时 POST 到 /api/v1/analytics/track
- * 否则 console.debug
+ * 仅在 VITE_ENABLE_ANALYTICS=true 且配置 VITE_ANALYTICS_ENDPOINT 时发送。
+ * 未配置端点时只输出调试日志，避免请求不存在的后端接口。
  *
  * 用法：
  *   import { useAnalytics } from '@/composables/useAnalytics'
@@ -11,11 +11,12 @@
  */
 
 const enabled = import.meta.env.VITE_ENABLE_ANALYTICS === 'true'
+const endpoint = import.meta.env.VITE_ANALYTICS_ENDPOINT?.trim()
 
 export function useAnalytics() {
   function track(event: string, props?: Record<string, any>): void {
-    if (enabled) {
-      fetch('/api/v1/analytics/track', {
+    if (enabled && endpoint) {
+      fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ event, props, timestamp: Date.now() }),
