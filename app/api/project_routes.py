@@ -348,7 +348,7 @@ async def search_characters(
         # 尝试使用 RAG 引擎做语义搜索
         rag = _get_state_manager(request, "rag_engine") if request else None
         if rag:
-            ctx = await rag.retrieve_characters(project_id=project_id, query=query)
+            ctx = await rag.retrieve_characters(project_id=project_id, query=query, top_k=top_k)
             if ctx:
                 results = [{"content": c["content"], "metadata": c.get("metadata", {})} for c in ctx]
                 return {"success": True, "data": {"characters": results, "source": "rag"}}

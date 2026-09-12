@@ -77,7 +77,8 @@ async def lifespan(app: FastAPI):
     # 初始化 RAG 引擎
     app.state.rag_engine = RAGEngine(
         chroma_path="./data/chroma",
-        enable_hybrid_search=True
+        enable_hybrid_search=True,
+        db_manager=app.state.db,
     )
 
     # 初始化 LLM 客户端

@@ -6,6 +6,7 @@ RAG 检索引擎模块
 """
 
 import os
+import json
 from typing import List, Dict, Any, Optional
 import chromadb
 from chromadb.config import Settings
@@ -35,7 +36,8 @@ class RAGEngine:
         openai_api_key: Optional[str] = None,
         openai_base_url: Optional[str] = None,
         enable_hybrid_search: bool = True,
-        rerank_model: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+        rerank_model: str = "cross-encoder/ms-marco-MiniLM-L-6-v2",
+        db_manager=None,
     ):
         """
         初始化 RAG 引擎
@@ -47,8 +49,10 @@ class RAGEngine:
             openai_base_url: 已废弃，保留用于兼容性
             enable_hybrid_search: 是否启用混合检索（BM25 + 向量 + Rerank）
             rerank_model: Rerank 模型名称
+            db_manager: 总纲真源数据库；应用启动时注入，兼容独立向量检索用法
         """
         self.embedding_model = embedding_model
+        self.db = db_manager
         self.enable_hybrid_search = enable_hybrid_search
 
         # 初始化 ChromaDB 客户端
@@ -353,6 +357,30 @@ class RAGEngine:
             # 返回空上下文，不阻断流程
             return RAGContext(lore_chunks=[], history_chunks=[])
 
+    async def sync_outline_index(self, project_id: str) -> bool:
+        """从 SQLite 重建当前总纲索引，可重复调用，用于保存同步和历史回填。"""
+        if getattr(self, "db", None) is None:
+            raise RuntimeError("总纲索引同步需要注入数据库")
+        from app.db.models import Outline
+        with self.db.get_session() as session:
+            row = session.query(Outline).filter_by(project_id=project_id).order_by(
+                Outline.created_at.desc()
+            ).first()
+            if row is None:
+                return False
+            outline_id = row.outline_id
+            document = json.dumps({
+                "title": row.title, "theme": row.theme,
+                "core_conflict": row.core_conflict,
+                "content": row.content, "sections": row.sections,
+            }, ensure_ascii=False)
+        embedding = await self._get_embedding(document)
+        self._get_collection(f"project_{project_id}_content").upsert(
+            ids=[outline_id], documents=[document], embeddings=[embedding],
+            metadatas=[{"type": "outline", "project_id": project_id}],
+        )
+        return True
+
     async def retrieve_characters(
         self,
         project_id: str,
@@ -370,6 +398,50 @@ class RAGEngine:
         Returns:
             人物列表
         """
+        if top_k <= 0:
+            return []
+        if getattr(self, "db", None) is not None:
+            from app.db.models import Entity
+            from sqlalchemy.orm import selectinload
+
+            with self.db.get_session() as session:
+                rows = session.query(Entity).options(selectinload(Entity.aliases)).filter_by(
+                    project_id=project_id, entity_type="character"
+                ).order_by(Entity.entity_id).all()
+                characters = [{
+                    "content": json.dumps({
+                        "name": row.name, "description": row.description,
+                        "attributes": row.attributes, "status": row.status,
+                        "aliases": [alias.alias for alias in row.aliases],
+                    }, ensure_ascii=False),
+                    "metadata": {"entity_id": row.entity_id, "name": row.name,
+                                 "project_id": project_id, "type": "character", "source": "sqlite"},
+                    "distance": None,
+                } for row in rows]
+                names = [[row.name, *[alias.alias for alias in row.aliases]] for row in rows]
+            if not characters:
+                return []
+            query_text = query.strip().casefold()
+            # 明确点名优先，避免语义相似角色挤掉用户指定的人。
+            mentioned = [
+                bool(query_text) and any(
+                    name and (name.casefold() in query_text or query_text in name.casefold())
+                    for name in variants
+                ) for variants in names
+            ]
+            scores = [0.0] * len(characters)
+            if query_text:
+                try:
+                    from sklearn.metrics.pairwise import cosine_similarity
+                    vectors = embed_texts([query, *[item["content"] for item in characters]])
+                    scores = cosine_similarity([vectors[0]], vectors[1:])[0].tolist()
+                    for item, score in zip(characters, scores):
+                        item["distance"] = 1.0 - score
+                except Exception as e:
+                    logger.warning(f"角色语义排序失败，保留 SQLite 角色与姓名匹配结果: {e}")
+            order = sorted(range(len(characters)), key=lambda i: (mentioned[i], scores[i]), reverse=True)
+            return [characters[i] for i in order[:top_k]]
+
         try:
             collection_name = f"project_{project_id}_characters"
             collection = self._get_collection(collection_name)
@@ -427,11 +499,35 @@ class RAGEngine:
             "settings": []
         }
 
+        # 总纲是确定性约束，优先读取 SQLite 真源，不依赖历史索引是否存在或过期。
+        authoritative_outline = include_outline and getattr(self, "db", None) is not None
+        if authoritative_outline:
+            from app.db.models import Outline
+            with self.db.get_session() as session:
+                row = session.query(Outline).filter_by(project_id=project_id).order_by(
+                    Outline.created_at.desc()
+                ).first()
+                if row:
+                    document = json.dumps({
+                        "title": row.title, "theme": row.theme,
+                        "core_conflict": row.core_conflict,
+                        "content": row.content, "sections": row.sections,
+                    }, ensure_ascii=False)
+                    context["outline"].append({
+                        "content": document,
+                        "metadata": {"type": "outline", "project_id": project_id,
+                                     "outline_id": row.outline_id, "source": "sqlite"},
+                    })
+
+        authoritative_characters = include_characters and getattr(self, "db", None) is not None
+        if authoritative_characters:
+            context["characters"] = await self.retrieve_characters(project_id, query, top_k)
+
         try:
             query_embedding = await self._get_embedding(query)
 
-            # 检索人物
-            if include_characters:
+            # 独立向量模式兼容旧调用；应用模式已从实体表读取最新角色。
+            if include_characters and not authoritative_characters:
                 try:
                     char_collection = self._get_collection(
                         f"project_{project_id}_characters"
@@ -449,15 +545,19 @@ class RAGEngine:
                 except Exception as e:
                     logger.warning(f"检索人物失败: {e}")
 
+            # 大纲和章节都写入 project_{id}_content，以 metadata.type 区分。
+            # 旧集合可能存在但没有数据；SQLite 已提供总纲时无需查询大纲向量。
+            content_collection = None
+            if (include_outline and not authoritative_outline) or include_chapters:
+                content_collection = self._get_collection(f"project_{project_id}_content")
+
             # 检索大纲
-            if include_outline:
+            if include_outline and not authoritative_outline and content_collection is not None:
                 try:
-                    outline_collection = self._get_collection(
-                        f"project_{project_id}_outline"
-                    )
-                    outline_results = outline_collection.query(
+                    outline_results = content_collection.query(
                         query_embeddings=[query_embedding],
-                        n_results=top_k
+                        n_results=top_k,
+                        where={"type": "outline"},
                     )
                     if outline_results["documents"] and outline_results["documents"][0]:
                         for i, doc in enumerate(outline_results["documents"][0]):
@@ -469,14 +569,12 @@ class RAGEngine:
                     logger.warning(f"检索大纲失败: {e}")
 
             # 检索章节
-            if include_chapters:
+            if include_chapters and content_collection is not None:
                 try:
-                    chapter_collection = self._get_collection(
-                        f"project_{project_id}_chapters"
-                    )
-                    chapter_results = chapter_collection.query(
+                    chapter_results = content_collection.query(
                         query_embeddings=[query_embedding],
-                        n_results=top_k
+                        n_results=top_k,
+                        where={"type": {"$in": ["summary", "content_chunk"]}},
                     )
                     if chapter_results["documents"] and chapter_results["documents"][0]:
                         for i, doc in enumerate(chapter_results["documents"][0]):
@@ -489,12 +587,11 @@ class RAGEngine:
 
             # 检索项目设定
             try:
-                settings_collection = self._get_collection(
-                    f"project_{project_id}_settings"
-                )
+                settings_collection = self._get_collection(f"project_{project_id}_config")
                 settings_results = settings_collection.query(
                     query_embeddings=[query_embedding],
-                    n_results=1
+                    n_results=1,
+                    where={"type": "config"},
                 )
                 if settings_results["documents"] and settings_results["documents"][0]:
                     context["settings"].append({

@@ -94,7 +94,7 @@ async def search_entities(
     try:
         rag = getattr(request.app.state, "rag_engine", None) if request else None
         if rag:
-            ctx = await rag.retrieve_characters(project_id=project_id, query=query)
+            ctx = await rag.retrieve_characters(project_id=project_id, query=query, top_k=top_k)
             if ctx:
                 results = [{"content": c["content"], "metadata": c.get("metadata", {})} for c in ctx]
                 return {"success": True, "data": results, "source": "rag"}

@@ -419,6 +419,9 @@ class ProjectManager:
     async def _index_outline(self, project_id: str, outline: Outline):
         """将大纲向量化并存储到 ChromaDB"""
         try:
+            if getattr(self.rag_engine, "db", None) is not None:
+                await self.rag_engine.sync_outline_index(project_id)
+                return
             collection_name = f"project_{project_id}_content"
             collection = self.rag_engine.chroma_client.get_or_create_collection(
                 name=collection_name
@@ -436,8 +439,8 @@ class ProjectManager:
                 outline_text += f"\n{section.title}: {section.summary}"
 
             # 向量化并存储
-            embedding = self.rag_engine.model.encode(outline_text).tolist()
-            collection.add(
+            embedding = await self.rag_engine._get_embedding(outline_text)
+            collection.upsert(
                 ids=[outline.outline_id],
                 documents=[outline_text],
                 embeddings=[embedding],

@@ -148,7 +148,18 @@ async def save_outline(
                     session.add(chapter)
             session.commit()
 
-        return {"success": True, "message": f"保存成功，共 {len(request_body.chapters)} 个章节"}
+        warning = None
+        rag = getattr(getattr(chapter_generator, "context_agent", None), "rag_engine", None)
+        if rag:
+            try:
+                await rag.sync_outline_index(project_id)
+            except Exception as e:
+                logger.warning(f"总纲已保存，但向量索引同步失败: {e}")
+                warning = "总纲已保存到 SQLite，但向量索引同步失败"
+        result = {"success": True, "message": f"保存成功，共 {len(request_body.chapters)} 个章节"}
+        if warning:
+            result["warning"] = warning
+        return result
     except Exception as e:
         logger.error(f"保存大纲失败: {e}")
         raise HTTPException(status_code=500, detail=f"保存失败: {str(e)}")
