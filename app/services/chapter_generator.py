@@ -20,6 +20,17 @@ from app.llm.llm_client import LLMClient
 class ChapterGenerator:
     """章节生成器（DAG 编排）"""
 
+    @staticmethod
+    def _render_chapter(title: str, content: str, previous_title: str = "") -> tuple[str, str]:
+        """文件统一为标题加正文；仅剥离与章节标题一致的文件头，保留正文内标题。"""
+        body = content.replace("\r\n", "\n")
+        for candidate in (title, previous_title):
+            prefix = f"# {candidate}\n\n"
+            if candidate and body.startswith(prefix):
+                body = body[len(prefix):]
+                break
+        return f"# {title}\n\n{body}", body
+
     def __init__(
         self,
         db_manager: DatabaseManager,
@@ -345,7 +356,7 @@ class ChapterGenerator:
         project_dir = Path(f"./projects/{project_id}/chapters")
         project_dir.mkdir(parents=True, exist_ok=True)
         file_path = project_dir / f"chapter_{chapter_number:04d}.md"
-        rendered = f"# {title}\n\n{content}"
+        rendered, content = self._render_chapter(title, content)
 
         previous_text = ""
         if file_path.exists():
@@ -358,9 +369,13 @@ class ChapterGenerator:
         if previous_text and content_changed:
             self._snapshot_previous_content(project_id, chapter_number, previous_text)
 
-        tmp_path = file_path.with_name(f"{file_path.name}.tmp")
-        tmp_path.write_text(rendered, encoding="utf-8")
-        os.replace(tmp_path, file_path)
+        tmp_path = file_path.with_name(f"{file_path.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            tmp_path.write_text(rendered, encoding="utf-8")
+            os.replace(tmp_path, file_path)
+        finally:
+            if tmp_path.exists():
+                tmp_path.unlink()
 
         # 查找匹配的卷
         volume_id = await self._resolve_volume_id(project_id, chapter_number)
@@ -518,6 +533,7 @@ class ChapterGenerator:
                 raise ValueError(f"章节不存在: {chapter_id}")
 
             updated_content = False
+            previous_title = chapter.title
             # 更新标题
             if title:
                 chapter.title = title
@@ -528,6 +544,9 @@ class ChapterGenerator:
 
             # 更新正文内容
             if content:
+                rendered, content = self._render_chapter(
+                    chapter.title or f"第{chapter.chapter_number}章", content, previous_title
+                )
                 chapter.word_count = len(content)
                 updated_content = True
 
@@ -538,8 +557,26 @@ class ChapterGenerator:
 
                 file_path = Path(chapter.file_path)
                 file_path.parent.mkdir(parents=True, exist_ok=True)
-                with open(chapter.file_path, "w", encoding="utf-8") as f:
-                    f.write(content)
+                previous_text = ""
+                if file_path.exists():
+                    previous_text = file_path.read_text(encoding="utf-8")
+
+                # 同一输入无论来自编辑器还是生成器，都落为同一种 Markdown 格式。
+                content_changed = previous_text != rendered
+                if content_changed:
+                    if previous_text:
+                        self._snapshot_previous_content(
+                            chapter.project_id, chapter.chapter_number, previous_text
+                        )
+                    tmp_path = file_path.with_name(
+                        f"{file_path.name}.{uuid.uuid4().hex}.tmp"
+                    )
+                    try:
+                        tmp_path.write_text(rendered, encoding="utf-8")
+                        os.replace(tmp_path, file_path)
+                    finally:
+                        if tmp_path.exists():
+                            tmp_path.unlink()
 
             session.commit()
 
