@@ -59,3 +59,58 @@ async def test_rewrite_requires_successful_save_receipt(receipt, expected):
         "description": "加强对话", "permission_level": 2,
     }, "")
     assert result["status"] == expected
+
+
+_DIMENSIONS = ("high_point", "consistency", "pacing", "ooc", "continuity", "reader_pull")
+
+
+def _dimension_shape(score):
+    return {key: {"overall_score": score, "issues": []} for key in _DIMENSIONS}
+
+
+def test_parse_response_tolerates_non_scalar_total_score():
+    """总分被写成字典时不能抛 TypeError，否则会被当成"审查失败"。"""
+    result = QualityAgent._parse_response(
+        json.dumps({"overall_score": {"overall_score": 90}, "dimensions": _dimension_shape(81)}), 1
+    )
+    assert result.get("error") is None
+    assert result["total_score"] == 90.0
+
+
+def test_parse_response_falls_back_to_dimension_average_for_text_score():
+    """总分是 "81分" 这类带单位字符串时，取不到数字就退回六维均值。"""
+    result = QualityAgent._parse_response(
+        json.dumps({"overall_score": "81分", "dimensions": _dimension_shape(81)}), 1
+    )
+    assert result.get("error") is None
+    assert result["total_score"] == 81.0
+
+
+def test_parse_response_tolerates_dict_dimension_score():
+    """单项分本身又是字典时，不能在 pass 默认值比较时抛错。"""
+    dimensions = _dimension_shape(81)
+    dimensions["pacing"] = {"overall_score": {"overall_score": 75}, "issues": []}
+    result = QualityAgent._parse_response(
+        json.dumps({"overall_score": 81, "dimensions": dimensions}), 1
+    )
+    assert result.get("error") is None
+    assert result["dimension_scores"]["pacing"]["overall_score"] == 75.0
+
+
+async def test_review_renders_non_scalar_shapes_without_reporting_failure():
+    """展示层遇到这些形状也必须照常给分，不能回"审查失败"。"""
+    dimensions = _dimension_shape(81)
+    dimensions["pacing"] = {"overall_score": {"overall_score": 75}, "issues": []}
+    result = QualityAgent._parse_response(
+        json.dumps({"overall_score": {"overall_score": 81}, "dimensions": dimensions}), 1
+    )
+    set_services({"quality_agent": SimpleNamespace(analyze=AsyncMock(return_value=result))})
+    try:
+        text = await review_chapter_quality.ainvoke(
+            {"project_id": "p", "chapter_number": 1, "chapter_content": "正文"}
+        )
+    finally:
+        set_services({})
+    assert "总分: 81/100" in text
+    assert "节奏: 75" in text
+    assert "审查失败" not in text

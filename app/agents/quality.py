@@ -267,6 +267,21 @@ class QualityAgent:
         return "\n".join(lines)
 
     @staticmethod
+    def _coerce_score(value: Any, default: float = 0.0) -> float:
+        """把模型可能写歪的分数统一成数值。
+
+        模型偶尔把分数写成 {"overall_score": 81} 或 "81分"；这类值直接参与
+        round() / >= 比较会抛 TypeError，被 analyze() 吞成"审查失败"，
+        于是成功的审查被误报为失败。
+        """
+        if isinstance(value, dict):
+            value = value.get("overall_score", default)
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return default
+
+    @staticmethod
     def _parse_response(response: str, chapter_number: int) -> Dict[str, Any]:
         """解析 LLM 返回的 JSON，提取结构化结果"""
         try:
@@ -289,7 +304,7 @@ class QualityAgent:
 
         for dim_name in ["high_point", "consistency", "pacing", "ooc", "continuity", "reader_pull"]:
             dim = dimensions.get(dim_name, {})
-            score = dim.get("overall_score", 0)
+            score = QualityAgent._coerce_score(dim.get("overall_score", 0))
             dim_scores[dim_name] = {
                 "overall_score": score,
                 "pass": dim.get("pass", score >= 70),
@@ -308,7 +323,7 @@ class QualityAgent:
             if isinstance(issue, dict):
                 all_issues.append(issue.get("description", str(issue)))
 
-        total_score = result.get("overall_score", 0)
+        total_score = QualityAgent._coerce_score(result.get("overall_score", 0))
         if not total_score and dim_scores:
             scores = [d["overall_score"] for d in dim_scores.values()]
             total_score = sum(scores) / len(scores)

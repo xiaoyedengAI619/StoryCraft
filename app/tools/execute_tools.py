@@ -473,15 +473,21 @@ async def review_chapter_quality(
         if result.get("error"):
             return f"审查失败: {result['error']}"
 
-        def score(name: str) -> float:
-            value = scores.get(name, 0)
+        def num(value) -> float:
+            """分数可能是标量，也可能是 {"overall_score": N}，统一成数值再格式化。"""
             if isinstance(value, dict):
                 value = value.get("overall_score", 0)
-            return float(value)
+            try:
+                return float(value)
+            except (TypeError, ValueError):
+                return 0.0
+
+        def score(name: str) -> float:
+            return num(scores.get(name, 0))
 
         return (
             f"质量审查结果（第 {chapter_number} 章）：\n"
-            f"  总分: {result.get('total_score', 0):.0f}/100\n"
+            f"  总分: {num(result.get('total_score', 0)):.0f}/100\n"
             f"  爽点: {score('high_point'):.0f} | 一致性: {score('consistency'):.0f}\n"
             f"  节奏: {score('pacing'):.0f} | OOC: {score('ooc'):.0f}\n"
             f"  连续性: {score('continuity'):.0f} | 追读力: {score('reader_pull'):.0f}\n"
