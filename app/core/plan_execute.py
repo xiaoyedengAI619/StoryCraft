@@ -357,7 +357,7 @@ async def make_plan_node(state: PlanExecuteState) -> dict:
 1. 查询操作全部合并为 1 步，描述写"收集创作上下文"即可
 2. 显示给用户的 description 要简洁，不要列工具名，不要写技术细节
 3. 硬约束：展示给用户看的总步数 ≤ 4。内部可多调工具但只展示概要步骤
-4. 参数缺失时 args 写空或默认值
+4. 参数缺失时不要编造正文。update_chapter_content 的 content 是完整新正文；尚未生成时省略该字段，由执行器查询原文和约束后生成改稿再保存。description 必须保留用户的具体修改要求。
 5. 每个 step: step(序号), tool(第一个调用的工具名), description(用户可理解的简洁描述), args(参数dict), permission_level(1或2)
 
 ### 防幻觉定律（必须遵守）
@@ -438,7 +438,8 @@ def _ensure_entity_extraction(plan: list) -> tuple[list, bool]:
     new_plan.append({
         "step": len(plan) + 1,
         "tool": "extract_entities",
-        "args": {"project_id": "", "chapter_number": chapter_number},
+        # project_id 由执行器按当前图状态注入；空字符串会阻止注入并查到空项目。
+        "args": {"chapter_number": chapter_number},
         "description": f"注册第 {chapter_number} 章新出现的实体（新实体必须注册）",
         "permission_level": 2,
     })
@@ -447,7 +448,7 @@ def _ensure_entity_extraction(plan: list) -> tuple[list, bool]:
 
 
 async def validate_plan_node(state: PlanExecuteState) -> dict:
-    """校验计划合理性（5 项检查，对齐 ARCHITECTURE_REDESIGN.md §3 validate_plan）
+    """校验计划合理性（5 项检查，对齐 validate_plan 设计）
 
     检查项:
     1. 工具是否存在
@@ -496,12 +497,15 @@ async def validate_plan_node(state: PlanExecuteState) -> dict:
         if required_level == 3 and i < len(plan) - 1:
             issues.append(f"Step {i+1}: 破坏性操作 '{tool_name}' 必须在计划最后一步")
 
-        # 检查 4：大纲序列依赖
+        # 检查 4：若同一计划包含依赖步骤，只校验先后顺序。
+        # 不在本轮计划里的前置资源由工具查询数据库确认，避免已有项目被迫重新生成。
         if tool_name == "generate_volume_structure":
-            if not any(s.get("tool") == "generate_overall_outline" for s in plan[:i]):
+            has_overall_step = any(s.get("tool") == "generate_overall_outline" for s in plan)
+            if has_overall_step and not any(s.get("tool") == "generate_overall_outline" for s in plan[:i]):
                 issues.append(f"Step {i+1}: 'generate_volume_structure' 依赖 'generate_overall_outline'")
         if tool_name == "generate_chapter_outline":
-            if not any(s.get("tool") == "generate_volume_structure" for s in plan[:i]):
+            has_volume_step = any(s.get("tool") == "generate_volume_structure" for s in plan)
+            if has_volume_step and not any(s.get("tool") == "generate_volume_structure" for s in plan[:i]):
                 issues.append(f"Step {i+1}: 'generate_chapter_outline' 依赖 'generate_volume_structure'")
 
         # 检查 5：生成类工具缺少前置查询（建议，非强制）
@@ -803,7 +807,14 @@ async def chat_reply_node(state: PlanExecuteState) -> dict:
         "保持专业但自然的对话风格，回答要简洁有建设性。\n\n"
         f"当前项目信息:\n" + "\n".join(ctx_parts)
     )
-    history = state.get("messages", [])[-10:]
+    all_history = state.get("messages", [])
+    # 滚动摘要是 system 消息，必须独立保留；只对普通历史应用最近窗口。
+    summary_history = [
+        m for m in all_history
+        if isinstance(m, (tuple, list)) and m and m[0] == "system"
+    ]
+    regular_history = [m for m in all_history if m not in summary_history]
+    history = summary_history + regular_history[-10:]
     discussion_messages = [("system", system_prompt), *history, ("user", user_msg)]
 
     try:

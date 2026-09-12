@@ -164,28 +164,41 @@ async def generate_chapter_content(
         # 大纲即法律：在做任何 LLM 调用（写作简报 / 正文）之前先确认本章章纲存在。
         # SSE 生成路径一直是这么拦的（chapter_stream_routes 里 raise），
         # 但对话路径以前只把章纲"有则塞进 prompt"，于是没章纲也能直接生成并落库。
-        if db:
-            from app.db.models import Chapter as _OutlineChapter
+        if not db:
+            return "错误：数据库服务未注入，无法校验本章章纲"
 
-            with db.get_session() as _s:
-                _row = _s.query(_OutlineChapter).filter_by(
-                    project_id=project_id, chapter_number=chapter_number
-                ).first()
-                _existing_outline = str(getattr(_row, "chapter_outline", "") or "").strip() if _row else ""
-            if not _existing_outline:
-                return (
-                    f"无法生成第 {chapter_number} 章：该章还没有章纲（大纲即法律）。\n"
-                    f"请先执行 generate_chapter_outline 生成并保存第 {chapter_number} 章章纲，"
-                    f"用户确认后再回来生成正文。"
-                )
+        from app.db.models import Chapter as _OutlineChapter
+        from app.services.writing_context import read_chapter_outline, format_chapter_outline
+
+        with db.get_session() as _s:
+            _row = _s.query(_OutlineChapter).filter_by(
+                project_id=project_id, chapter_number=chapter_number
+            ).first()
+            _raw_outline = getattr(_row, "chapter_outline", None) if _row else None
+        if not _raw_outline:
+            return (
+                f"无法生成第 {chapter_number} 章：该章还没有章纲（大纲即法律）。\n"
+                f"请先执行 generate_chapter_outline 生成并保存第 {chapter_number} 章章纲，"
+                f"用户确认后再回来生成正文。"
+            )
+        parsed_outline = read_chapter_outline(_raw_outline)
+        if not parsed_outline:
+            return (
+                f"无法生成第 {chapter_number} 章：现有章纲无效、字段不完整或仍含占位内容。\n"
+                f"请先重新执行 generate_chapter_outline，再由用户确认后生成正文。"
+            )
 
         # 读取章纲和审查反馈，通过增强 prompt 生成
         from app.api.chapter_stream_routes import _build_generation_prompt
 
-        brief = await chapter_gen.context_agent.generate_writing_brief(project_id, chapter_number) if chapter_gen.context_agent else {}
+        brief = await chapter_gen.context_agent.generate_writing_brief(
+            project_id=project_id,
+            chapter_number=chapter_number,
+            chapter_outline=parsed_outline,
+        ) if chapter_gen.context_agent else {}
 
         # 收集增强上下文
-        chapter_outline = ""
+        chapter_outline = format_chapter_outline(parsed_outline)
         review_feedback = ""
         word_budget = 0
 
@@ -196,9 +209,6 @@ async def generate_chapter_content(
                 ch = s.query(ChModel).filter_by(
                     project_id=project_id, chapter_number=chapter_number
                 ).first()
-                if ch and ch.chapter_outline:
-                    chapter_outline = str(ch.chapter_outline)
-
                 if chapter_number > 1:
                     prev = s.query(ReviewMetric).join(
                         ChModel, ReviewMetric.chapter_id == ChModel.chapter_id
@@ -460,12 +470,21 @@ async def review_chapter_quality(
             chapter_number=chapter_number,
         )
         scores = result.get("dimension_scores", {})
+        if result.get("error"):
+            return f"审查失败: {result['error']}"
+
+        def score(name: str) -> float:
+            value = scores.get(name, 0)
+            if isinstance(value, dict):
+                value = value.get("overall_score", 0)
+            return float(value)
+
         return (
             f"质量审查结果（第 {chapter_number} 章）：\n"
             f"  总分: {result.get('total_score', 0):.0f}/100\n"
-            f"  爽点: {scores.get('high_point', 0):.0f} | 一致性: {scores.get('consistency', 0):.0f}\n"
-            f"  节奏: {scores.get('pacing', 0):.0f} | OOC: {scores.get('ooc', 0):.0f}\n"
-            f"  连续性: {scores.get('continuity', 0):.0f} | 追读力: {scores.get('reader_pull', 0):.0f}\n"
+            f"  爽点: {score('high_point'):.0f} | 一致性: {score('consistency'):.0f}\n"
+            f"  节奏: {score('pacing'):.0f} | OOC: {score('ooc'):.0f}\n"
+            f"  连续性: {score('continuity'):.0f} | 追读力: {score('reader_pull'):.0f}\n"
             f"  问题: {result.get('key_issues', [])}\n"
             f"  建议: {result.get('suggestions', [])}"
         )
@@ -840,6 +859,15 @@ async def update_outline(
                     setattr(outline, k, v)
             session.commit()
 
+        index_warning = ""
+        rag = services.get("rag_engine")
+        if rag:
+            try:
+                await rag.sync_outline_index(project_id)
+            except Exception as e:
+                logger.warning(f"总纲已保存，但向量索引同步失败: {e}")
+                index_warning = "\n注意：总纲已保存到 SQLite，但向量索引同步失败。"
+
         # 回执带上真正写入的字段与取值：只回显用户原始指令，模型无法复述"到底改成了什么"，
         # 会出现"更新完了，但请把内容再发我一份"的自我矛盾回复。
         applied = {k: v for k, v in updated.items() if k in db_columns and k not in ("outline_id", "project_id", "created_at", "updated_at")}
@@ -856,6 +884,7 @@ async def update_outline(
         return (
             f"大纲已更新（{', '.join(applied.keys()) or '无字段变更'}）：{written[:800]}\n"
             f"新版本指纹: {new_revision}（下次修改请带上 expected_revision={new_revision}）"
+            f"{index_warning}"
         )
     except Exception as e:
         logger.error(f"更新大纲失败: {e}")

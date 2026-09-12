@@ -48,6 +48,12 @@ def test_decision_ignores_trailing_punctuation_and_case():
     assert agent.classify_decision("  ") == ConversationAgent.DECISION_AMBIGUOUS
 
 
+@pytest.mark.parametrize("message", ["好的别执行", "可以先等等", "确认一下？"])
+def test_conditional_negative_or_question_is_not_confirmation(message):
+    """含否定、等待或疑问语气时不得恢复写操作。"""
+    assert _agent().classify_decision(message) == ConversationAgent.DECISION_AMBIGUOUS
+
+
 async def test_ambiguous_reply_does_not_execute_or_cancel():
     agent = ConversationAgent(None)
     graph = SimpleNamespace(

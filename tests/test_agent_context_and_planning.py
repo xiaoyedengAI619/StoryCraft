@@ -66,6 +66,45 @@ def test_apply_budget_leaves_short_text_untouched():
     assert agent._apply_budget("短文本", "project") == "短文本"
 
 
+def test_system_prompt_respects_project_budget_after_constraints_added():
+    agent = _agent()
+    agent._system_prompt = None
+    prompt = agent._build_system_prompt({
+        "title": "书名", "genre": "玄幻", "world_setting": "规则",
+        "characters": [], "outline_summary": "大纲", "recent_chapters": [],
+        "volumes": [], "other_entities": [], "project_constraints": "硬约束。" * 30000,
+    })
+    assert agent._estimate_tokens(prompt) <= agent._budget_tokens("project")
+    assert "系统省略总纲/世界设定约束" in prompt
+
+
+def test_long_ordinary_context_cannot_evict_constraints():
+    agent = _agent()
+    agent._system_prompt = None
+    constraints = "设定开头。" + "约束内容。" * 2000 + "绝对禁止复活。"
+    prompt = agent._build_system_prompt({
+        "title": "书名", "genre": "玄幻", "world_setting": "普通上下文。" * 20000,
+        "characters": [], "outline_summary": "大纲", "recent_chapters": [],
+        "volumes": [], "other_entities": [], "project_constraints": constraints,
+    })
+    assert constraints in prompt
+    assert len(prompt) <= agent._budget_tokens("project") * 2
+
+
+async def test_assemble_context_keeps_loaded_characters():
+    entity_manager = SimpleNamespace(list_entities=AsyncMock(return_value=[{
+        "name": "墨笑", "description": "契约者", "entity_id": "c1",
+        "attributes": {"role": "主角"},
+    }]))
+    agent = ConversationAgent(None, entity_manager=entity_manager)
+
+    context = await agent.assemble_context("p")
+
+    assert context["characters"] == [{
+        "name": "墨笑", "role": "主角", "description": "契约者", "entity_id": "c1",
+    }]
+
+
 def test_system_prompt_contains_roster_and_details():
     agent = _agent()
     agent._system_prompt = None

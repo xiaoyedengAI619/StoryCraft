@@ -143,8 +143,8 @@ def test_context_mode_requires_project_id():
     llm.chat.assert_not_awaited()
 
 
-def test_context_mode_degrades_when_constraints_unavailable(monkeypatch):
-    """设定读取失败不能让续写不可用：退化为"按上文续写"并照常返回。"""
+def test_context_mode_reports_when_constraints_unavailable(monkeypatch):
+    """明确选择带设定续写时，不能在无设定的情况下谎报 context 成功。"""
     from app.api import writing_assist_routes as routes
 
     def boom(db, project_id):
@@ -159,6 +159,6 @@ def test_context_mode_degrades_when_constraints_unavailable(monkeypatch):
             "prefix": "风停了。", "project_id": "p", "use_context": True,
         })
 
-    assert response.status_code == 200
-    assert response.json()["data"]["continuation"] == "他抬头看向树冠。"
-    assert "暂无设定" in llm.chat.call_args.kwargs["messages"][0]["content"]
+    assert response.status_code == 503
+    assert "设定" in response.json()["detail"]
+    llm.chat.assert_not_awaited()

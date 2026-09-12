@@ -123,26 +123,29 @@ class ConversationAgent:
     def _budget_tokens(self, key: str) -> int:
         return int(self.CONTEXT_WINDOW * self.BUDGET[key])
 
-    def _apply_budget(self, text: str, budget_key: str) -> str:
+    def _apply_budget(self, text: str, budget_key: str, token_limit: int | None = None) -> str:
         """将文本截断到预算内。
 
         以前只保留**尾部**（`text[-(limit*2):]`）：一旦触发，书名/题材/世界观这些
         放在开头的关键信息会被整段丢掉；而且没有说明"被省略了"，模型会以为信息本来就缺。
         现在改为头尾都留、中段显式标注省略（对齐"先摘要后截断 + 显式声明"的做法）。
         """
-        limit = self._budget_tokens(budget_key)
+        limit = self._budget_tokens(budget_key) if token_limit is None else token_limit
         if self._estimate_tokens(text) <= limit:
             return text
 
-        keep_chars = max(200, limit * 2)
+        char_limit = limit * 2
+        marker = "\n…【系统省略中段；原文完整，需要时可查询具体字段】\n"
+        keep_chars = max(0, char_limit - len(marker))
         head_len = int(keep_chars * 0.6)
         tail_len = keep_chars - head_len
         omitted = max(0, len(text) - keep_chars)
-        return (
-            f"{text[:head_len]}\n"
-            f"…【系统为控制长度省略了中段 {omitted} 字（原文完整，需要时可查询具体字段）】\n"
-            f"{text[-tail_len:]}"
-        )
+        marker = f"\n…【系统省略中段 {omitted} 字；原文完整，需要时可查询具体字段】\n"
+        # 数字位数会改变标记长度，再收紧一次，确保最终结果确实不超预算。
+        overflow = max(0, head_len + tail_len + len(marker) - char_limit)
+        tail_len = max(0, tail_len - overflow)
+        tail = text[-tail_len:] if tail_len else ""
+        return f"{text[:head_len]}{marker}{tail}"
 
     # ── 角色上下文选择 ──
 
@@ -266,7 +269,7 @@ class ConversationAgent:
                             "description": (c.get("description", "") or ""),
                             "entity_id": c.get("entity_id", ""),
                         }
-                        for c in (characters or [])[:CHARACTER_ROSTER_LIMIT]
+                        for c in (characters or [])[:self.CHARACTER_ROSTER_LIMIT]
                     ]
                 except Exception as e:
                     logger.warning(f"对话Agent加载角色列表失败（非致命）: {e}")
@@ -436,7 +439,16 @@ class ConversationAgent:
             character_context=character_context,
             chapter_context=chapter_context,
         )
-        return self._apply_budget(full, "project") + "\n\n" + novel_context.get("project_constraints", "")
+        constraints = novel_context.get("project_constraints", "")
+        if not constraints:
+            return self._apply_budget(full, "project")
+        from app.core.text_budget import fit_text
+        total_chars = self._budget_tokens("project") * 2
+        # 约束独享项目预算的 60%，剩余额度用于普通上下文；短约束的空余额度可复用。
+        reserved = int(total_chars * 0.6)
+        constraint_text = fit_text(constraints, reserved, "总纲/世界设定约束")
+        ordinary_tokens = max(0, (total_chars - len(constraint_text) - 2) // 2)
+        return self._apply_budget(full, "project", ordinary_tokens) + "\n\n" + constraint_text
 
     # ── 主对话方法 ──
 
@@ -556,7 +568,10 @@ class ConversationAgent:
           3. 短句（≤6 字）以确认/拒绝词开头
           4. 其余 → ambiguous
         """
-        text = (message or "").strip().lower().strip("。！!，, ")
+        raw_text = (message or "").strip().lower()
+        if "?" in raw_text or "？" in raw_text:
+            return self.DECISION_AMBIGUOUS
+        text = raw_text.strip("。！!，, ")
         if not text:
             return self.DECISION_AMBIGUOUS
 
@@ -568,10 +583,19 @@ class ConversationAgent:
         if self.DECISION_NEGATED_REJECT.search(text):
             return self.DECISION_AMBIGUOUS
 
+        # 明确的“不要执行/别开始”属于拒绝；带额外语义的否定句仍保持 ambiguous。
+        if re.fullmatch(r"(?:不要|别|不用|无需|不必)(?:执行|开始|继续|确认)", text):
+            return self.DECISION_REJECT
+
+        if re.search(r"(别|不要|不用|无需|不必).{0,4}(执行|开始|继续|确认)", text):
+            return self.DECISION_AMBIGUOUS
+        if any(word in text for word in ("等等", "等一下", "稍等", "先等等", "稍后", "再说")):
+            return self.DECISION_AMBIGUOUS
+
         if len(text) <= self.DECISION_SHORT_LIMIT:
-            if any(text.startswith(kw) for kw in self.CONFIRM_KEYWORDS):
+            if re.fullmatch(r"(?:(?:好的|可以|同意|没问题)[，, ]*)?(?:请)?(?:确认|执行|开始|继续)(?:吧|了|即可)?", text):
                 return self.DECISION_CONFIRM
-            if any(text.startswith(kw) for kw in self.REJECT_KEYWORDS):
+            if re.fullmatch(r"(?:不要|别|不用|无需|不必)(?:执行|开始|继续|确认)?", text):
                 return self.DECISION_REJECT
 
         return self.DECISION_AMBIGUOUS
@@ -715,11 +739,21 @@ class ConversationAgent:
             graph_input["intent"] = resolved_intent
 
         if history:
-            for msg in history[-10:]:
-                role = "assistant" if msg.role == "agent" else msg.role
-                graph_input["messages"].append(
-                    ("user" if role == "user" else "assistant", msg.content)
-                )
+            def _history_role(item) -> str:
+                if isinstance(item, (tuple, list)) and item:
+                    return str(item[0])
+                return str(getattr(item, "role", ""))
+
+            # 摘要位于历史头部，不能在截取最近消息时先丢掉。
+            summary_history = [msg for msg in history if _history_role(msg) == "system"]
+            regular_history = [msg for msg in history if _history_role(msg) != "system"]
+            for msg in summary_history + regular_history[-10:]:
+                if isinstance(msg, (tuple, list)) and len(msg) >= 2:
+                    role, content = str(msg[0]), str(msg[1])
+                else:
+                    role, content = msg.role, msg.content
+                role = "assistant" if role == "agent" else role
+                graph_input["messages"].append((role, content))
 
         try:
             result = await self._graph.ainvoke(graph_input, config)

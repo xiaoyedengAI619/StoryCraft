@@ -26,7 +26,27 @@ def test_plan_gains_extract_entities_after_saving_chapter():
     tools = [s["tool"] for s in new_plan]
     assert tools == ["query_previous_chapters", "generate_chapter_content", "extract_entities"]
     assert new_plan[-1]["args"]["chapter_number"] == 3
+    assert "project_id" not in new_plan[-1]["args"]
     assert new_plan[-1]["permission_level"] == 2      # 注册实体属写操作，需用户确认
+
+
+async def test_executor_replaces_empty_project_id(monkeypatch):
+    """规划器留下空 project_id 时也必须注入当前项目。"""
+    from app.core import react_executor as mod
+
+    fake_tool = SimpleNamespace(ainvoke=AsyncMock(return_value="新实体: 1 个"))
+    monkeypatch.setattr(mod, "get_tool", lambda name: fake_tool)
+    monkeypatch.setattr(mod, "get_level", lambda name: 2)
+    executor = mod.ReActExecutor.__new__(mod.ReActExecutor)
+
+    result = await executor._execute_single_tool(
+        "project-real",
+        {"tool": "extract_entities", "permission_level": 2,
+         "args": {"project_id": "", "chapter_number": 3}},
+    )
+
+    assert result["status"] == "completed"
+    assert fake_tool.ainvoke.await_args.args[0]["project_id"] == "project-real"
 
 
 def test_plan_without_chapter_number_is_left_alone():
@@ -147,6 +167,26 @@ async def test_long_session_gets_summary_and_recent_window():
     llm.chat.reset_mock()
     await build_model_history(agent, session)
     llm.chat.assert_not_awaited()
+
+
+async def test_chat_reply_keeps_system_summary_outside_recent_window(monkeypatch):
+    from app.core import plan_execute, react_executor
+
+    monkeypatch.setattr(react_executor, "get_react_executor", lambda: None)
+    llm = SimpleNamespace(lc_model=SimpleNamespace(
+        ainvoke=AsyncMock(return_value=SimpleNamespace(content="回答"))))
+    monkeypatch.setattr(plan_execute, "_plan_llm", llm)
+    history = [("system", "[会话历史摘要] 主角不能升级")] + [
+        ("user", f"第{i}轮") for i in range(10)
+    ]
+
+    await plan_execute.chat_reply_node({
+        "project_id": "p", "user_message": "继续讨论",
+        "messages": history, "novel_context": {},
+    })
+
+    sent = llm.lc_model.ainvoke.await_args.args[0]
+    assert ("system", "[会话历史摘要] 主角不能升级") in sent
 
 
 async def test_summary_failure_still_declares_omission():

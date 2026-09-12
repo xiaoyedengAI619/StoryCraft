@@ -66,6 +66,46 @@ async def test_ambiguous_confirmation_does_not_execute():
     agent._graph.ainvoke.assert_not_called()
 
 
+async def test_graph_chat_accepts_tuple_history_from_route():
+    agent = ConversationAgent(None)
+    graph = SimpleNamespace(
+        aget_state=AsyncMock(return_value=SimpleNamespace(tasks=[])),
+        ainvoke=AsyncMock(return_value={"final_response": "回答", "plan": []}),
+    )
+    agent.set_graph(graph)
+
+    response = await agent.chat_via_graph(
+        "p", "继续", history=[("system", "早期摘要"), ("user", "上一问")],
+        novel_context={"title": "书名"}, session_id="s", intent="discuss",
+    )
+
+    assert response.message.content == "回答"
+    graph_input = graph.ainvoke.await_args.args[0]
+    assert graph_input["messages"] == [("system", "早期摘要"), ("user", "上一问")]
+
+
+async def test_graph_chat_preserves_summary_outside_regular_history_window():
+    agent = ConversationAgent(None)
+    graph = SimpleNamespace(
+        aget_state=AsyncMock(return_value=SimpleNamespace(tasks=[])),
+        ainvoke=AsyncMock(return_value={"final_response": "回答", "plan": []}),
+    )
+    agent.set_graph(graph)
+    history = [("system", "早期摘要")] + [
+        ("user" if index % 2 == 0 else "assistant", f"消息{index}")
+        for index in range(12)
+    ]
+
+    await agent.chat_via_graph(
+        "p", "继续", history=history,
+        novel_context={"title": "书名"}, session_id="s", intent="discuss",
+    )
+
+    graph_input = graph.ainvoke.await_args.args[0]
+    assert graph_input["messages"][0] == ("system", "早期摘要")
+    assert graph_input["messages"][1:] == history[-10:]
+
+
 async def test_chat_reply_uses_history_and_full_project_constraints(monkeypatch):
     from app.core import react_executor
     monkeypatch.setattr(react_executor, "get_react_executor", lambda: None)

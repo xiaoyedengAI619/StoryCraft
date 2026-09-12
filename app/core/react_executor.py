@@ -158,9 +158,14 @@ class ReActExecutor:
                 "result": f"权限不足：{tool_name} 需要 Level {tool_level} 权限，当前步骤仅授权 Level {permission_level}",
             }
 
+        # 修改指令不是新正文：先查询、生成完整改稿，再调用保存工具。
+        if tool_name == "update_chapter_content" and not args.get("content"):
+            logger.info("[ReAct] 改写步骤尚无新正文，先查询并生成改稿后保存")
+            return await self._execute_with_react(project_id, step, plan_context)
+
         try:
             # 确保 project_id 在参数中
-            if "project_id" not in args:
+            if not args.get("project_id"):
                 args["project_id"] = project_id
 
             # DEBUG: 检查服务注入状态
@@ -217,6 +222,12 @@ class ReActExecutor:
 计划上下文: {plan_context}
 
 请调用合适的工具完成此任务。先查询必要信息，再执行操作。"""
+        if step.get("tool") == "update_chapter_content":
+            user_message += (
+                "\n这是正文改写任务：先查询该章原文、大纲与设定，按当前任务生成完整的新正文，"
+                "再调用 update_chapter_content，content 必须是完整改稿，不得为空或只填修改指令。"
+                "只有保存工具明确成功后才能汇报已更新。"
+            )
 
         try:
             result = await agent.ainvoke({
@@ -227,16 +238,35 @@ class ReActExecutor:
             messages = result.get("messages", [])
             final_content = ""
             tool_calls_used = []
+            tool_names_by_id = {}
+            outcomes = {}
 
             for msg in messages:
                 if hasattr(msg, "tool_calls") and msg.tool_calls:
                     for tc in msg.tool_calls:
                         tool_calls_used.append(tc.get("name", ""))
+                        tool_names_by_id[tc.get("id")] = tc.get("name", "")
+                if getattr(msg, "type", None) == "tool":
+                    name = getattr(msg, "name", None) or tool_names_by_id.get(getattr(msg, "tool_call_id", None), "")
+                    outcomes[name] = (
+                        getattr(msg, "status", "success") != "error"
+                        and not _looks_like_tool_error(name, str(msg.content))
+                    )
                 if hasattr(msg, "content") and msg.content and not hasattr(msg, "tool_calls"):
                     final_content = msg.content
 
             if not final_content and messages:
                 final_content = str(messages[-1].content) if hasattr(messages[-1], "content") else str(messages[-1])
+
+            expected = step.get("tool", "")
+            if any(not ok for ok in outcomes.values()) or (
+                expected and get_level(expected) >= 2 and not outcomes.get(expected)
+            ):
+                return {
+                    "status": "error",
+                    "result": f"执行未完成：工具失败或未收到 {expected or '目标工具'} 的成功回执。",
+                    "tool_calls": tool_calls_used,
+                }
 
             return {
                 "status": "completed",

@@ -39,14 +39,29 @@ def fit_text(text: Any, limit: int, label: str = "") -> str:
     if limit <= 0 or len(text) <= limit:
         return text
 
-    window = text[:limit]
-    cut = max(window.rfind(ch) for ch in _SENTENCE_ENDS)
-    if cut < limit * _MIN_CUT_RATIO:
-        cut = limit
+    # 省略提示本身也属于预算；先为提示预留空间，不能“正文刚好 limit 再追加标记”。
+    # 用最大可能省略量预估标记长度，避免占位词比实际数字更长而误伤一个完整句号。
+    marker = f"…【系统省略{label or '该段'}后续{len(text)}字；原文完整】"
+    body_limit = max(0, limit - len(marker))
+    if body_limit == 0:
+        return marker[:limit]
 
-    kept = window[:cut].rstrip()
+    window = text[:body_limit]
+    cut = max(window.rfind(ch) for ch in _SENTENCE_ENDS)
+    if cut < body_limit * _MIN_CUT_RATIO:
+        end = body_limit
+    else:
+        end = cut + 1
+
+    kept = window[:end].rstrip()
     omitted = len(text) - len(kept)
     if omitted <= 0:
         return text
-    name = f"{label}" if label else "该段内容"
-    return f"{kept}…【系统为控制长度省略了{name}后续 {omitted} 字，原文完整，需要时可查询】"
+    name = f"{label}" if label else "该段"
+    marker = f"…【系统省略{name}后续{omitted}字；原文完整】"
+    # omitted 的数字位数可能使标记变长，必要时只继续收紧正文。
+    if len(kept) + len(marker) > limit:
+        kept = kept[:max(0, limit - len(marker))].rstrip()
+        omitted = len(text) - len(kept)
+        marker = f"…【系统省略{name}后续{omitted}字；原文完整】"
+    return f"{kept}{marker}"[:limit]

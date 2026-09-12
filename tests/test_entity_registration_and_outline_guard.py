@@ -170,3 +170,37 @@ def test_get_outline_receipt_includes_revision():
 
     source = inspect.getsource(query_tools)
     assert "版本指纹" in source
+
+
+@pytest.mark.parametrize("index_fails", [False, True])
+async def test_update_outline_syncs_index_after_commit(index_fails):
+    from unittest.mock import Mock
+    from app.tools.execute_tools import update_outline
+    from app.tools.query_tools import set_services
+    row = SimpleNamespace(title="总纲", theme="旧主题", core_conflict="守城", sections=[])
+    session = Mock()
+    session.query.return_value.filter_by.return_value.order_by.return_value.first.return_value = row
+    from contextlib import contextmanager
+    @contextmanager
+    def get_session():
+        yield session
+    async def sync(project_id):
+        assert project_id == "p"
+        assert row.theme == "新主题"
+        session.commit.assert_called_once()
+        if index_fails:
+            raise RuntimeError("索引离线")
+        return True
+    rag = SimpleNamespace(sync_outline_index=AsyncMock(side_effect=sync))
+    set_services({
+        "db": SimpleNamespace(get_session=get_session),
+        "rag_engine": rag,
+        "llm_client": SimpleNamespace(generate=AsyncMock(return_value='{"theme":"新主题"}')),
+    })
+    try:
+        result = await update_outline.ainvoke({"project_id": "p", "user_request": "改主题"})
+        assert "大纲已更新" in result
+        assert ("向量索引同步失败" in result) == index_fails
+        rag.sync_outline_index.assert_awaited_once_with("p")
+    finally:
+        set_services({})

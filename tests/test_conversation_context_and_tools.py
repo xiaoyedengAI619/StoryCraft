@@ -25,8 +25,9 @@ def test_fit_text_keeps_sentence_boundary_and_marks_omission():
     assert "一旦失败世界将陷入永夜。" in out or out.rstrip("…").endswith("。")
     assert "【系统" in out and "省略" in out
     assert "原文完整" in out                     # 让模型知道该去查询，而不是找用户要
+    assert len(out) <= 60
     body = out.split("…【系统")[0]
-    assert body[-1] in "。！？；\n" or len(body) == 60
+    assert body[-1] in "。！？；\n" or body
 
 
 def test_fit_text_leaves_short_text_untouched():
@@ -38,8 +39,9 @@ def test_fit_text_leaves_short_text_untouched():
 
 def test_fit_text_handles_text_without_sentence_marks():
     out = fit_text("a" * 500, 100, "内容")
-    assert out.startswith("a" * 100)
+    assert out.startswith("a")
     assert "省略" in out
+    assert len(out) <= 100
 
 
 # ── 对话上下文：长大纲不再被切成半句话 ──

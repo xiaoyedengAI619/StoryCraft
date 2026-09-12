@@ -57,12 +57,11 @@ async def _continue_with_context(client: LLMClient, body: ContinueWritingRequest
     """带设定续写：把总纲/世界设定当作硬约束交给模型（与 FIM 的区别就在这里）。"""
     from app.services.writing_context import load_project_constraints
 
-    constraints = ""
     try:
         constraints = fit_text(load_project_constraints(db, body.project_id), 4000, "设定")
     except Exception as e:
-        # 设定读取失败不该让功能不可用：降级为"按上文续写"并明确告知日志
-        logger.warning(f"[续写] 读取项目设定失败，本次不带设定续写: {e}")
+        logger.error(f"[续写] 读取项目设定失败，拒绝冒充带设定续写: {e}")
+        raise HTTPException(status_code=503, detail=f"项目设定读取失败，未执行续写：{e}")
 
     prompt = _build_context_prompt(body.prefix[-CONTINUE_PREFIX_LIMIT:], constraints, body.max_tokens)
     text = await client.chat(
