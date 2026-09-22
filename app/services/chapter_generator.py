@@ -11,6 +11,7 @@ from pathlib import Path
 from loguru import logger
 
 from app.db import DatabaseManager, Chapter
+from app.core.word_count import count_words
 from app.db.models import ChapterVersion
 from app.services.context_agent import ContextAgent
 from app.services.data_agent import DataAgent
@@ -324,7 +325,7 @@ class ChapterGenerator:
                     chapter_number=chapter_number,
                     version_number=(latest.version_number + 1) if latest else 1,
                     content=previous_text,
-                    word_count=len(previous_text),
+                    word_count=count_words(previous_text),
                     change_summary="覆盖保存前的自动快照",
                     created_at=datetime.now(),
                 ))
@@ -390,7 +391,7 @@ class ChapterGenerator:
             if existing:
                 existing.title = title
                 existing.status = status
-                existing.word_count = len(content)
+                existing.word_count = count_words(content)
                 existing.file_path = str(file_path)
                 existing.volume_id = volume_id
                 if chapter_outline is not None:
@@ -403,7 +404,7 @@ class ChapterGenerator:
                     chapter_number=chapter_number,
                     title=title,
                     status=status,
-                    word_count=len(content),
+                    word_count=count_words(content),
                     file_path=str(file_path),
                     volume_id=volume_id,
                     chapter_outline=chapter_outline,
@@ -490,7 +491,7 @@ class ChapterGenerator:
                 chapter_number=chapter_number,
                 title=title or f"第{chapter_number}章",
                 status="writing",
-                word_count=len(content),
+                word_count=count_words(content),
                 volume_id=volume_id,
                 file_path="",
                 created_at=datetime.now()
@@ -508,14 +509,14 @@ class ChapterGenerator:
                 ch = session.query(Chapter).filter_by(chapter_id=chapter_id).first()
                 if ch:
                     ch.file_path = str(file_path)
-                    ch.word_count = len(content)
+                    ch.word_count = count_words(content)
 
-        logger.info(f"章节已创建: {chapter_id}, 字数: {len(content)}")
+        logger.info(f"章节已创建: {chapter_id}, 字数: {count_words(content)}")
         return {
             "chapter_id": chapter_id,
             "chapter_number": chapter_number,
             "title": title or f"第{chapter_number}章",
-            "word_count": len(content)
+            "word_count": count_words(content)
         }
 
     async def update_chapter(
@@ -524,6 +525,7 @@ class ChapterGenerator:
         content: str,
         title: Optional[str] = None,
         chapter_outline: Optional[str] = None,
+        expected_revision: Optional[str] = None,
     ) -> Dict[str, Any]:
         """更新章节内容（content 为空字符串则仅更新元数据）"""
         with self.db.get_session() as session:
@@ -531,6 +533,14 @@ class ChapterGenerator:
 
             if not chapter:
                 raise ValueError(f"章节不存在: {chapter_id}")
+
+            if expected_revision is not None:
+                from app.core.read_budget import chapter_revision
+
+                current_path = Path(chapter.file_path) if chapter.file_path else None
+                current_text = current_path.read_text(encoding="utf-8") if current_path and current_path.exists() else ""
+                if chapter_revision(current_text) != expected_revision:
+                    raise ValueError("章节已被修改，请重新读取正文后再提交，未覆盖当前内容")
 
             updated_content = False
             previous_title = chapter.title
@@ -547,7 +557,7 @@ class ChapterGenerator:
                 rendered, content = self._render_chapter(
                     chapter.title or f"第{chapter.chapter_number}章", content, previous_title
                 )
-                chapter.word_count = len(content)
+                chapter.word_count = count_words(content)
                 updated_content = True
 
                 if not chapter.file_path:
@@ -652,12 +662,54 @@ class ChapterGenerator:
                 chapter.chapter_number = new_number
             session.commit()
 
-    async def rollback_chapter(
-        self, project_id: str, chapter_number: int, reason: str = ""
-    ) -> Dict[str, Any]:
-        """回退章节到最近一个版本或清空内容
+    async def list_versions(self, project_id: str, chapter_number: int) -> List[Dict[str, Any]]:
+        """列出某章的历史版本（新的在前）。用于"和哪一版对比"。"""
+        with self.db.get_session() as session:
+            rows = (
+                session.query(ChapterVersion)
+                .filter_by(project_id=project_id, chapter_number=chapter_number)
+                .order_by(ChapterVersion.version_number.desc())
+                .all()
+            )
+            return [
+                {
+                    "version_number": r.version_number,
+                    "word_count": r.word_count,
+                    "change_summary": r.change_summary or "",
+                    "created_at": str(r.created_at) if r.created_at else "",
+                    "chars": len(r.content or ""),
+                }
+                for r in rows
+            ]
 
-        优先从 chapter_versions 表恢复，否则清空内容并标记为 draft。
+    async def get_version_content(
+        self, project_id: str, chapter_number: int, version_number: int
+    ) -> str:
+        """取某个历史版本的正文；版本不存在时抛 ValueError（调用方转成明确提示）。"""
+        with self.db.get_session() as session:
+            row = (
+                session.query(ChapterVersion)
+                .filter_by(project_id=project_id, chapter_number=chapter_number,
+                           version_number=version_number)
+                .first()
+            )
+            if row is None:
+                raise ValueError(f"第 {chapter_number} 章没有 v{version_number} 版本")
+            return row.content or ""
+
+    async def rollback_chapter(
+        self, project_id: str, chapter_number: int, reason: str = "",
+        version_number: int | None = None,
+    ) -> Dict[str, Any]:
+        """回退章节内容。
+
+        两种模式：
+        - `version_number=None`（默认，旧行为）：回退到**最新**版本，并把状态置为 draft；
+        - 指定 `version_number`：恢复**指定版本**的内容（用于"找回被误覆盖的正文"）。
+
+        为什么需要指定版本：事故里第 1 章被截断后，最新版本恰恰是**截断稿**，
+        默认回退只会把截断稿再写一遍。要找回归原文，必须能挑版本。
+        指定版本时**保留章节当前状态**：用户是在找回内容，不是在标记"这章要重写"。
         """
         from pathlib import Path as PathLib
 
@@ -670,13 +722,26 @@ class ChapterGenerator:
             if not chapter:
                 raise ValueError(f"第 {chapter_number} 章不存在")
 
-            # 查找最近的版本记录
-            latest_version = (
+            # 查找版本记录
+            versions = (
                 session.query(ChapterVersion)
                 .filter_by(project_id=project_id, chapter_number=chapter_number)
                 .order_by(ChapterVersion.version_number.desc())
-                .first()
+                .all()
             )
+            latest_version = versions[0] if versions else None
+
+            target_version = latest_version
+            if version_number is not None:
+                target_version = next(
+                    (v for v in versions if v.version_number == version_number), None
+                )
+                if target_version is None:
+                    available = "、".join(f"v{v.version_number}({v.word_count}字)" for v in reversed(versions))
+                    raise ValueError(
+                        f"第 {chapter_number} 章没有 v{version_number} 版本。"
+                        f"现有版本: {available or '无'}"
+                    )
 
             current_content = ""
             if chapter.file_path and PathLib(chapter.file_path).exists():
@@ -691,30 +756,33 @@ class ChapterGenerator:
                 chapter_number=chapter_number,
                 version_number=next_version,
                 content=current_content,
-                word_count=len(current_content),
+                word_count=count_words(current_content),
                 change_summary=f"[回退前备份] {reason}" if reason else "[回退前备份]",
             )
             session.add(version_record)
 
-            if latest_version:
-                # 恢复上一版本内容
-                restored_content = latest_version.content or ""
+            if target_version:
+                restored_content = target_version.content or ""
                 if chapter.file_path:
                     path = PathLib(chapter.file_path)
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_text(restored_content, encoding="utf-8")
-                chapter.word_count = len(restored_content)
-                chapter.status = "draft"
+                chapter.word_count = count_words(restored_content)
+                if version_number is None:
+                    chapter.status = "draft"
                 session.commit()
                 logger.info(
-                    f"章节已回退到 v{latest_version.version_number}: "
-                    f"ch{chapter_number}, 字数={len(restored_content)}"
+                    f"章节已回退到 v{target_version.version_number}: "
+                    f"ch{chapter_number}, 字数={count_words(restored_content)}, "
+                    f"备份为 v{next_version}"
                 )
                 return {
                     "chapter_id": chapter.chapter_id,
                     "chapter_number": chapter_number,
-                    "rollback_to_version": latest_version.version_number,
-                    "word_count": len(restored_content),
+                    "rollback_to_version": target_version.version_number,
+                    "word_count": count_words(restored_content),
+                    "status": chapter.status,
+                    "backup_version": next_version,
                     "reason": reason,
                 }
             else:

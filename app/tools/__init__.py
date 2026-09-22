@@ -50,6 +50,7 @@ from .manage_tools import (
     delete_entity,
     rollback_chapter,
 )
+from .patch_tools import apply_chapter_patch
 
 __all__ = [
     # 注册表
@@ -96,4 +97,6 @@ __all__ = [
     "manage_references",
     "delete_entity",
     "rollback_chapter",
+    # L2 补丁式改写
+    "apply_chapter_patch",
 ]

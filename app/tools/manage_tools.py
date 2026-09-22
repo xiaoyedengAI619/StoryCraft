@@ -12,6 +12,7 @@ from loguru import logger
 
 from .registry import register_tool
 from .query_tools import _svc
+from .results import ToolReceipt, tool_receipt
 from app.services.entity_manager import ENTITY_TYPES, normalize_entity_type
 
 
@@ -42,7 +43,7 @@ def _entity_field(entity: Any, key: str) -> Any:
     return getattr(entity, key, None)
 
 
-async def _readback(project_id: str, name: str, expected: dict[str, Any]) -> str:
+async def _readback(project_id: str, name: str, expected: dict[str, Any]) -> ToolReceipt:
     """写后回读：把真正落库的内容回显给模型。
 
     为什么要回读：模型会"凭印象宣布成功"，而工具回执只写了我们打算写的东西。
@@ -50,13 +51,13 @@ async def _readback(project_id: str, name: str, expected: dict[str, Any]) -> str
     """
     entity_mgr = _services().get("entity_manager")
     if not entity_mgr:
-        return ""
+        return ToolReceipt(status="unverified", message="落库核对未通过：实体服务不可用", write_may_have_occurred=True)
     try:
         entity = await entity_mgr.find_entity_by_name(project_id, name)
     except Exception as e:
-        return f"\n落库核对：读取失败（{e}）"
+        return ToolReceipt(status="unverified", message=f"落库核对：读取失败（{e}）", write_may_have_occurred=True)
     if not entity:
-        return "\n⚠️ 落库核对：回读不到该实体，写入可能未生效，请重试或用查询工具确认"
+        return ToolReceipt(status="unverified", message="落库核对：回读不到该实体，写入可能已发生，请先查询确认，不要自动重复写入", write_may_have_occurred=True)
 
     facts = {key: _entity_field(entity, key) for key in expected}
     mismatch = []
@@ -72,8 +73,8 @@ async def _readback(project_id: str, name: str, expected: dict[str, Any]) -> str
         for key, value in facts.items()
     )
     if mismatch:
-        return readback_line + "\n⚠️ 与预期不一致：" + "；".join(mismatch) + "（请重试或说明差异）"
-    return readback_line + "（与预期一致）"
+        return ToolReceipt(status="unverified", message=readback_line + "\n与预期不一致：" + "；".join(mismatch), write_may_have_occurred=True)
+    return ToolReceipt(status="success", message=readback_line + "（与预期一致）", write_may_have_occurred=True)
 
 
 # ══════════════════════════════════════════════
@@ -152,11 +153,12 @@ async def update_character(
         written = _describe_updates(updates)
         receipt = f"角色 '{character_name}' 已更新：{written}"
         # 写后回读：回执里的落库内容来自数据库，是模型"据实汇报"的依据
-        receipt += await _readback(project_id, character_name, updates)
-        return receipt
+        checked = await _readback(project_id, character_name, updates)
+        checked.message = receipt + "\n" + checked.message
+        return checked.model_dump_json()
     except Exception as e:
         logger.error(f"更新角色失败: {e}")
-        return f"更新失败: {e}"
+        return tool_receipt("error", f"更新失败: {e}")
 
 
 @tool(args_schema=CreateEntityArgs)
@@ -221,11 +223,12 @@ async def create_entity(
             f"description={description or '（空）'}；attributes={attrs}"
         )
         # 写后回读：回执里的"落库内容"来自数据库，而不是我们打算写的内容
-        receipt += await _readback(project_id, name, {"description": description or "", "attributes": attributes or {}})
-        return receipt
+        checked = await _readback(project_id, name, {"description": description or "", "attributes": attributes or {}})
+        checked.message = receipt + "\n" + checked.message
+        return checked.model_dump_json()
     except Exception as e:
         logger.error(f"新增实体失败: {e}")
-        return f"新增实体失败: {e}"
+        return tool_receipt("error", f"新增实体失败: {e}")
 
 
 @tool
@@ -261,7 +264,7 @@ async def update_world_setting(
         return f"世界观设定已更新（{category}）：{_describe_updates({category: updates})}"
     except Exception as e:
         logger.error(f"更新设定失败: {e}")
-        return f"更新失败: {e}"
+        return tool_receipt("error", f"更新失败: {e}")
 
 
 @tool
@@ -290,7 +293,7 @@ async def update_project_config(
         return f"项目配置已更新：{_describe_updates(config_updates)}"
     except Exception as e:
         logger.error(f"更新配置失败: {e}")
-        return f"更新失败: {e}"
+        return tool_receipt("error", f"更新失败: {e}")
 
 
 @tool
@@ -351,7 +354,7 @@ async def upload_reference_material(
         )
     except Exception as e:
         logger.error(f"上传参考资料失败: {e}")
-        return f"上传失败: {e}"
+        return tool_receipt("error", f"上传失败: {e}")
 
 
 @tool
@@ -413,7 +416,7 @@ async def manage_references(
             return f"不支持的操作: {action}。支持: list/delete/info"
     except Exception as e:
         logger.error(f"管理参考资料失败: {e}")
-        return f"操作失败: {e}"
+        return tool_receipt("error", f"操作失败: {e}")
 
 
 # ══════════════════════════════════════════════
@@ -426,8 +429,9 @@ async def rollback_chapter(
     project_id: str,
     chapter_number: int,
     reason: str = "",
+    version_number: int = 0,
 ) -> str:
-    """回退某章到上一版本。
+    """回退某章到上一版本，或恢复到指定的历史版本。
 
     ⚠️ 此操作需二次确认（Level 3）！
 
@@ -435,6 +439,9 @@ async def rollback_chapter(
         project_id: 项目ID
         chapter_number: 章节编号
         reason: 回退原因
+        version_number: 要恢复的版本号（0=默认，回退到最新版本）。
+            **找回被误覆盖的正文时必须指定版本**：事故里最新版本往往就是那份被截断的稿子，
+            默认回退只会把它再写一遍。版本号不合法时回执会列出可用版本。
     """
     if not reason:
         return "错误：回退操作需要提供原因"
@@ -450,17 +457,20 @@ async def rollback_chapter(
             project_id=project_id,
             chapter_number=chapter_number,
             reason=reason,
+            version_number=version_number or None,
         )
+        backup = result.get("backup_version")
         return (
             f"第 {chapter_number} 章已回退\n"
             f"回退到版本: v{result.get('rollback_to_version', 0)}\n"
             f"当前字数: {result.get('word_count', 0)}\n"
             f"原因: {reason}\n"
-            f"提示：回退后需重新提取实体和关系。"
+            + (f"（回退前的正文已备份为 v{backup}，可再次回退找回）\n" if backup else "")
+            + "提示：回退后需重新提取实体和关系。"
         )
     except Exception as e:
         logger.error(f"回退失败: {e}")
-        return f"回退失败: {e}"
+        return tool_receipt("error", f"回退失败: {e}")
 
 
 @tool
@@ -493,7 +503,7 @@ async def delete_entity(
             + (f"原因: {reason}" if reason else "")
         )
     except Exception as e:
-        return f"删除失败: {e}"
+        return tool_receipt("error", f"删除失败: {e}")
 
 
 # ── 注册所有管理工具 ──

@@ -15,12 +15,17 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 import os
 import operator
+import time
 from loguru import logger
 from langgraph.graph import StateGraph, END
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.types import interrupt, Command
 
 from app.core.text_budget import fit_text
+from app.core.plan_view import previous_plan_hint
+from app.core.user_references import names_a_chapter, says_all_chapters
+# 复用名字里的 review_gate 是"裁决器"的函数，本文件的 _review_gate 是"读回执→喂裁决器"
+from app.core.conflict_resolver import REWRITE_THRESHOLD, review_gate as resolve_review_gate
 
 from app.tools.registry import TOOL_REGISTRY, TOOL_DEPENDENCIES
 
@@ -67,10 +72,17 @@ class PlanExecuteState(TypedDict, total=False):
     # 基本
     project_id: str
     user_message: str
+    # 用户当前正在查看的章节（前端随消息带上；"改正文"没指定章节时这是最强信号，
+    # 以前完全没有这个上下文，规划器只能猜——线上工单猜到了空的第 11 章）
+    current_chapter: int | None
     # 意图
     intent: str
     permission_level: str  # auto / confirm / forbidden
     plan: list[dict[str, Any]]  # [{step, tool, args, status, result}]
+    # 上一轮的计划（含每步状态）。入口节点会在清空 plan 前留档：
+    # plan 本身一直在 checkpoint 里，但一轮结束时会被下一条消息清空，
+    # 于是"上次做到哪一步、哪步失败"在下一轮彻底消失（见 app/core/plan_view.py）
+    previous_plan: list[dict[str, Any]]
     current_step: int
     plan_valid: bool
     plan_retry_count: int
@@ -85,11 +97,26 @@ class PlanExecuteState(TypedDict, total=False):
     plan_rejection_reason: str
     # 规划失败并降级为默认计划（必须让用户看见，不能当成正常完成）
     plan_degraded: bool
+    # 用户没指明目标（哪一章），本轮只做"反问"（计划被代码换成一步确认）
+    clarification_needed: bool
     # 重写
     rewrite_count: int
     # 结果
     final_response: str
     structured_data: dict[str, Any]
+    # 单轮预算护栏：本轮工具调用累计 / 本轮开始时间 / 超限原因（非空即已超限）
+    tool_calls_total: int
+    turn_started_at: float
+    budget_exceeded: str
+    # 用户中途点"停止"（由图外部置位；路由据此收尾并如实汇报停在哪一步）
+    stop_requested: bool
+    # 本会话 id（= LangGraph thread_id）：节点内要据此读进程内的停止信号
+    session_id: str
+    # 裁决器给出的重写目标章节（由路由写入、由 inject_rewrite_node 消费）
+    rewrite_target: int | None
+    # 本轮是否**获准**自动重写正文。只能由服务端根据用户确认过的授权记录置位，
+    # 模型不能通过计划 JSON 自报；缺省/历史 checkpoint 缺该字段一律视为未授权。
+    rewrite_authorized: bool
     # 项目上下文（由 ConversationAgent 注入）
     novel_context: dict[str, Any]
 
@@ -147,22 +174,56 @@ def route_next_step(state: PlanExecuteState) -> str:
         if step.get("status") == "error":
             return "error"
 
+    # 预算超限：不再继续后续步骤，直接去汇总（汇总会如实说明原因，不假装跑完）
+    if state.get("budget_exceeded"):
+        return "budget"
+
+    # 用户中途点"停止"：同样收尾去汇总，由汇总给出"停在哪一步"的确定性文案
+    if state.get("stop_requested"):
+        return "stopped"
+
     # 所有步骤完成，检查审查分数
     if current >= len(plan):
-        rewrite_count = state.get("rewrite_count", 0)
-        if rewrite_count < 2:  # 最多自动重写 2 次
-            review_score = _extract_review_score(plan)
-            if review_score is not None and review_score < 60:
-                logger.info(f"[PlanExecute] 审查分数 {review_score:.0f} < 60，追加第 {rewrite_count + 1} 次重写")
-                rewrite_steps = _build_rewrite_steps(plan, rewrite_count + 1)
-                return _inject_rewrite(state, plan, rewrite_steps, rewrite_count + 1)
+        gate = _review_gate(plan)
+        if gate and gate["action"] == "stop":
+            # OOC（裁决器 P0）不让同一个模型自动重写：越改越偏的可能性比改好更大，
+            # 如实收尾并把原因交给用户（文案在 aggregate_response 里确定性生成）
+            logger.warning(
+                "[PlanExecute] 审查闸门硬阻断自动重写："
+                + ("；".join(gate.get("reasons") or []) or "角色行为严重 OOC")
+            )
+            return "done"
+        if gate and gate["action"] == "rewrite":
+            rewrite_count = state.get("rewrite_count", 0)
+            # **未授权不得改正文**：低分只是"建议修改"，自动重写必须来自服务端授权记录
+            # （用户确认过的范围对象）。这里默认拒绝——历史 checkpoint 没有这个字段时
+            # 也会走这条分支，不会因为"字段缺失"而放行。
+            if not state.get("rewrite_authorized"):
+                logger.info(
+                    f"[PlanExecute] 审查分数 {gate['score']:.0f} < {REWRITE_THRESHOLD}，"
+                    f"但本轮没有自动重写授权 → 只给建议，不改动正文"
+                )
+                return "done"
+            if rewrite_count < 2:  # 最多自动重写 2 次
+                logger.info(
+                    f"[PlanExecute] 审查分数 {gate['score']:.0f} < {REWRITE_THRESHOLD}"
+                    f"（第 {gate.get('chapter_number')} 章），追加第 {rewrite_count + 1} 次重写"
+                )
+                # 只负责**路由**：真正的注入与计数持久化交给 inject_rewrite_node，
+                # 路由函数里改 state 不会被写回 checkpoint（rewrite_count 就会永远是 0）
+                state["rewrite_target"] = gate.get("chapter_number")
+                return "rewrite"
         return "done"
 
     return "next"
 
 
 def _extract_review_score(plan: list) -> float | None:
-    """从审查步骤结果中提取总分"""
+    """从审查步骤结果中提取总分（**回退路径**）。
+
+    正常情况下走 `_review_gate`：审查工具的回执里带结构化 `data`，不用猜文本措辞。
+    这里只在遇到没有结构化数据的历史 checkpoint 时兜底。
+    """
     for step in plan:
         if step.get("tool") == "review_chapter_quality" and step.get("status") == "completed":
             result = step.get("result", "")
@@ -177,22 +238,105 @@ def _extract_review_score(plan: list) -> float | None:
     return None
 
 
-def _build_rewrite_steps(plan: list, rewrite_num: int) -> list[dict]:
-    """构建重写步骤：查询前文 → 生成 → 保存 → 审查"""
-    chapter_number = None
-    project_id = ""
+#: 审查类工具（回执 data 里带结构化评分）
+_REVIEW_TOOLS = ("review_chapter_quality", "review_genre_compliance")
+
+
+def _review_gate(plan: list) -> dict | None:
+    """把审查步骤的结果交给冲突裁决器，得出"要不要自动重写"。
+
+    为什么不再用正则取分：`re.search(r"总分[:\\s]*(\\d+)")` 依赖展示文案的措辞，
+    审查结果一旦换了说法就抠不到分数，于是**静默**变成"不重写"——用户看到的是
+    "执行完成"，实际上低分章节被原样留下。现在读结构化 `data`，并顺带识别 OOC
+    （P0）这类不该交给同一个模型自动重写的问题。
+    """
+    from app.tools.results import parse_receipt
+
+    quality_by_chapter: dict[Any, dict] = {}
+    genre_by_chapter: dict[Any, dict] = {}
     for step in plan:
-        if step.get("tool") == "generate_chapter_content":
-            chapter_number = step.get("args", {}).get("chapter_number")
-            project_id = step.get("args", {}).get("project_id", "")
-            break
+        tool = step.get("tool")
+        if tool not in _REVIEW_TOOLS or step.get("status") != "completed":
+            continue
+        receipt = parse_receipt(str(step.get("result") or ""))
+        # 真实执行路径上，执行器把回执拆成了纯文本（展示用），结构化 data 只在
+        # step["receipt_data"] 里（由 execute_step_node 从工具轨迹回填）。
+        # 只解析 result 的话，这里永远拿不到分数，OOC 硬阻断等于没接线。
+        data = step.get("receipt_data") or (receipt.data if receipt and receipt.data else None)
+        if not data:
+            continue
+        number = (step.get("args") or {}).get("chapter_number", 0)
+        if tool == "review_chapter_quality":
+            quality_by_chapter[number] = data
+        else:
+            genre_by_chapter[number] = data
+
+    if quality_by_chapter or genre_by_chapter:
+        # **逐章裁决**：以前只留"最后一条"审查分数，却用"第一条"审查的章节做重写目标，
+        # 于是"第2章90分、第3章50分"会去重写第2章（改错章），"第2章50分、第3章90分"
+        # 则直接判定无需重写（漏掉低分章）。现在每章各判一次，取最需要处理的那一章。
+        decisions: list[tuple[Any, dict]] = []
+        for number in set(quality_by_chapter) | set(genre_by_chapter):
+            gate = resolve_review_gate(
+                quality_result=quality_by_chapter.get(number) or {},
+                genre_result=genre_by_chapter.get(number) or {},
+            )
+            gate["chapter_number"] = number
+            decisions.append((number, gate))
+        priority = {"stop": 0, "rewrite": 1, "keep": 2}
+        decisions.sort(key=lambda item: (priority.get(item[1]["action"], 3), item[1]["score"]))
+        number, gate = decisions[0]
+        gate["source"] = "receipt_data"
+        gate["chapters"] = [
+            {"chapter_number": n, "action": g["action"], "score": g["score"]}
+            for n, g in decisions
+        ]
+        return gate
+
+    # 历史 checkpoint（回执里没有结构化数据）→ 退回正则
+    score = _extract_review_score(plan)
+    if score is None:
+        return None
+    target = None
+    for step in plan:
+        if step.get("tool") == "review_chapter_quality":
+            target = (step.get("args") or {}).get("chapter_number")
+            if target is not None:
+                break
+    return {
+        "action": "rewrite" if score < REWRITE_THRESHOLD else "keep",
+        "score": score, "reasons": [], "source": "regex_fallback",
+        "chapter_number": target,
+    }
+
+
+def _build_rewrite_steps(plan: list, rewrite_num: int, chapter_number: Any = None) -> list[dict]:
+    """构建重写步骤：查询前文 → 重写 → 保存 → 复查。
+
+    `chapter_number` 由裁决结果传入（**多章审查时必须用低分那一章**，否则会改错章）；
+    没传时才按计划推断：审查步骤带的章节号优先，其次是任意改动正文的步骤。
+    注意**不要**写入空的 project_id：执行器只在参数里没有 project_id 时才注入当前项目。
+    """
+    project_id = ""
+    candidates = list(_BODY_WRITE_TOOLS) + ["review_chapter_quality"]
+    for step in plan:
+        if step.get("tool") not in candidates:
+            continue
+        args = step.get("args") or {}
+        project_id = args.get("project_id") or project_id
+        if chapter_number is None and args.get("chapter_number") is not None:
+            chapter_number = args["chapter_number"]
+
+    args_common: dict = {}
+    if project_id:
+        args_common["project_id"] = project_id
 
     return [
         {
             "step": 0,  # 由 _inject_rewrite 重新编号
             "tool": "query_previous_chapters",
             "description": f"重写第{rewrite_num}轮：查询当前章节上下文",
-            "args": {"project_id": project_id, "chapter_range": f"{chapter_number}-{chapter_number}"},
+            "args": {**args_common, "chapter_range": f"{chapter_number}-{chapter_number}"},
             "status": "pending",
             "permission_level": 1,
         },
@@ -200,7 +344,7 @@ def _build_rewrite_steps(plan: list, rewrite_num: int) -> list[dict]:
             "step": 0,
             "tool": "generate_chapter_content",
             "description": f"重写第{rewrite_num}轮：重新生成章节（修正审查问题）",
-            "args": {"project_id": project_id, "chapter_number": chapter_number,
+            "args": {**args_common, "chapter_number": chapter_number,
                      "instruction": "修正审查中发现的质量问题，提升爽点、一致性、节奏"},
             "status": "pending",
             "permission_level": 2,
@@ -209,15 +353,46 @@ def _build_rewrite_steps(plan: list, rewrite_num: int) -> list[dict]:
             "step": 0,
             "tool": "review_chapter_quality",
             "description": f"重写第{rewrite_num}轮：质量复查",
-            "args": {"project_id": project_id, "chapter_number": chapter_number},
+            "args": {**args_common, "chapter_number": chapter_number},
             "status": "pending",
             "permission_level": 2,
         },
     ]
 
 
+def inject_rewrite_node(state: PlanExecuteState) -> dict:
+    """把重写步骤追加进计划，并**正式持久化** rewrite_count。
+
+    为什么必须是节点：以前这段逻辑写在条件边（路由函数）里，直接改 `state["rewrite_count"]`。
+    `plan` 是列表、就地 extend 能生效；但 `rewrite_count` 是 int，路由函数的改动**不进 checkpoint**
+    ——于是每轮读到的都是 0，"最多自动重写 2 次"完全失效，低分章节会被无限重写
+    （实测计划长度 1→4→7→10，直到预算护栏才停下）。
+    节点返回的状态补丁才会被 LangGraph 写回 checkpointer。
+    """
+    plan = list(state.get("plan") or [])
+    rewrite_num = state.get("rewrite_count", 0) + 1
+    # 裁决没给出章节（例如历史 checkpoint 的审查步骤没带 args）时传 None，
+    # 让 _build_rewrite_steps 从改动正文的步骤里推断，而不是拿着 0 去写
+    target = state.get("rewrite_target") or None
+    new_steps = _build_rewrite_steps(plan, rewrite_num, chapter_number=target)
+    next_index = len(plan) + 1
+    for offset, step in enumerate(new_steps):
+        step["step"] = next_index + offset
+    plan.extend(new_steps)
+    logger.info(f"[PlanExecute] 注入 {len(new_steps)} 个重写步骤 (rewrite_count={rewrite_num})")
+    return {
+        "plan": plan,
+        "current_step": next_index - 1,   # 指向第一个重写步骤（0-based）
+        "rewrite_count": rewrite_num,
+        "rewrite_target": None,
+    }
+
+
 def _inject_rewrite(state: PlanExecuteState, plan: list, rewrite_steps: list[dict], rewrite_count: int) -> str:
-    """将重写步骤注入计划并返回 'next' 继续执行"""
+    """兼容旧调用：把重写步骤就地追加并返回 'next'。
+
+    生产路径已改用 inject_rewrite_node（只有节点返回值会被持久化），这里保留给旧测试与脚本。
+    """
     next_step = len(plan) + 1
     for i, s in enumerate(rewrite_steps):
         s["step"] = next_step + i
@@ -291,7 +466,10 @@ async def classify_intent_node(state: PlanExecuteState) -> dict:
 - request_analysis: 请求审查/分析章节
 - modify_setting: 修改大纲/设定/角色
 
-低置信度 (<0.7) 时默认归类为 discuss。"""),
+低置信度 (<0.7) 时默认归类为 discuss。
+
+注意：请求涉及具体目标（哪一章、哪个角色、哪个设定）但用户**没有指明**、且从上下文也无法
+唯一确定时，判为 discuss——让助手先反问澄清，而不是猜一个目标去执行。"""),
             ("user", user_msg),
         ])
 
@@ -308,11 +486,73 @@ async def classify_intent_node(state: PlanExecuteState) -> dict:
     return {"intent": intent, "is_fast_path": intent == INTENT_QUERY}
 
 
+#: 计划步骤里对用户最有用的参数——确认卡片必须显示它们，否则审批这层等于失明
+_STEP_ARG_HINTS = (
+    ("chapter_number", "第 {} 章"),
+    ("chapter_range", "章节 {}"),
+    ("chapter_id", "章节 {}"),
+    ("character_name", "角色 {}"),
+    ("entity_name", "实体 {}"),
+    ("setting_type", "设定 {}"),
+    ("file_id", "资料 {}"),
+    ("action", "操作 {}"),
+)
+
+
+def describe_step_args(args: dict | None) -> str:
+    """把关键参数渲染成给用户看的一句话（审批卡片/汇总用）。"""
+    args = args or {}
+    parts = []
+    for key, template in _STEP_ARG_HINTS:
+        value = args.get(key)
+        if value in (None, "", [], {}):
+            continue
+        parts.append(template.format(value))
+    return "｜".join(parts)
+
+
+async def _project_progress_hint(state: PlanExecuteState) -> str:
+    """给规划器的项目进度摘要：用户在看的章节 + 哪些章有正文、哪些是空占位章。
+
+    为什么必须给：用户说"改正文"却没指定章节时，规划器只能猜；线上工单里它猜中了
+    第 11 章——一个 0 字的空占位章（7~11 章是建项目时创建的占位、从未生成正文）。
+    """
+    lines = []
+    current = state.get("current_chapter")
+    if current:
+        # 注意措辞：以前这里写的是"没指明章节时优先按这一章理解"——那等于**授权模型替他挑**。
+        # 线上就是这么出事的：用户说"帮我修改一些正文"，模型直接按当前章节（空的第 11 章）开干。
+        lines.append(
+            f"用户当前正在查看: 第 {current} 章"
+            f"（**仅作参考**：用户没在消息里指明章节时，必须先反问确认，"
+            f"例如「你是指正在看的第 {current} 章吗？」，不要直接按它执行）"
+        )
+
+    ctx = state.get("novel_context") or {}
+    chapters = ctx.get("recent_chapters") or []
+    if chapters:
+        lines.append("最近章节: " + "、".join(
+            f"第{c.get('number')}章({c.get('word_count', 0)}字)" for c in chapters
+        ))
+        return "\n".join(lines)
+
+    project_id = state.get("project_id", "")
+    if not project_id:
+        return "\n".join(lines)
+    written, empty = await _chapter_lists(project_id)
+    if written:
+        lines.append("已有正文的章节: " + "、".join(written[-10:]))
+    if empty:
+        lines.append("空占位章（没有正文，不能作为修改目标）: " + "、".join(empty))
+    return "\n".join(lines)
+
+
 async def make_plan_node(state: PlanExecuteState) -> dict:
     """制定执行计划——LLM 驱动，感知工具注册表"""
     intent = state.get("intent", "")
     user_msg = state.get("user_message", "")
     project_id = state.get("project_id", "")
+    progress_hint = await _project_progress_hint(state)
 
     # 构建工具清单（供 LLM 参考）
     tools_desc = []
@@ -327,6 +567,28 @@ async def make_plan_node(state: PlanExecuteState) -> dict:
             tools_desc.append(f"  依赖: {', '.join(reqs)}")
 
     tools_list = "\n".join(tools_desc)
+
+    plan_parts = [
+        f"项目ID: {project_id}",
+        f"意图: {intent}",
+        f"用户消息: {user_msg}",
+    ]
+    if progress_hint:
+        plan_parts.append(f"项目进度:\n{progress_hint}")
+    # 上一轮执行情况：不注入的话，模型对"上次哪一步没做完"完全失忆，
+    # 会把同一个失败动作再规划一遍（plan 已被入口节点清空，只能靠 previous_plan）
+    previous_hint = previous_plan_hint(state)
+    if previous_hint:
+        plan_parts.append(f"上一轮执行情况:\n{previous_hint}")
+    rejection = state.get("plan_rejection_reason", "")
+    if rejection:
+        # 被拒原因必须回灌：以前不回灌，模型重试时会犯同一个错，直到超限才放弃。
+        plan_parts.append(f"上一次计划被拒原因（必须修正，不要重复同样的错误）: {rejection}")
+    references = (state.get("novel_context") or {}).get("user_references") or {}
+    if references.get("prompt_block"):
+        # 用户显式 @ 的目标是硬约束：不许再猜别的章节/角色
+        plan_parts.append(fit_text(references["prompt_block"], 2000, "用户引用"))
+    plan_parts.append("\n请生成执行计划。")
 
     try:
         from app.llm.structured_output import ExecutionPlan as EP
@@ -349,16 +611,33 @@ async def make_plan_node(state: PlanExecuteState) -> dict:
 ### 章节生成（写第N章）
 1. get_outline → 确认章纲是否存在
    - 无章纲：先生成 generate_chapter_outline，展示给用户确认后再继续
-2. query_previous_chapters + query_character → 收集上下文（合并为 1 步）
+2. 收集上下文（前文 + 角色 + 设定）→ **把 tool 留空**，description 写"收集创作上下文"。
+   留空时执行器会用 ReAct 自主调用多个查询工具；写了工具名就**只执行那一个**，
+   角色/设定查询会被漏掉
 3. generate_chapter_content → 生成正文
-4. save_chapter + extract_entities + review_chapter_quality → 后处理（合并为 1 步）
+4. save_chapter → 保存
+5. review_chapter_quality → 质量复查
+
+**一步一个工具**：每个 step 只会执行 `tool` 字段指定的那一个工具（执行器不会替你多调）。
+所以"保存 + 抽取实体 + 质量审查"不能写成一步——那样后两个永远不会执行。
+实体抽取与质量审查由代码在校验阶段自动补步，你不用写；但也**不要**把它们和别的工具塞进同一步。
 
 ### 规划规则
-1. 查询操作全部合并为 1 步，描述写"收集创作上下文"即可
+1. **一步一个工具**：写操作步骤必须写确定的工具名（写了就只执行它）；纯查询步骤把 tool 留空，
+   由执行器用 ReAct 一次调用多个查询工具（前文/角色/设定）。**不要**在一步里并列多个工具名
 2. 显示给用户的 description 要简洁，不要列工具名，不要写技术细节
 3. 硬约束：展示给用户看的总步数 ≤ 4。内部可多调工具但只展示概要步骤
-4. 参数缺失时不要编造正文。update_chapter_content 的 content 是完整新正文；尚未生成时省略该字段，由执行器查询原文和约束后生成改稿再保存。description 必须保留用户的具体修改要求。
-5. 每个 step: step(序号), tool(第一个调用的工具名), description(用户可理解的简洁描述), args(参数dict), permission_level(1或2)
+4. 改正文优先用 apply_chapter_patch：只提交 SEARCH/REPLACE 补丁（只写被改动的部分），由服务端落地，避免整章重写被输出上限截断而丢稿；edits 尚未生成时省略该参数，执行器会先读全文再补。只有用户明确要求整章重写时才用 update_chapter_content（content 为完整新正文，同样可省略该参数）。description 必须保留用户的具体修改要求。
+5. 每个 step: step(序号), tool(**唯一要执行的工具名**), description(用户可理解的简洁描述), args(参数dict), permission_level(1或2)。
+   写操作不要合并进同一步；需要保存后审查/注册实体时，代码会自动补步
+6. **目标不明确就问，不要猜**：用户说"改正文/改设定/改角色"但没指明具体目标时：
+   - 不要擅自挑一个章节——尤其**不能挑空占位章（没有正文的章，改不了）**
+   - **即使用户当前正在看某一章，也要先反问确认**（"是改你正在看的第 N 章吗？"）；
+     "当前查看的章节"只是线索，不是授权
+   - 只规划 1 步 L1 查询（get_project_status 或 query_previous_chapters），description 写成
+     "请你确认要修改哪一章"，先让用户明确目标，再生成真正的执行计划
+   - 只有用户消息里说了"全部/所有章节"时，才可以直接按范围执行
+   - 同理，角色/设定不明确时先问，不要替用户决定
 
 ### 防幻觉定律（必须遵守）
 1. **大纲即法律**：生成正文前必须确认该章已有章纲；没有就先 generate_chapter_outline，不要凭印象写。
@@ -372,7 +651,7 @@ async def make_plan_node(state: PlanExecuteState) -> dict:
 7. 不要让用户看到内部实现细节（如 query_xxx、数据库查询），用自然语言描述
 
 返回 JSON 格式的执行计划。"""),
-            ("user", f"项目ID: {project_id}\n意图: {intent}\n用户消息: {user_msg}\n\n请生成执行计划。"),
+            ("user", "\n".join(plan_parts)),
         ])
 
         logger.info(f"[PlanExecute] LLM 生成计划: {len(result.steps)} 步, needs_approval={result.needs_approval}")
@@ -447,6 +726,72 @@ def _ensure_entity_extraction(plan: list) -> tuple[list, bool]:
     return new_plan, True
 
 
+#: 改动了正文的工具（正文变更后应做质量复查）
+_BODY_WRITE_TOOLS = frozenset({
+    "save_chapter", "update_chapter_content", "apply_chapter_patch", "generate_chapter_content",
+})
+
+
+def _ensure_review_step(plan: list) -> tuple[list, bool]:
+    """**逐章**检查：每次正文改动之后都必须有该章的质量审查，缺则在末尾补一步。
+
+    两个曾经漏掉的边界（评审实测）：
+    - 一次改 2、3 两章时，只补了第 2 章的审查，第 3 章没人看；
+    - "先审查第 2 章、再改第 2 章"时，因为计划里"存在过"审查就不再补，
+      而那次审查看的是**改之前**的正文。
+    所以判据不是"有没有审查步骤"，而是"该章**最后一次改动之后**有没有审查"。
+    """
+    last_write_index: dict[int, int] = {}
+    review_indexes: dict[int, list[int]] = {}
+    for index, step in enumerate(plan):
+        tool = step.get("tool")
+        args = step.get("args") or {}
+        number = args.get("chapter_number")
+        if number is None:
+            continue
+        if tool in _BODY_WRITE_TOOLS:
+            last_write_index[number] = index
+        elif tool == "review_chapter_quality":
+            review_indexes.setdefault(number, []).append(index)
+
+    missing = [
+        number for number, write_at in last_write_index.items()
+        if not any(index > write_at for index in review_indexes.get(number, []))
+    ]
+    if not missing:
+        return plan, False
+
+    new_plan = list(plan)
+    for number in sorted(missing):
+        new_plan.append({
+            "step": len(new_plan) + 1,
+            "tool": "review_chapter_quality",
+            # project_id 由执行器按当前图状态注入
+            "args": {"chapter_number": number},
+            "description": f"复查第 {number} 章改动后的质量",
+            "permission_level": 2,
+        })
+    logger.info(f"[ValidatePlan] 自动补 review_chapter_quality（第 {sorted(missing)} 章）")
+    return new_plan, True
+
+
+async def _chapter_body_is_empty(project_id: str, chapter_number: int) -> bool:
+    """目标章是否是空占位章（没有正文）。查询失败时按"非空"处理，避免误拒计划。"""
+    if not project_id:
+        return False
+    try:
+        from app.tools.query_tools import _svc
+
+        chapter_gen = _svc().get("chapter_generator")
+        if not chapter_gen:
+            return False
+        chapter = await chapter_gen.get_chapter_by_number(project_id, chapter_number)
+    except Exception as e:
+        logger.warning(f"[ValidatePlan] 空章检查失败（跳过）: {e}")
+        return False
+    return bool(chapter) and not str(chapter.get("content") or "").strip()
+
+
 async def validate_plan_node(state: PlanExecuteState) -> dict:
     """校验计划合理性（5 项检查，对齐 validate_plan 设计）
 
@@ -461,6 +806,7 @@ async def validate_plan_node(state: PlanExecuteState) -> dict:
 
     plan = state.get("plan", [])
     retry_count = state.get("plan_retry_count", 0)
+    project_id = state.get("project_id", "")
     MAX_PLAN_RETRIES = 2
 
     if not plan:
@@ -480,9 +826,12 @@ async def validate_plan_node(state: PlanExecuteState) -> dict:
         tool_name = step.get("tool", "")
         tool_info = TOOL_REGISTRY.get(tool_name)
 
-        # 检查 1：工具是否存在
-        if not tool_info:
+        # 检查 1：工具是否存在。**空 tool 是合法的**：表示"由执行器自主决定"，
+        # 执行器会用 ReAct 调用多个查询工具（收集上下文就靠它，一步一个工具的限制不适用）
+        if tool_name and not tool_info:
             issues.append(f"Step {i+1}: 工具 '{tool_name}' 不存在")
+            continue
+        if not tool_info:
             continue
 
         # 检查 2：权限是否匹配
@@ -513,8 +862,21 @@ async def validate_plan_node(state: PlanExecuteState) -> dict:
             if not any(s.get("tool") in ("query_previous_chapters", "query_character") for s in plan[:i]):
                 logger.info(f"[ValidatePlan] 建议: generate_chapter_content 前先查询前文/角色")
 
+        # 检查 6：正文修改不能指向**空占位章**（0 字）。用户没指定章节时规划器容易猜到空章，
+        # 那种章没有正文可改——线上工单就是它把目标定成了空的第 11 章。
+        if tool_name in ("update_chapter_content", "apply_chapter_patch"):
+            number = (step.get("args") or {}).get("chapter_number")
+            if number and await _chapter_body_is_empty(project_id, number):
+                issues.append(
+                    f"Step {i+1}: 第 {number} 章还没有正文（0 字），不能作为正文修改目标；"
+                    f"请改为已有正文的章节，或先向用户确认要改哪一章"
+                )
+
     if issues:
-        critical = [i for i in issues if "不存在" in i or "权限" in i or "依赖" in i or "破坏性" in i]
+        critical = [
+            i for i in issues
+            if any(k in i for k in ("不存在", "权限", "依赖", "破坏性", "没有正文"))
+        ]
         if critical:
             logger.warning(f"[ValidatePlan] 计划被拒 (重试{retry_count+1}次): {critical}")
             # 历史 bug：这里曾返回 "messages": [...]。messages 现在没有 operator.add 归约器，
@@ -528,10 +890,109 @@ async def validate_plan_node(state: PlanExecuteState) -> dict:
             }
         logger.info(f"[ValidatePlan] 计划有建议: {issues}")
 
-    auto_plan, appended = _ensure_entity_extraction(plan)
-    if appended:
+    # 检查 7：写章节但用户**没在消息里指明**改哪一章 → 换成一步反问。
+    # 这条放在最后：前面的硬错误（工具不存在/权限/空章）优先，避免把真正的问题掩盖成"先问章节"。
+    if not _chapter_target_is_explicit(state):
+        if any(s.get("tool") in _CHAPTER_WRITE_TOOLS for s in plan):
+            clarification = await _build_clarification_plan(state, plan)
+            logger.warning(
+                "[ValidatePlan] 用户未指明章节，改为先反问："
+                + clarification[0]["description"][:120]
+            )
+            return {
+                "plan": clarification,
+                "current_step": 0,
+                "plan_valid": True,
+                "plan_retry_count": 0,
+                "clarification_needed": True,
+            }
+
+    # 写正文后需要的两个后置步骤都由代码补：实体注册（定律③）与质量审查（闸门/对比的依据）
+    auto_plan, appended_extract = _ensure_entity_extraction(plan)
+    auto_plan, appended_review = _ensure_review_step(auto_plan)
+    if appended_extract or appended_review:
         return {"plan": auto_plan, "plan_valid": True, "plan_retry_count": 0}
     return {"plan_valid": True, "plan_retry_count": 0}
+
+
+async def _chapter_lists(project_id: str) -> tuple[list[str], list[str]]:
+    """(已有正文的章节描述, 空占位章描述)。查不到就返回空，不阻塞规划。"""
+    if not project_id:
+        return [], []
+    try:
+        from app.tools.query_tools import _svc
+
+        chapter_gen = _svc().get("chapter_generator")
+        if not chapter_gen:
+            return [], []
+        rows = await chapter_gen.list_chapters(project_id)
+    except Exception as e:
+        logger.warning(f"[ValidatePlan] 读取章节列表失败（跳过）: {e}")
+        return [], []
+    written = [f"第{r['chapter_number']}章({r.get('word_count', 0)}字)" for r in rows if r.get("word_count")]
+    empty = [f"第{r['chapter_number']}章" for r in rows if not r.get("word_count")]
+    return written, empty
+
+
+#: 会改动某一章正文的工具（用户没说改哪一章时必须先反问）
+_CHAPTER_WRITE_TOOLS = frozenset({
+    "apply_chapter_patch", "update_chapter_content", "save_chapter",
+    "generate_chapter_content", "delete_chapter", "rollback_chapter",
+})
+
+
+def _chapter_target_is_explicit(state: PlanExecuteState) -> bool:
+    """用户是否已经明确要改哪一章。
+
+    判定顺序：
+    1. 消息里写了章节（"第3章"/"@3章"/"第三章"）；
+    2. 消息说的是"全部/所有章节"（范围已明确）；
+    3. 上一轮已经在改某一章（用户接着说"继续"时不重复追问）。
+    """
+    message = state.get("user_message", "") or ""
+    if names_a_chapter(message) or says_all_chapters(message):
+        return True
+    for step in (state.get("previous_plan") or []):
+        if step.get("tool") in _CHAPTER_WRITE_TOOLS and (step.get("args") or {}).get("chapter_number"):
+            return True
+    return False
+
+
+async def _build_clarification_plan(state: PlanExecuteState, plan: list) -> list[dict]:
+    """把"没指名就写章节"的计划换成一步反问。
+
+    为什么由代码兜底而不是只靠提示词：提示词里的规则模型可以不听（线上就发生了：
+    用户说"帮我修改一些正文"，模型直接去动空的第 7-11 章）。这里在计划校验阶段
+    确定性地把目标问题挡住，把"改哪一章"交回用户。
+    """
+    project_id = state.get("project_id", "")
+    written, empty = await _chapter_lists(project_id)
+    current = state.get("current_chapter")
+    targets = [
+        (s.get("args") or {}).get("chapter_number")
+        for s in plan if s.get("tool") in _CHAPTER_WRITE_TOOLS
+    ]
+    targets = [t for t in targets if t]
+    guessed = "、".join(f"第{t}章" for t in dict.fromkeys(targets))
+
+    parts = ["请你确认要修改哪一章"]
+    if current:
+        parts.append(f"你当前查看的是第 {current} 章，是要改这一章吗？")
+    if guessed:
+        parts.append(f"（我原本要动的是 {guessed}，未经你确认不会执行）")
+    if written:
+        parts.append("已有正文的章节: " + "、".join(written[-10:]))
+    if empty:
+        parts.append("空占位章（没有正文，改不了）: " + "、".join(empty))
+
+    return [{
+        "step": 1,
+        "tool": "get_project_status",
+        "args": {"project_id": project_id},
+        "description": "｜".join(parts),
+        "permission_level": 1,
+        "status": "pending",
+    }]
 
 
 def _plan_requires_approval(plan: list) -> tuple[bool, list[str]]:
@@ -576,6 +1037,12 @@ async def request_approval_node(state: PlanExecuteState) -> dict:
     for s in plan:
         desc = s.get("description", "")
         tool = s.get("tool", "")
+        # 确认卡片必须显示**关键参数**：以前只显示描述，用户看到的是"对相关章节做局部改写"，
+        # 根本看不出目标是第 11 章（空章），审批这层等于失明。
+        hint = describe_step_args(s.get("args"))
+        if hint:
+            s["arg_hint"] = hint
+            desc = f"{desc}（目标：{hint}）" if desc else f"目标：{hint}"
         if tool in guarded_tools or f"{tool}(L" in " ".join(guarded_tools):
             plan_summary.append(f"  [{tool}] {desc} (需确认)")
 
@@ -598,12 +1065,34 @@ async def request_approval_node(state: PlanExecuteState) -> dict:
     }
 
 
+def _step_result_patch(state: PlanExecuteState, plan: list, current_step: int, tool_calls: int = 0) -> dict:
+    """步骤执行后的状态补丁：推进指针 + 累计本轮工具调用并检查预算护栏。"""
+    total = state.get("tool_calls_total", 0) + max(0, int(tool_calls or 0))
+    patch: dict[str, Any] = {
+        "plan": plan, "current_step": current_step, "tool_calls_total": total,
+    }
+    reason = _budget_exceeded_reason(state, total)
+    if reason:
+        patch["budget_exceeded"] = reason
+        logger.warning(f"[PlanExecute] 预算护栏触发：{reason}，停止后续步骤")
+    return patch
+
+
 async def execute_step_node(state: PlanExecuteState) -> dict:
     """执行当前步骤——调用 ReActExecutor 真正执行工具"""
     from app.core.react_executor import get_react_executor
+    from app.core.turn_control import is_stop_requested
 
     plan = state.get("plan", [])
     current = state.get("current_step", 0)
+
+    # 每个步骤开始前先看进程内的停止信号：`POST /stop` 写的是 aupdate_state + 进程内标记，
+    # 而正在跑的 ainvoke/astream **不会**自动刷新 state（实测写入 stop_requested=True 后，
+    # 下一个节点读到的仍是 False 并继续执行）。所以这里以进程内信号为准，并把它**通过返回值**
+    # 记进状态，路由与汇总才能据此收尾。
+    if is_stop_requested(state.get("session_id", "")):
+        logger.info("[PlanExecute] 检测到停止信号（节点入口），本步骤不再执行")
+        return {"plan": plan, "stop_requested": True}
 
     # ── 无计划时的快速通道：直接 ReAct 查询 ──
     if not plan or current >= len(plan):
@@ -626,7 +1115,7 @@ async def execute_step_node(state: PlanExecuteState) -> dict:
                 "tool_calls": result.get("tool_calls", []),
                 "permission_level": 1,
             }]
-            return {"plan": plan, "current_step": 1}
+            return _step_result_patch(state, plan, 1, len(plan[0].get("tool_calls", [])))
         logger.warning(f"[PlanExecute] 无执行步骤 (current={current}, plan_len={len(plan)})")
         return {}
 
@@ -636,19 +1125,25 @@ async def execute_step_node(state: PlanExecuteState) -> dict:
     # ── 重放保护 ──
     # LangGraph 从最后一个 checkpoint 重放时会重新进入本节点；如果该步骤上次已经执行成功
     # （写操作尤其危险），这里必须跳过，否则会出现"同一步写两遍"。
-    if step.get("status") == "completed":
+    if step.get("status") == "completed" or step.get("outcome_status") == "unverified":
         logger.info(f"[PlanExecute] Step {current + 1} 已执行过，跳过重放（防重复写入）")
         from app.core.agent_metrics import record_step_skipped_replay
 
         record_step_skipped_replay(tool=step.get("tool", ""))
-        return {"current_step": current + 1, "plan": plan}
+        return _step_result_patch(state, plan, current + 1)
 
     executor = get_react_executor()
     if not executor:
-        logger.warning("[PlanExecute] ReActExecutor 未初始化，标记步骤为完成")
-        step["status"] = "completed"
-        step["result"] = f"[无执行器] {step.get('description', '')}"
-        return {"current_step": current + 1, "plan": plan}
+        # 以前这里把步骤标记成 completed：什么都没执行却汇报成功（"静默失败"的典型形态，
+        # agent_metrics 的 silent_failures 就是这么攒出来的）。执行器缺失是环境故障，
+        # 必须按失败传播，让路由和汇报如实说明这一步没做。
+        logger.error("[PlanExecute] ReActExecutor 未初始化，步骤标记为失败（不伪造成功）")
+        step["status"] = "error"
+        step["result"] = (
+            f"执行器未初始化，本步骤未执行：{step.get('description', '')}。"
+            f"请检查应用启动时是否调用了 set_react_executor()。"
+        )
+        return _step_result_patch(state, plan, current + 1)
 
     # 构建计划上下文（已完成步骤的摘要）
     completed_context = ""
@@ -669,18 +1164,27 @@ async def execute_step_node(state: PlanExecuteState) -> dict:
 
         step["status"] = result.get("status", "error")
         step["result"] = result.get("result", "")
+        if result.get("outcome_status"):
+            step["outcome_status"] = result["outcome_status"]
+            step["write_may_have_occurred"] = result.get("write_may_have_occurred", False)
         if result.get("tool_calls"):
             step["tool_calls"] = result["tool_calls"]
             logger.info(f"[PlanExecute] 工具调用: {result['tool_calls']}")
+        if result.get("tool_trace"):
+            # 入参 + 结果的轨迹：随 plan 进 checkpoint，刷新页面后也能展开查看
+            step["tool_trace"] = result["tool_trace"]
+            # 结构化回执（审查分数等）从轨迹回填到步骤上：审查闸门要读它，
+            # 否则只能退回正则抠展示文字（OOC 这类需要数值的判断会彻底失效）
+            for entry in reversed(result["tool_trace"]):
+                if entry.get("data"):
+                    step["receipt_data"] = entry["data"]
+                    break
     except Exception as e:
         logger.error(f"[PlanExecute] Step {current + 1} 执行异常: {e}")
         step["status"] = "error"
         step["result"] = f"执行异常: {e}"
 
-    return {
-        "current_step": current + 1,
-        "plan": plan,
-    }
+    return _step_result_patch(state, plan, current + 1, len(step.get("tool_calls", [])))
 
 
 async def aggregate_response_node(state: PlanExecuteState) -> dict:
@@ -697,6 +1201,12 @@ async def aggregate_response_node(state: PlanExecuteState) -> dict:
             f"\n⚠️ 本次**计划生成失败**，已降级为默认查询步骤"
             f"（{state.get('plan_rejection_reason') or '未提供原因'}）。"
             f"请在汇报里明确说明这一点，并建议用户澄清需求或重试。\n"
+        )
+    if state.get("budget_exceeded"):
+        # 预算超限必须让用户看见：还有步骤没执行，不能被汇报成"全部完成"
+        results_text += (
+            f"\n⚠️ 本轮超出预算护栏，已暂停后续步骤：{state['budget_exceeded']}。"
+            f"请在汇报里明确说明因预算暂停、哪些步骤还没执行，不要当成全部完成。\n"
         )
     for s in plan:
         status_icon = {"completed": "✅", "error": "❌", "pending": "⏳"}.get(s.get("status", ""), "")
@@ -717,6 +1227,69 @@ async def aggregate_response_node(state: PlanExecuteState) -> dict:
         summary = f"执行完成：{len(completed)}/{len(plan)} 步骤成功。"
 
     logger.info(f"[PlanExecute] 汇总: {len(completed)}/{len(plan)} 成功")
+
+    unverified = [s for s in plan if s.get("outcome_status") == "unverified"]
+    if unverified:
+        # 核验不通过时不让模型建议盲目重试写入，也不把未知状态说成确定写入失败。
+        summary = "部分操作已尝试写入，但核验未通过；已暂停计划。请先查询确认当前数据，不要直接重复执行。\n" + "\n".join(str(s.get("result", "")) for s in unverified)
+
+    # 硬提示**确定性覆盖**，不靠模型转述：预算超限/计划降级这类"事实"，模型完全可能
+    # 只挑好听的写（实测：提示词里写了"因预算暂停"，模型仍汇报"全部完成"）。
+    hard_notices = []
+    if state.get("plan_degraded"):
+        hard_notices.append(
+            f"⚠️ 本次**计划生成失败**，已降级为默认查询步骤"
+            f"（{state.get('plan_rejection_reason') or '未提供原因'}）。"
+        )
+    if state.get("budget_exceeded"):
+        hard_notices.append(
+            f"⚠️ 本轮**超出预算护栏**，已暂停后续步骤：{state['budget_exceeded']}。"
+            f"没执行的步骤没有被算作完成。"
+        )
+    # 审查闸门（conflict_resolver）：低于重写线 / 严重 OOC 都必须让用户看见，
+    # 否则"执行完成"会被理解成"质量过关"
+    gate = _review_gate(plan)
+    if gate and gate["action"] == "stop":
+        reason = "；".join(gate.get("reasons") or []) or "角色行为严重 OOC"
+        hard_notices.append(
+            f"⚠️ 质量审查判定**严重问题，已停止自动重写**：{reason}。"
+            f"这个问题涉及人物设定，需要你确认后再改，我没有自动重写。"
+        )
+    elif gate and gate["action"] == "rewrite":
+        if not state.get("rewrite_authorized"):
+            # 措辞必须精确：这里只知道"没有追加自动重写"，**不知道**本轮有没有改正文
+            # （用户授权的补丁/整章更新本来就改了正文，随后审查 50 分也会走到这里）。
+            # 说成"本轮没有改动正文"会与工具回执直接矛盾。
+            hard_notices.append(
+                f"📋 质量审查 **{gate['score']:.0f} 分**（低于 {REWRITE_THRESHOLD} 分），"
+                f"**建议修改**；本轮**未追加自动重写**（自动重写当前未启用）。"
+                f"是否已改动正文请以工具回执为准；采纳建议可在正文编辑器里手动修改。"
+            )
+        else:
+            hard_notices.append(
+                f"⚠️ 质量审查 **{gate['score']:.0f} 分**，低于自动重写线（{REWRITE_THRESHOLD} 分）"
+                f"且已达自动重写上限，正文仍不达标，请确认是否手动调整。"
+            )
+    if state.get("clarification_needed"):
+        # 目标不明确时的反问不能说成"做完了"：这一轮什么都没改
+        hard_notices.append(
+            "🙋 这一轮**没有修改任何内容**：你没指明要改哪里，我没有替你挑章节，"
+            "请先确认目标（章节/设定/角色），我再动手。"
+        )
+    if hard_notices and not unverified:
+        summary = "\n".join(hard_notices) + "\n\n" + summary
+
+    from app.core.user_references import missing_notice
+
+    ref_notice = missing_notice(state.get("novel_context"))
+    if ref_notice:
+        summary = ref_notice + "\n\n" + summary
+
+    if state.get("stop_requested"):
+        # 用户叫停：确定性覆盖文案（说清停在哪里），不靠模型转述
+        from app.core.turn_control import build_stop_notice
+
+        summary = build_stop_notice(plan) + "\n\n" + summary
 
     # 关键自查指标：宣称"完成"但确实有失败步骤 = 静默失败。
     # 这类问题不会抛异常、也不会进错误日志，只能靠计数发现（并在日志里显著标出）。
@@ -755,6 +1328,17 @@ async def chat_reply_node(state: PlanExecuteState) -> dict:
 
     # 构建项目上下文（不暴露内部 ID 给用户）
     ctx_parts = []
+    # 但模型必须知道真实 project_id：本节点跑的是带查询工具的 ReAct，若提示里只有书名，
+    # 模型会把书名当 project_id 传进工具，回执就成了"项目 <书名> 暂无章节"，
+    # 模型再把这句回执原样当回答交给用户（线上真实工单）。
+    if project_id:
+        ctx_parts.append(
+            f"内部项目ID（调用工具时作为 project_id 参数填入，不要展示给用户）: {project_id}"
+        )
+    # 用户显式 @ 引用的内容（含章节正文片段/实体详情），以及"没找到"的提示
+    references = (novel_ctx or {}).get("user_references") or {}
+    if references.get("prompt_block"):
+        ctx_parts.append(fit_text(references["prompt_block"], 2000, "用户引用"))
     if novel_ctx.get("project_constraints"):
         ctx_parts.append(novel_ctx["project_constraints"])
     # 长期记忆以带来源标记的独立块注入（区别于"用户刚说的话"），并限定条数与长度
@@ -804,7 +1388,9 @@ async def chat_reply_node(state: PlanExecuteState) -> dict:
         "**不要向用户索要你自己能查到的内容**：需要角色卡、大纲、设定或前文时，直接调用查询工具；\n"
         "确实查不到，再说明你查过什么、还缺什么。工具回执里已经写明了改动内容，据实汇报即可，\n"
         "不要回复「我看不到你填的内容，请再发我一份」。\n"
-        "保持专业但自然的对话风格，回答要简洁有建设性。\n\n"
+        "保持专业但自然的对话风格，回答要简洁有建设性。\n"
+        "寒暄、致谢、与创作无关的闲聊直接自然回应即可，不要为此调用查询工具，也不要汇报项目状态。\n"
+        "上面的背景资料仅供你理解上下文，不要复述给作者。\n\n"
         f"当前项目信息:\n" + "\n".join(ctx_parts)
     )
     all_history = state.get("messages", [])
@@ -822,19 +1408,33 @@ async def chat_reply_node(state: PlanExecuteState) -> dict:
 
         executor = get_react_executor()
         if executor:
-            # 使用 ReAct Agent + Level 1 工具进行有查询能力的讨论
-            agent = executor._build_agent(permission_level=1)
+            # 使用 ReAct Agent + Level 1 工具进行有查询能力的讨论。
+            # 带上 project_id：讨论里的工具调用同样受范围校验，避免模型用猜的 ID
+            # 查到**其他真实项目**的数据混进本轮对话（不只是返回空结果的问题）。
+            agent = executor._build_agent(permission_level=1, project_id=project_id or None)
             result = await agent.ainvoke({
                 "messages": discussion_messages
             })
             messages = result.get("messages", [])
             reply = ""
             for msg in reversed(messages):
-                if hasattr(msg, "content") and msg.content and not hasattr(msg, "tool_calls"):
+                if getattr(msg, "type", None) == "ai" and msg.content and not getattr(msg, "tool_calls", None):
                     reply = msg.content
                     break
-            if not reply and messages:
-                reply = str(messages[-1].content) if hasattr(messages[-1], "content") else str(messages[-1])
+            if not reply:
+                # 模型只调了工具、没给出文字结论时，以前会取 messages[-1]（往往是工具回执）
+                # 原样当回答发给用户——线上工单：用户收到一句"第 11 章「第 11 章」状态: writing | 字数: 0"。
+                observations = [
+                    str(getattr(m, "content", "")) for m in messages
+                    if getattr(m, "type", None) == "tool" and getattr(m, "content", "")
+                ]
+                if observations:
+                    from app.tools.results import human_excerpt
+
+                    reply = (
+                        "我没能给出结论：本轮只查询了数据、没有形成回答。"
+                        "最后一次查询结果供你参考：\n" + human_excerpt(observations[-1])
+                    )
         else:
             llm = _get_llm()
             response = await llm.lc_model.ainvoke(discussion_messages)
@@ -844,6 +1444,13 @@ async def chat_reply_node(state: PlanExecuteState) -> dict:
     except Exception as e:
         logger.warning(f"[PlanExecute] 讨论回复失败: {e}")
         reply = f"抱歉，处理消息时出错：{e}"
+
+    # 引用没找到必须确定性地说出来（不能只写在提示词里等模型转述）
+    from app.core.user_references import missing_notice
+
+    ref_notice = missing_notice(state.get("novel_context"))
+    if ref_notice:
+        reply = ref_notice + "\n\n" + reply
 
     return {"final_response": reply}
 
@@ -867,12 +1474,43 @@ async def get_checkpointer():
 
 def reset_turn_node(state: PlanExecuteState) -> dict:
     """新消息清空上一轮执行状态；中断恢复不会经过入口节点。"""
+    # 清空前把上一轮计划留档（含每步状态）：否则"上次做到哪一步/哪步失败"
+    # 在下一轮彻底消失，规划器会重复同一个失败动作。上一轮的 final_response
+    # 等展示字段不必留，只需要步骤状态。
+    previous_plan = state.get("plan") or []
     return {
+        "previous_plan": previous_plan,
         "plan": [], "current_step": 0, "plan_valid": False, "plan_retry_count": 0,
         "needs_user_approval": False, "user_approved": None, "user_rejection_reason": "",
         "plan_rejection_reason": "", "plan_degraded": False,
+        "clarification_needed": False,
+        # 每轮默认未授权自动重写（历史 checkpoint 缺字段时同样视为未授权）
+        "rewrite_authorized": False,
         "rewrite_count": 0, "final_response": "", "structured_data": {},
+        "tool_calls_total": 0, "turn_started_at": time.time(), "budget_exceeded": "",
+        "stop_requested": False,
     }
+
+
+def _budget_exceeded_reason(state: PlanExecuteState, tool_calls_total: int) -> str:
+    """本轮是否超出预算护栏（工具调用次数 / 墙钟）。
+
+    为什么要全局护栏：计划重试和自动重写各自有限次，但"多步计划 × 每步 ReAct 多轮工具"
+    的组合仍能跑很久、烧很多 token。超限时停下，且必须**如实告知**（不能假装跑完了）。
+    """
+    from app.core.read_budget import turn_max_seconds, turn_max_tool_calls
+
+    max_calls = turn_max_tool_calls()
+    if tool_calls_total > max_calls:
+        return f"本轮工具调用已达 {tool_calls_total} 次（上限 {max_calls} 次）"
+
+    started = state.get("turn_started_at") or 0
+    if started:
+        elapsed = time.time() - started
+        max_seconds = turn_max_seconds()
+        if elapsed > max_seconds:
+            return f"本轮已耗时 {int(elapsed)} 秒（上限 {max_seconds} 秒）"
+    return ""
 
 
 def build_conversation_graph(checkpointer=None):
@@ -886,6 +1524,9 @@ def build_conversation_graph(checkpointer=None):
     graph.add_node("validate_plan", validate_plan_node)
     graph.add_node("request_approval", request_approval_node)
     graph.add_node("execute_step", execute_step_node)
+    # 重写注入必须是**节点**：只有节点返回值会被写回 checkpoint，
+    # 写在路由函数里的 rewrite_count 永远存不下来（"最多重写 2 次"因此失效）
+    graph.add_node("inject_rewrite", inject_rewrite_node)
     graph.add_node("aggregate_response", aggregate_response_node)
     graph.add_node("chat_reply", chat_reply_node)
 
@@ -932,10 +1573,15 @@ def build_conversation_graph(checkpointer=None):
         route_next_step,
         {
             "next": "execute_step",
+            "rewrite": "inject_rewrite",
             "done": "aggregate_response",
+            "budget": "aggregate_response",
+            "stopped": "aggregate_response",
             "error": "chat_reply",
         }
     )
+    # 注入完重写步骤后回到执行循环
+    graph.add_edge("inject_rewrite", "execute_step")
 
     graph.add_edge("aggregate_response", END)
     graph.add_edge("chat_reply", END)

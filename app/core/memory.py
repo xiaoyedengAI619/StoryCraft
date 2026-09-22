@@ -452,12 +452,16 @@ class MemoryManager:
     # ── 会话生命周期 ──
 
     async def build_context(
-        self, project_id: str, chapter_number: int, budget_tokens: int = 205000
+        self, project_id: str, chapter_number: int, budget_tokens: int | None = None
     ) -> str:
-        """按预算组装上下文（40% 区域 ≈ 205K tokens），自动管理窗口
+        """按预算组装上下文（默认取模型窗口的 20%，见 app/core/read_budget.py）
 
         组装内容：大纲 + 设定 + 角色卡 + 前 N 章摘要
         """
+        if budget_tokens is None:
+            from app.core.read_budget import context_window
+
+            budget_tokens = context_window() // 5
         parts = []
 
         # 大纲

@@ -33,6 +33,7 @@ if sentry_dsn:
     logger.info("Sentry 后端监控已启用")
 
 from app.db.database import DatabaseManager
+from app.core.read_budget import agent_max_output_tokens
 from app.services.project_manager import ProjectManager
 from app.services.entity_manager import EntityManager
 from app.services.state_manager import StateManager
@@ -223,9 +224,16 @@ async def lifespan(app: FastAPI):
         base_url=app.state.llm_client.base_url,
         # 显式传递，否则 LLMAdapter 会用自身默认值覆盖 .env 里配置的模型
         model=app.state.llm_client.model,
+        # 必须显式给输出上限：不传时服务端默认值很小（约 4K token），而 agent 的
+        # 整章改写是把正文放在工具参数里一次性生成的，实测会把 5562 字的章节
+        # 截断在 3658 字、结尾断在半句话中间（丢稿的真实成因）。
+        max_tokens=agent_max_output_tokens(),
     )
     set_plan_llm(app.state.llm_adapter)
-    logger.info(f"[Phase B] LLMAdapter 已注入 (model={app.state.llm_client.model})")
+    logger.info(
+        f"[Phase B] LLMAdapter 已注入 (model={app.state.llm_client.model}, "
+        f"max_tokens={agent_max_output_tokens()})"
+    )
 
     # 2. 工具层服务注入
     set_services({

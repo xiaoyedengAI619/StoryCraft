@@ -30,7 +30,8 @@ class AIConfig(BaseSettings):
     # 生成参数
     DEFAULT_MAX_TOKENS: int = 2000
     DEFAULT_TEMPERATURE: float = 0.7
-    MAX_RETRIES: int = 3
+    # 注意：模型上限/预算类配置统一放在 app/core/read_budget.py
+    # （窗口、输出上限、读取预算、装配预算），这里不再放无人读取的重试次数。
 
     # RAG 配置
     RAG_TOP_K: int = 3

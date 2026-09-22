@@ -171,7 +171,7 @@ def preflight(project_root):
         print("\n修复后再重新运行本脚本。")
         return False
 
-    print("✓ 启动前检查通过（.env / 模型缓存 / 前端依赖 / 大模型接口）")
+    print("[OK] 启动前检查通过（.env / 模型缓存 / 前端依赖 / 大模型接口）")
     for note in notes:
         print(f"  · {note}")
     return True
@@ -183,7 +183,7 @@ def start_backend():
     project_root = Path(__file__).parent.parent
 
     if is_port_in_use(8000):
-        print("⚠️ 端口 8000 已被占用，后端可能已在运行。")
+        print("[WARN] 端口 8000 已被占用，后端可能已在运行。")
         print("   为确保加载最新代码，请先运行 stop_all.py 再重新启动。")
         return False
 
@@ -208,11 +208,11 @@ def start_backend():
                 stderr=subprocess.DEVNULL
             )
 
-        print("✓ 后端服务正在启动（端口 8000）")
+        print("[OK] 后端服务正在启动（端口 8000）")
         return True
 
     except Exception as e:
-        print(f"✗ 后端服务启动失败: {e}")
+        print(f"[ERROR] 后端服务启动失败: {e}")
         return False
 
 def start_frontend():
@@ -238,11 +238,11 @@ def start_frontend():
                 stderr=subprocess.DEVNULL
             )
 
-        print("✓ 前端服务正在启动（端口 5173）")
+        print("[OK] 前端服务正在启动（端口 5173）")
         return True
 
     except Exception as e:
-        print(f"✗ 前端服务启动失败: {e}")
+        print(f"[ERROR] 前端服务启动失败: {e}")
         return False
 
 def wait_for_service(port, timeout=30):
@@ -268,16 +268,16 @@ def main():
     if start_backend():
         print_step(2, 3, "等待后端服务启动...")
         if wait_for_service(8000, timeout=30):
-            print("✓ 后端服务启动完成")
+            print("[OK] 后端服务启动完成")
         else:
-            print("⚠ 后端服务启动超时，但可能仍在加载中")
+            print("[WARN] 后端服务启动超时，但可能仍在加载中")
 
     # 启动前端
     start_frontend()
     time.sleep(5)
 
     # 完成
-    print_header("✓ StoryCraft 启动完成！")
+    print_header("[OK] StoryCraft 启动完成！")
 
     print("\n服务地址：")
     print("  前端界面: http://localhost:5173")
@@ -295,7 +295,7 @@ def main():
     try:
         webbrowser.open("http://localhost:5173")
     except:
-        print("⚠ 无法自动打开浏览器，请手动访问 http://localhost:5173")
+        print("[WARN] 无法自动打开浏览器，请手动访问 http://localhost:5173")
 
     print("\n按 Enter 键退出（服务将继续运行）...")
     input()
@@ -308,5 +308,5 @@ if __name__ == "__main__":
         print("\n\n用户中断，退出...")
         sys.exit(0)
     except Exception as e:
-        print(f"\n✗ 启动失败: {e}")
+        print(f"\n[ERROR] 启动失败: {e}")
         sys.exit(1)

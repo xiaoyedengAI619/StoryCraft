@@ -9,7 +9,29 @@ from typing import Any
 from langchain_core.tools import tool
 from loguru import logger
 
+from app.core.read_budget import chapter_read_budget_chars, pack_full_chapters
 from .registry import register_tool
+from .results import tool_receipt
+
+# ── 摘要级别 ──
+# full = 全文（默认，不截断）；brief/detailed 是"省 token 的摘要模式"，
+# 只在明确不需要原文时使用。以前只有一个硬编码的 [:300]/[:1500]，
+# 导致长章节的后半段永远读不到，改写时把后半段整段丢掉。
+_SUMMARY_LIMITS = {"brief": 300, "detailed": 1500}
+
+
+def _clip(content: str, summary_level: str, detailed_limit: int = 1500) -> str:
+    """按摘要级别裁剪正文；full 返回全文，绝不静默截断。"""
+    if summary_level == "full":
+        return content
+    limit = _SUMMARY_LIMITS["brief"] if summary_level == "brief" else detailed_limit
+    if len(content) <= limit:
+        return content
+    omitted = len(content) - limit
+    return (
+        f"{content[:limit]}\n"
+        f"…（{summary_level} 摘要模式，已省略后 {omitted} 字；需要原文请用 summary_level=\"full\"）"
+    )
 
 # ── 服务定位器 ──
 # 在应用启动时由 main.py 注入
@@ -105,7 +127,7 @@ async def query_world_setting(
     results = []
     if rag:
         try:
-            ctx = await rag.retrieve_knowledge(project_id, query, top_k=3)
+            ctx = await rag.retrieve_knowledge(query, project_id, top_k=3)
             if ctx:
                 results.append(ctx.to_text())
         except Exception as e:
@@ -132,19 +154,20 @@ async def query_world_setting(
 async def query_previous_chapters(
     project_id: str,
     chapter_range: str = "latest",
-    summary_level: str = "detailed",
+    summary_level: str = "full",
 ) -> str:
-    """查询指定范围章节的剧情摘要。
+    """查询指定范围章节的正文/摘要。
 
     使用场景：
     - 生成新章节前，了解前文剧情
-    - 用户讨论某段剧情时
+    - **改写某章正文前，必须先读该章全文**（只读到前半段就会把后半段改丢）
     - 需要确认伏笔是否已埋设时
 
     参数:
         project_id: 项目ID
-        chapter_range: 章节范围，如 "1-5"、"3"、"latest"
-        summary_level: 摘要级别 brief/detailed/full
+        chapter_range: 章节范围，如 "1-5"、"3"、"latest"（一次读十章也放得下）
+        summary_level: full 返回全文（默认，按预算**整章**装箱，章内绝不截断）；
+            brief/detailed 只用于快速浏览，会明确标注省略了多少字
     """
     services = _svc()
     chapter_gen = services.get("chapter_generator")
@@ -167,14 +190,18 @@ async def query_previous_chapters(
             latest = chapters[-1]
             detail = await chapter_gen.get_chapter_by_number(project_id, latest["chapter_number"])
             content = detail.get("content", "") if detail else ""
-            if summary_level == "brief":
-                content = content[:500]
-            elif summary_level == "detailed":
-                content = content[:2000]
-            return f"第 {latest['chapter_number']} 章「{latest.get('title', '')}」({latest.get('word_count', 0)}字):\n{content}"
+            body = _clip(content, summary_level, 2000)
+            return (
+                f"第 {latest['chapter_number']} 章「{latest.get('title', '')}」"
+                f"({latest.get('word_count', 0)}字，{summary_level} 模式):\n{body}"
+            )
 
         if "-" in chapter_range:
             parts = chapter_range.split("-")
+            # 形如 "9-1-2" 的畸形范围以前只取前两段，然后回"范围内无章节"，
+            # 模型会误以为"这个范围真的没有章节"；这里按参数错误处理。
+            if len(parts) != 2:
+                raise ValueError(chapter_range)
             start, end = int(parts[0]), int(parts[1])
         else:
             start = end = int(chapter_range)
@@ -185,22 +212,39 @@ async def query_previous_chapters(
             return f"范围内无章节（项目: {project_id}，范围: {chapter_range}）"
 
         lines = []
+        full_items = []
         for ch in matched:
             detail = await chapter_gen.get_chapter_by_number(project_id, ch["chapter_number"])
             content = detail.get("content", "") if detail else ""
-            if summary_level == "brief":
-                content = content[:300]
-            elif summary_level == "detailed":
-                content = content[:1500]
+            if summary_level == "full":
+                full_items.append((ch["chapter_number"], ch.get("title", ""), content))
+                continue
             lines.append(
                 f"第 {ch['chapter_number']} 章「{ch.get('title', '')}」"
-                f"({ch.get('word_count', 0)}字):\n{content}"
+                f"({ch.get('word_count', 0)}字，{summary_level} 模式):\n{_clip(content, summary_level)}"
             )
+
+        if summary_level == "full":
+            packed, omitted, used = pack_full_chapters(full_items)
+            head = (
+                f"共 {len(full_items)} 章，已返回完整正文 {len(full_items) - len(omitted)} 章，"
+                f"合计 {used} 字"
+            )
+            if omitted:
+                head += (
+                    f"；受读取预算（{chapter_read_budget_chars()} 字符）限制，已**整章**省略第 "
+                    f"{'、'.join(str(n) for n in omitted)} 章 —— 请缩小 chapter_range，"
+                    f"或调大环境变量 CHAPTER_READ_BUDGET_CHARS 后重查"
+                )
+            else:
+                head += "（每章均为完整正文，未截断）"
+            return f"{head}\n\n{packed}"
         return "\n\n---\n\n".join(lines)
     except ValueError:
-        return f"章节范围格式错误: {chapter_range}（应如 '1-5', '3', 'latest'）"
+        # 这是参数错误而非"正常空结果"，必须带机器状态，否则该步骤会被判成功。
+        return tool_receipt("error", f"章节范围格式错误: {chapter_range}（应如 '1-5', '3', 'latest'）")
     except Exception as e:
-        return f"查询章节失败: {e}"
+        return tool_receipt("error", f"查询章节失败: {e}")
 
 
 @tool
@@ -282,12 +326,12 @@ async def search_project_memory(
         return "错误：RAG 引擎未注入"
 
     try:
-        ctx = await rag.retrieve_knowledge(project_id, query, top_k=top_k)
+        ctx = await rag.retrieve_knowledge(query, project_id, top_k=top_k)
         if not ctx or (hasattr(ctx, 'lore_chunks') and not ctx.lore_chunks and not ctx.history_chunks):
             return f"未找到相关记忆（项目: {project_id}，查询: {query}）"
         return ctx.to_text() if hasattr(ctx, 'to_text') else str(ctx)
     except Exception as e:
-        return f"搜索失败: {e}"
+        return tool_receipt("error", f"搜索失败: {e}")
 
 
 @tool
@@ -337,7 +381,7 @@ async def search_reference_knowledge(
             lines.append(content)
         return "\n".join(lines)
     except Exception as e:
-        return f"参考资料搜索失败: {e}"
+        return tool_receipt("error", f"参考资料搜索失败: {e}")
 
 
 @tool
@@ -479,24 +523,26 @@ async def get_outline(
 
             return "\n".join(lines)
     except Exception as e:
-        return f"获取大纲失败: {e}"
+        return tool_receipt("error", f"获取大纲失败: {e}")
 
 
 @tool
 async def get_chapter_detail(
     project_id: str,
     chapter_number: int,
+    max_chars: int = 0,
 ) -> str:
     """查看指定章节的完整正文、字数、状态。
 
     使用场景：
     - 用户说"看看第3章的内容"
-    - 修改章节前先读取
+    - **修改章节前先读取（此时必须拿到全文，默认就是全文）**
     - 检查生成结果
 
     参数:
         project_id: 项目ID
         chapter_number: 章节编号
+        max_chars: 只取前 N 字做预览；0（默认）= 全文，不截断
     """
     services = _svc()
     chapter_gen = services.get("chapter_generator")
@@ -510,16 +556,37 @@ async def get_chapter_detail(
             return f"未找到第 {chapter_number} 章"
 
         content = chapter.get("content", "")
-        preview = content[:3000] if len(content) > 3000 else content
-        suffix = f"\n...（共 {len(content)} 字，已截断）" if len(content) > 3000 else ""
+        # 默认返回全文：改写正文必须以全文为依据。此前固定砍到 3000 字，
+        # 模型只能"照着前半段重写"，长章节的后半段就被整段丢掉了（丢稿真实成因）。
+        if max_chars and len(content) > max_chars:
+            preview = content[:max_chars]
+            suffix = (
+                f"\n…（预览模式：共 {len(content)} 字，已截断；"
+                f"需要全文请用 max_chars=0）"
+            )
+        else:
+            preview = content
+            suffix = ""
+
+        from app.core.read_budget import chapter_revision
+
+        # 空占位章（status=writing、0 字）必须明说，否则模型读到"没内容"后会卡住不说话，
+        # 甚至把这段回执原样当回答（线上工单：用户收到"第 11 章「第 11 章」状态: writing"）。
+        empty_note = (
+            "\n⚠️ 本章正文为空（0 字）：没有可改写、可审查的内容。"
+            "请先在写作区生成这一章正文，再回来做修改。"
+            if not content.strip()
+            else ""
+        )
 
         return (
             f"第 {chapter_number} 章「{chapter.get('title', '')}」\n"
             f"状态: {chapter.get('status', 'N/A')} | 字数: {chapter.get('word_count', 0)}\n"
-            f"---\n{preview}{suffix}"
+            f"版本指纹 expected_revision: {chapter_revision(content)}\n"
+            f"---\n{preview}{suffix}{empty_note}"
         )
     except Exception as e:
-        return f"获取章节失败: {e}"
+        return tool_receipt("error", f"获取章节失败: {e}")
 
 
 @tool
@@ -562,7 +629,7 @@ async def get_volume_structure(
                     lines.append(f"    核心任务: {v.core_task[:100]}")
             return "\n".join(lines)
     except Exception as e:
-        return f"获取分卷失败: {e}"
+        return tool_receipt("error", f"获取分卷失败: {e}")
 
 
 # ── 注册所有查询工具 ──

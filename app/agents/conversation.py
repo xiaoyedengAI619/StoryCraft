@@ -15,13 +15,20 @@ from loguru import logger
 from app.pydantic_models.conversation_models import (
     Message, ChatResponse, TaskProposal, IntentClassification,
 )
+from app.core.read_budget import prompt_budget_tokens
+from app.core.plan_view import trace_view
+from app.core.turn_control import build_stop_notice, clear_stop, is_stop_requested
 
 
 class ConversationAgent:
     """多轮对话 Agent（含 P0 上下文预算管理 5%/50%/30%/15%）"""
 
     # P0: 上下文预算配置
-    CONTEXT_WINDOW = 32768  # DeepSeek 32K
+    # **这是"每轮装配预算"，不是模型窗口**：实测 deepseek-flash 窗口 1M token，
+    # 但把窗口塞满会显著增加单次调用成本，所以单独设一个装配预算（默认 64K，
+    # 可用 LLM_PROMPT_BUDGET_TOKENS 调整）。窗口/读取预算/装配预算三者见
+    # app/core/read_budget.py。
+    CONTEXT_WINDOW = prompt_budget_tokens()
     BUDGET = {"system": 0.05, "project": 0.50, "history": 0.30, "response": 0.15}
 
     # 角色上下文策略：名单全列（便宜），详情只给最相关的若干个。
@@ -609,6 +616,7 @@ class ConversationAgent:
         pending_proposals: List = None,
         session_id: str = "",
         intent: str = "",
+        current_chapter: int | None = None,
     ) -> ChatResponse:
         """
         使用 LangGraph Plan-and-Execute 处理用户消息。
@@ -729,11 +737,24 @@ class ConversationAgent:
             except Exception as e:
                 logger.warning(f"[ConversationAgent] 意图预分类失败，交给图内分类: {e}")
 
+        # 解析用户消息里的 @ 引用（@第3章 / @角色名）：结果进上下文，
+        # 规划器与回复都以它为准，不再靠猜目标（线上工单里猜中过空的第 11 章）。
+        # 与流式路径共用 attach_to_context，避免只有一条路生效。
+        from app.core.user_references import attach_to_context
+
+        novel_context = await attach_to_context(novel_context, user_message, project_id)
+
         graph_input = {
             "project_id": project_id,
             "user_message": user_message,
             "messages": [],
             "novel_context": novel_context,
+            # 节点内要能读到"用户点了停止"的进程内信号（POST /stop 写的是进程内标记，
+            # 正在跑的图不会自动刷新 state）
+            "session_id": session_id or project_id,
+            # 用户当前在看的章节（供规划器消歧："改正文"没指明章节时按这一章理解，
+            # 避免它按"下一章"猜到一个空的占位章）
+            "current_chapter": current_chapter,
         }
         if resolved_intent:
             graph_input["intent"] = resolved_intent
@@ -1029,6 +1050,8 @@ class ConversationAgent:
                                 "description": step.get("description"),
                                 "status": step.get("status"),
                                 "result": str(step.get("result", ""))[:300],
+                                # 工具调用入参与结果：前端据此展开"传了什么、返回了什么"
+                                "tool_trace": trace_view(step.get("tool_trace")),
                             },
                         }
                     if current < len(plan):
@@ -1041,6 +1064,16 @@ class ConversationAgent:
                                 "description": next_step.get("description"),
                             },
                         }
+
+                # 用户点"停止"：确认计划后的执行同样是长任务，必须在节点边界收尾。
+                # （以前只处理了聊天流，这条路走下来照样把后续写操作跑完。）
+                if is_stop_requested(session_id):
+                    stop_notice = build_stop_notice(node_data.get("plan") or [])
+                    clear_stop(session_id)
+                    execution_status = "stopped"
+                    final_response = stop_notice
+                    yield {"type": "stopped", "data": {"message": stop_notice}}
+                    break
 
                 elif node_name in ("aggregate_response", "chat_reply"):
                     final_response = node_data.get("final_response", "")
@@ -1056,6 +1089,8 @@ class ConversationAgent:
                 final_response = "执行过程中出现失败，请查看上面的步骤结果后再决定是否重试。"
             elif execution_status == "cancelled":
                 final_response = "已取消，未执行任何步骤。"
+            elif execution_status == "stopped":
+                final_response = "已按你的要求停止，后续步骤没有执行。"
             else:
                 final_response = "执行完成。"
         yield {

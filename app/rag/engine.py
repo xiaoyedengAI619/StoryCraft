@@ -302,45 +302,50 @@ class RAGEngine:
             # 获取查询向量
             query_embedding = await self._get_embedding(query)
 
-            # 检索 Lore
-            lore_chunks = []
-            try:
-                lore_collection = self._get_collection(f"lore_{novel_id}")
-                lore_results = lore_collection.query(
-                    query_embeddings=[query_embedding],
-                    n_results=top_k
-                )
+            # 只查**已存在**的集合：`_get_collection` 用的是 get_or_create，
+            # 读一次就会凭空建一个空集合——这也是 chroma 里堆了 150 个空集合的原因。
+            existing = self._existing_collection_names()
+            lore_candidates = [f"lore_{novel_id}", f"project_{novel_id}_config",
+                               f"project_{novel_id}_settings"]
+            history_candidates = [f"project_{novel_id}_content", f"history_{novel_id}"]
 
-                if lore_results["documents"] and lore_results["documents"][0]:
-                    for i, doc in enumerate(lore_results["documents"][0]):
-                        lore_chunks.append({
-                            "content": doc,
-                            "metadata": lore_results["metadatas"][0][i] if lore_results["metadatas"] else {},
-                            "distance": lore_results["distances"][0][i] if lore_results.get("distances") else None
-                        })
+            def collect(candidates: list[str]) -> list[dict]:
+                chunks: list[dict] = []
+                for name in candidates:
+                    if existing is not None and name not in existing:
+                        continue  # 不存在就跳过，不创建空集合
+                    try:
+                        collection = self._get_collection(name)
+                        results = collection.query(query_embeddings=[query_embedding], n_results=top_k)
+                        docs = (results.get("documents") or [[]])[0]
+                        if not docs:
+                            continue  # 空集合不能当成"查到了空结果"
+                        metadatas = (results.get("metadatas") or [[]])[0]
+                        distances = (results.get("distances") or [[]])[0]
+                        for i, doc in enumerate(docs):
+                            chunks.append({
+                                "content": doc,
+                                "metadata": metadatas[i] if i < len(metadatas) else {},
+                                "distance": distances[i] if i < len(distances) else None,
+                                "collection": name,
+                            })
+                    except Exception as e:
+                        logger.warning(f"检索集合 {name} 失败: {e}")
+                return chunks
 
-            except Exception as e:
-                logger.warning(f"检索 Lore 失败: {e}")
+            lore_chunks = collect(lore_candidates)
+            history_chunks = collect(history_candidates)
 
-            # 检索历史剧情
-            history_chunks = []
-            try:
-                history_collection = self._get_collection(f"history_{novel_id}")
-                history_results = history_collection.query(
-                    query_embeddings=[query_embedding],
-                    n_results=top_k
-                )
-
-                if history_results["documents"] and history_results["documents"][0]:
-                    for i, doc in enumerate(history_results["documents"][0]):
-                        history_chunks.append({
-                            "content": doc,
-                            "metadata": history_results["metadatas"][0][i] if history_results["metadatas"] else {},
-                            "distance": history_results["distances"][0][i] if history_results.get("distances") else None
-                        })
-
-            except Exception as e:
-                logger.warning(f"检索历史剧情失败: {e}")
+            # 跨集合去重：同一段正文可能既在正文集合又在兼容集合里
+            seen: set[str] = set()
+            for chunks in (lore_chunks, history_chunks):
+                deduped = []
+                for chunk in chunks:
+                    key = str(chunk.get("content", ""))[:200]
+                    if key and key not in seen:
+                        seen.add(key)
+                        deduped.append(chunk)
+                chunks[:] = deduped
 
             logger.info(
                 f"RAG 检索完成 (novel_id={novel_id}, "
@@ -356,6 +361,22 @@ class RAGEngine:
             logger.error(f"RAG 检索失败: {e}")
             # 返回空上下文，不阻断流程
             return RAGContext(lore_chunks=[], history_chunks=[])
+
+    def _existing_collection_names(self) -> set[str] | None:
+        """当前 Chroma 里真实存在的集合名；拿不到时返回 None（调用方退化为直接查）。"""
+        try:
+            collections = self.chroma_client.list_collections()
+            names = set()
+            for item in collections:
+                name = getattr(item, "name", None)
+                if name is None and isinstance(item, dict):
+                    name = item.get("name")
+                if name:
+                    names.add(str(name))
+            return names
+        except Exception as e:
+            logger.warning(f"列出 Chroma 集合失败（退化为直接查询）: {e}")
+            return None
 
     async def sync_outline_index(self, project_id: str) -> bool:
         """从 SQLite 重建当前总纲索引，可重复调用，用于保存同步和历史回填。"""

@@ -152,6 +152,72 @@ async def delete_chapter_by_number(
         raise HTTPException(status_code=500, detail=f"删除章节失败: {str(e)}")
 
 
+@router.get("/{chapter_number:int}/versions")
+async def list_chapter_versions(
+    project_id: str,
+    chapter_number: int,
+    generator: ChapterGenerator = Depends(get_chapter_generator)
+):
+    """GET /api/v1/projects/{project_id}/chapters/{chapter_number}/versions
+
+    某章的历史版本（每次覆盖保存前的自动快照）。用于"找回被误改的正文"和选择对比基线。
+    """
+    try:
+        versions = await generator.list_versions(project_id, chapter_number)
+        return {"success": True, "data": {"chapter_number": chapter_number, "versions": versions}}
+    except Exception as e:
+        logger.error(f"获取章节版本失败: {e}")
+        raise HTTPException(status_code=500, detail=f"获取章节版本失败: {str(e)}")
+
+
+@router.get("/{chapter_number:int}/versions/diff")
+async def diff_chapter_versions(
+    project_id: str,
+    chapter_number: int,
+    from_version: int = 0,
+    to_version: int = 0,
+    generator: ChapterGenerator = Depends(get_chapter_generator)
+):
+    """GET .../chapters/{n}/versions/diff?from_version=2&to_version=4
+
+    两个版本之间的前后对比（`to_version=0` 表示与**当前正文**对比）。
+    用户要能像审代码一样审阅 AI 改了什么，而不是只看到"字数变了"。
+    """
+    from app.core.text_diff import diff_report, diff_summary
+
+    if from_version <= 0:
+        raise HTTPException(status_code=400, detail="请提供 from_version（要对比的历史版本号）")
+    try:
+        before = await generator.get_version_content(project_id, chapter_number, from_version)
+        if to_version > 0:
+            after = await generator.get_version_content(project_id, chapter_number, to_version)
+            after_label = f"v{to_version}"
+        else:
+            chapter = await generator.get_chapter_by_number(project_id, chapter_number)
+            if not chapter:
+                raise HTTPException(status_code=404, detail="章节不存在")
+            after = chapter.get("content", "") or ""
+            after_label = "当前正文"
+        report = diff_report(before, after)
+        return {
+            "success": True,
+            "data": {
+                "chapter_number": chapter_number,
+                "before": f"v{from_version}",
+                "after": after_label,
+                "summary": diff_summary(report),
+                "diff": report,
+            },
+        }
+    except HTTPException:
+        raise
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except Exception as e:
+        logger.error(f"版本对比失败: {e}")
+        raise HTTPException(status_code=500, detail=f"版本对比失败: {str(e)}")
+
+
 @router.get("/{chapter_number:int}/rag-context")
 async def get_chapter_rag_context(
     project_id: str,

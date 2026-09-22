@@ -16,11 +16,14 @@ from app.llm.llm_client import (
 )
 from app.knowledge.prompt_loader import PromptLoader
 
+#: 六维名称的唯一来源（_parse_response 与 review_chapter_quality 都用它，
+#: 免得两处各写一份列表后悄悄漂移）。
+SCORE_DIMENSIONS = ("high_point", "consistency", "pacing", "ooc", "continuity", "reader_pull")
+
 # 六维审查的结构化输出 schema。
 # 六个维度都设为必需，避免"只审了两维"的半截结果被当成审查完成；
 # metrics 故意不入 schema（取值形态不固定），由 _parse_response 兜底成 {}。
-_DIMENSION_SCHEMA = {
-    "type": "object",
+_DIMENSION_SCHEMA = {    "type": "object",
     "additionalProperties": False,
     "required": ["overall_score", "pass", "issues", "summary"],
     "properties": {
@@ -302,7 +305,7 @@ class QualityAgent:
         all_issues = []
         all_suggestions = []
 
-        for dim_name in ["high_point", "consistency", "pacing", "ooc", "continuity", "reader_pull"]:
+        for dim_name in SCORE_DIMENSIONS:
             dim = dimensions.get(dim_name, {})
             score = QualityAgent._coerce_score(dim.get("overall_score", 0))
             dim_scores[dim_name] = {

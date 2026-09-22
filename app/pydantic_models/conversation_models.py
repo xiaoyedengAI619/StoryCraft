@@ -58,6 +58,8 @@ class CreateConversationRequest(BaseModel):
 class ChatRequest(BaseModel):
     """发送消息请求"""
     message: str
+    #: 用户当前正在查看的章节（前端带上；"改正文"没指明章节时用它消歧，避免规划器猜错章）
+    chapter_number: Optional[int] = None
 
 
 class ExecuteTaskRequest(BaseModel):

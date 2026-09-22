@@ -19,6 +19,9 @@ from app.pydantic_models.conversation_models import (
     ExecuteTaskRequest,
     Message,
 )
+from app.tools.results import display_text
+from app.core.turn_control import build_stop_notice, clear_stop, is_stop_requested, request_stop
+from app.core.plan_view import plan_view, trace_view
 
 router = APIRouter(prefix="/api/v1/conversations", tags=["conversations"])
 
@@ -434,6 +437,7 @@ async def send_message(
             novel_context=session.novel_context,
             pending_proposals=session.task_proposals,
             session_id=session_id,
+            current_chapter=req.chapter_number,
         )
 
         response.session_id = session_id
@@ -516,6 +520,11 @@ async def send_message_stream(
                 long_term = (session.novel_context or {}).get("long_term_memory")
                 if long_term:
                     novel_context["long_term_memory"] = long_term
+                # @ 引用解析：流式路径以前漏了这一步，GUI 用户 @第3章 既不注入内容、
+                # 引用了不存在的章节也没有提示（只有非流式路径做了）
+                from app.core.user_references import attach_to_context
+
+                novel_context = await attach_to_context(novel_context, req.message, session.project_id)
                 session.novel_context = novel_context
 
                 config = {"configurable": {"thread_id": session_id}}
@@ -524,6 +533,10 @@ async def send_message_stream(
                     "user_message": req.message,
                     "messages": [],
                     "novel_context": novel_context,
+                    # 节点内据此读"用户点了停止"的进程内信号（图运行中不会自动刷新 state）
+                    "session_id": session_id,
+                    # 用户当前在看的章节：前端随消息带上，规划器据此消歧（"改正文"没指明章节时）
+                    "current_chapter": req.chapter_number,
                     # 复用上面这一次分类结果：前端展示的意图 = 实际执行的意图，且省一次 LLM 调用
                     "intent": intent.intent,
                 }
@@ -551,6 +564,7 @@ async def send_message_stream(
                 execution_failed = False
 
                 # 使用 astream 获取每个节点的输出
+                stopped_by_user = False
                 async for event in agent._graph.astream(graph_input, config, stream_mode="updates"):
                     node_name = list(event.keys())[0] if event else ""
                     node_data = event.get(node_name, {})
@@ -568,7 +582,7 @@ async def send_message_stream(
                         execution_failed = execution_failed or any(step.get("status") == "error" for step in plan)
                         if current > 0 and plan:
                             step = plan[current - 1]
-                            yield f"data: {json.dumps({'type': 'step_done', 'data': {'step': step.get('step'), 'tool': step.get('tool'), 'description': step.get('description'), 'status': step.get('status'), 'result': str(step.get('result', ''))[:500]}}, ensure_ascii=False)}\n\n"
+                            yield f"data: {json.dumps({'type': 'step_done', 'data': {'step': step.get('step'), 'tool': step.get('tool'), 'description': step.get('description'), 'status': step.get('status'), 'result': display_text(step.get('result'))[:500], 'tool_trace': trace_view(step.get('tool_trace'))}}, ensure_ascii=False)}\n\n"
                         if current < len(plan):
                             next_step = plan[current]
                             yield f"data: {json.dumps({'type': 'step_start', 'data': {'step': next_step.get('step'), 'tool': next_step.get('tool'), 'description': next_step.get('description')}}, ensure_ascii=False)}\n\n"
@@ -580,6 +594,22 @@ async def send_message_stream(
                     elif node_name == "chat_reply":
                         final_response = node_data.get("final_response", "")
                         yield f"data: {json.dumps({'type': 'result', 'data': {'content': final_response}}, ensure_ascii=False)}\n\n"
+
+                    # 用户在运行中点"停止"：在**节点边界**收尾，不再继续后续步骤。
+                    # 跳出 async for 会取消图的执行（剩余节点不再跑），已完成步骤已在 checkpoint 里。
+                    # 文案由服务端确定性生成（说清停在哪一步），不交给模型转述。
+                    if is_stop_requested(session_id):
+                        stopped_by_user = True
+                        stop_notice = build_stop_notice(node_data.get("plan") or [])
+                        final_response = stop_notice
+                        yield f"data: {json.dumps({'type': 'stopped', 'data': {'message': stop_notice}}, ensure_ascii=False)}\n\n"
+                        yield f"data: {json.dumps({'type': 'result', 'data': {'content': stop_notice}}, ensure_ascii=False)}\n\n"
+                        break
+
+                # 一轮结束：清掉停止标记（不影响下一轮），并让汇报走"停止"文案
+                if stopped_by_user:
+                    clear_stop(session_id)
+                    logger.info(f"[Conversation] 会话 {session_id} 被用户中途停止")
 
                 # 流结束后检查是否有 pending interrupt（interrupt() 导致流提前结束）
                 if not final_response:
@@ -655,6 +685,29 @@ async def send_message_stream(
             yield f"data: {json.dumps({'type': 'error', 'data': {'message': str(e)}}, ensure_ascii=False)}\n\n"
 
     return StreamingResponse(event_stream(), media_type="text/event-stream")
+
+
+@router.post("/{session_id}/stop")
+async def stop_turn(session_id: str, agent=Depends(get_conversation_agent)):
+    """请求停止本轮执行（dsh 式"打断"）。
+
+    为什么要它：以前只能在**计划确认阶段**拒绝整份计划，一旦开始执行就只能等它跑完。
+    现在流式执行会在**节点边界**检查这个标记并收尾，并给出"停在哪一步"的确定性文案。
+    """
+    if not _sessions.get(session_id):
+        raise HTTPException(status_code=404, detail="对话不存在")
+
+    request_stop(session_id)
+    # 图内也会检查 state.stop_requested：置位后即使不是流式消费路径（例如已确认计划
+    # 之后的续跑）也能在下一个节点边界停下。写 checkpoint 失败不影响进程内标记。
+    try:
+        if getattr(agent, "_graph", None) is not None:
+            await agent._graph.aupdate_state(
+                {"configurable": {"thread_id": session_id}}, {"stop_requested": True}
+            )
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"[Conversation] 写入 stop_requested 失败（进程内标记仍生效）: {e}")
+    return {"success": True, "stopping": True}
 
 
 @router.post("/{session_id}/resume")
@@ -862,6 +915,37 @@ async def get_history(session_id: str):
                 for p in session.task_proposals
             ],
         },
+    }
+
+
+@router.get("/{session_id}/plan")
+async def get_plan(session_id: str, request: Request = None):
+    """获取会话当前持久化的计划（跨轮可见，刷新页面后仍在）。
+
+    为什么需要：计划一直存在 LangGraph checkpoint 里，但过去只在本轮的 SSE 事件里
+    出现过。刷新页面或切走再回来，界面上没有任何"上一轮做到哪一步"的痕迹。
+    这里只读 checkpoint，不修改状态；结果字段一律截断（步骤结果里可能是整章正文）。
+    """
+    session = _sessions.get(session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="对话不存在")
+
+    graph = getattr(request.app.state, "conversation_graph", None) if request else None
+    if graph is None:
+        raise HTTPException(status_code=503, detail="LangGraph 图未初始化")
+
+    try:
+        snapshot = await graph.aget_state({"configurable": {"thread_id": session_id}})
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=f"计划查询失败: {e}")
+
+    # 待确认状态不在 state 通道里，只能从任务的中断信息判断
+    has_interrupt = any(
+        getattr(task, "interrupts", ()) for task in ((snapshot.tasks if snapshot else None) or [])
+    )
+    return {
+        "success": True,
+        "data": plan_view(snapshot.values if snapshot else None, has_interrupt=has_interrupt),
     }
 
 

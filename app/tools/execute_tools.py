@@ -20,8 +20,47 @@ from pydantic import BaseModel, Field
 from langchain_core.tools import tool
 from loguru import logger
 
+from app.core.read_budget import SHRINK_GUARD_RATIO
+from app.core.text_diff import diff_report, diff_summary as describe_diff
+
+
+def _outermost_object(text: str) -> str | None:
+    """取文本里**括号配对**的最外层 JSON 对象。
+
+    为什么不能用非贪婪正则：`re.search(r'\\{[\\s\\S]*?\\}')` 遇到
+    `{"sections": {"a": {...}}}` 会在第一个 `}` 就停，拿到的片段不是合法 JSON，
+    总纲这种带嵌套的真实结构必然解析失败（测试只喂扁平对象所以没暴露）。
+    这里按大括号深度扫描，并跳过字符串内部的括号。
+    """
+    start = text.find("{")
+    if start < 0:
+        return None
+    depth = 0
+    in_string = False
+    escaped = False
+    for i in range(start, len(text)):
+        ch = text[i]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start:i + 1]
+    return None
 from .registry import register_tool, TOOL_DEPENDENCIES
+from .results import tool_receipt
 from .query_tools import _svc
+from .results import tool_receipt
 
 
 def _services() -> dict[str, Any]:
@@ -87,7 +126,7 @@ async def create_project(
 
     except Exception as e:
         logger.error(f"创建项目失败: {e}")
-        return f"创建失败: {e}"
+        return tool_receipt("error", f"创建失败: {e}")
 
 
 @tool
@@ -121,7 +160,7 @@ async def assemble_writing_context(
         )
     except Exception as e:
         logger.error(f"生成写作上下文失败: {e}")
-        return f"生成失败: {e}"
+        return tool_receipt("error", f"生成失败: {e}")
 
 
 class GenerateChapterArgs(BaseModel):
@@ -285,7 +324,7 @@ async def generate_chapter_content(
         )
     except Exception as e:
         logger.error(f"生成章节失败: {e}")
-        return f"生成失败: {e}"
+        return tool_receipt("error", f"生成失败: {e}")
 
 
 class SaveChapterArgs(BaseModel):
@@ -339,7 +378,7 @@ async def save_chapter(
         )
     except Exception as e:
         logger.error(f"保存章节失败: {e}")
-        return f"保存失败: {e}"
+        return tool_receipt("error", f"保存失败: {e}")
 
 
 @tool
@@ -404,7 +443,7 @@ async def extract_entities(
         return receipt
     except Exception as e:
         logger.error(f"提取实体失败: {e}")
-        return f"提取失败: {e}"
+        return tool_receipt("error", f"提取失败: {e}")
 
 
 @tool
@@ -440,7 +479,7 @@ async def analyze_relationships(
         return f"关系分析完成：更新 {updated} 条关系，发现 {len(interactions)} 次互动"
     except Exception as e:
         logger.error(f"分析关系失败: {e}")
-        return f"分析失败: {e}"
+        return tool_receipt("error", f"分析失败: {e}")
 
 
 @tool
@@ -485,7 +524,7 @@ async def review_chapter_quality(
         def score(name: str) -> float:
             return num(scores.get(name, 0))
 
-        return (
+        text = (
             f"质量审查结果（第 {chapter_number} 章）：\n"
             f"  总分: {num(result.get('total_score', 0)):.0f}/100\n"
             f"  爽点: {score('high_point'):.0f} | 一致性: {score('consistency'):.0f}\n"
@@ -494,9 +533,18 @@ async def review_chapter_quality(
             f"  问题: {result.get('key_issues', [])}\n"
             f"  建议: {result.get('suggestions', [])}"
         )
+        # 结构化结果随回执一起返回：自动重写闸门（conflict_resolver.review_gate）
+        # 需要数值，不能让它从展示文字里正则抠（换措辞就抠不到，静默变成"不重写"）。
+        from app.agents.quality import SCORE_DIMENSIONS
+
+        return tool_receipt("success", text, data={
+            "total_score": num(result.get("total_score", 0)),
+            "dimension_scores": {name: score(name) for name in SCORE_DIMENSIONS},
+            "key_issues": [str(i) for i in (result.get("key_issues") or [])][:10],
+        })
     except Exception as e:
         logger.error(f"质量审查失败: {e}")
-        return f"审查失败: {e}"
+        return tool_receipt("error", f"审查失败: {e}")
 
 
 @tool
@@ -528,15 +576,25 @@ async def review_genre_compliance(
         )
         if result is None:
             return f"题材审查跳过（未指定题材或无模板）"
-        return (
+        from app.core.conflict_resolver import coerce_score
+
+        text = (
             f"题材审查（{genre}）：\n"
-            f"  评分: {result.get('genre_score', 0):.0f}/100\n"
+            f"  评分: {coerce_score(result.get('genre_score', 0)):.0f}/100\n"
             f"  通过: {result.get('pass', False)}\n"
             f"  摘要: {result.get('summary', 'N/A')}"
         )
+        # data 供冲突裁决使用（P1 评分矛盾 / P2 节奏vs爽点 都要读数值）；
+        # 不可序列化的值由 tool_receipt 统一兜底成字符串
+        return tool_receipt("success", text, data={
+            "genre_score": coerce_score(result.get("genre_score", 0)),
+            "pass": bool(result.get("pass", False)),
+            "metrics": dict(result.get("metrics") or {}),
+            "issues": [str(i) for i in (result.get("issues") or [])][:10],
+        })
     except Exception as e:
         logger.error(f"题材审查失败: {e}")
-        return f"审查失败: {e}"
+        return tool_receipt("error", f"审查失败: {e}")
 
 
 @tool
@@ -583,7 +641,7 @@ async def generate_overall_outline(
         )
     except Exception as e:
         logger.error(f"生成总纲失败: {e}")
-        return f"生成失败: {e}"
+        return tool_receipt("error", f"生成失败: {e}")
 
 
 class GenerateVolumeArgs(BaseModel):
@@ -644,7 +702,7 @@ async def generate_volume_structure(
             return f"分卷结构已生成（{vol_count} 卷）：\n" + "\n".join(created)
     except Exception as e:
         logger.error(f"生成分卷失败: {e}")
-        return f"生成失败: {e}"
+        return tool_receipt("error", f"生成失败: {e}")
 
 
 @tool
@@ -683,7 +741,7 @@ async def generate_chapter_outline(
             except Exception:
                 pass
 
-        return (
+        body = (
             f"章纲（第 {chapter_number} 章）{' ✅ 已保存' if saved else ' ⚠️ 未保存'}：\n"
             f"  目标: {result.get('goal', 'N/A')}\n"
             f"  冲突: {result.get('conflict', 'N/A')}\n"
@@ -692,9 +750,14 @@ async def generate_chapter_outline(
             f"  字数: {result.get('word_budget', 0)}\n"
             f"  节奏: {result.get('pacing_label', 'quest')}"
         )
+        # 成功路径保持纯文本：这是模型接下来要读的章纲内容，不该被 JSON 转义包起来；
+        # 失败路径仍用机器回执，执行器据此判失败（不依赖脆弱的字符串前缀）。
+        if saved:
+            return body
+        return tool_receipt("error", body)
     except Exception as e:
         logger.error(f"获取章纲失败: {e}")
-        return f"获取失败: {e}"
+        return tool_receipt("error", f"获取失败: {e}")
 
 
 class UpdateOutlineArgs(BaseModel):
@@ -824,12 +887,11 @@ async def update_outline(
             json_str = code_block.group(1).strip()
         else:
             json_str = result_text
-        # 非贪婪取第一个 {...} 对象
-        json_match = _re.search(r'\{[\s\S]*?\}', json_str)
-        if not json_match:
+        # 取**成对括号**的完整对象：原来的非贪婪 `\{[\s\S]*?\}` 遇到嵌套对象
+        # （总纲的 sections/settings 就是嵌套的）会在第一个 `}` 处截断 → 解析必然失败。
+        raw_json = _outermost_object(json_str)
+        if raw_json is None:
             return f"LLM 返回格式错误，无法解析: {result_text[:200]}"
-
-        raw_json = json_match.group()
 
         # 修复 LLM 常见的 JSON 格式问题
         try:
@@ -894,13 +956,14 @@ async def update_outline(
         )
     except Exception as e:
         logger.error(f"更新大纲失败: {e}")
-        return f"更新大纲失败: {e}"
+        return tool_receipt("error", f"更新大纲失败: {e}")
 
 
 class UpdateChapterArgs(BaseModel):
     project_id: str = Field(description="项目ID")
     chapter_number: int = Field(description="章节编号")
     content: str = Field(description="新的章节正文")
+    expected_revision: str | None = Field(default=None, description="get_chapter_detail 返回的版本指纹，保存时必须提供")
 
 
 @tool(args_schema=UpdateChapterArgs)
@@ -908,6 +971,8 @@ async def update_chapter_content(
     project_id: str,
     chapter_number: int,
     content: str,
+    allow_shrink: bool = False,
+    expected_revision: str | None = None,
 ) -> str:
     """修改已生成章节的正文内容。会保存修改前的版本以备回退。
 
@@ -920,6 +985,7 @@ async def update_chapter_content(
         project_id: 项目ID
         chapter_number: 章节编号
         content: 新的章节正文
+        expected_revision: get_chapter_detail 返回的版本指纹（必填，先读后写）
     """
     services = _services()
     chapter_gen = services.get("chapter_generator")
@@ -932,16 +998,50 @@ async def update_chapter_content(
         if not chapter:
             return f"未找到第 {chapter_number} 章"
 
+        old_content = chapter.get("content", "") or ""
+        old_len = len(old_content)
+        new_len = len(content or "")
+        # 空章节不能被"改写成新正文"以外的方式静默处理：明确回执，别让模型自己猜。
+        if not old_content.strip():
+            return tool_receipt(
+                "error",
+                f"第 {chapter_number} 章还没有正文（0 字），无法改写；"
+                f"请先生成该章正文，再用补丁方式做局部修改。",
+            )
+        # 防丢稿护栏：新稿比旧稿显著变短时先拦下来。此前没有这道检查，实测把
+        # 5562 字的章节改写成 3658 字、结尾断在半句话中间，也照样静默落库。
+        if old_len and new_len < old_len * SHRINK_GUARD_RATIO:
+            return (
+                f"已拒绝保存：新正文 {new_len} 字，比原正文 {old_len} 字少了 "
+                f"{old_len - new_len} 字（低于原字数 {int(SHRINK_GUARD_RATIO * 100)}%）。\n"
+                f"常见原因：改写前只读到原文的一部分（读取被截断），或模型输出被 max_tokens 截断。\n"
+                f"请先用 get_chapter_detail（默认返回全文，不要传 max_chars）读到完整正文再改写；\n"
+                f"若确实是刻意精简，请在正文编辑器中确认并保存。"
+            )
+
+        if not expected_revision:
+            return "已拒绝保存：请先读取 get_chapter_detail，再携带 expected_revision 保存。"
+
+        # 前后对比：整章重写最容易"顺手改掉没让改的地方"，用户必须能逐行审阅
+        report = diff_report(old_content, content)
+
         result = await chapter_gen.update_chapter(
             chapter_id=chapter["chapter_id"],
             content=content,
+            expected_revision=expected_revision,
         )
-        return (
+        text = (
             f"第 {chapter_number} 章已更新\n"
-            f"新字数: {result.get('word_count', 0)}"
+            f"新字数: {result.get('word_count', 0)}（{old_len} -> {new_len}）\n"
+            f"{describe_diff(report)}"
         )
+        return tool_receipt("success", text, data={
+            "chapter_number": chapter_number,
+            "expected_revision": expected_revision,
+            "diff": report,
+        })
     except Exception as e:
-        return f"更新章节失败: {e}"
+        return tool_receipt("error", f"更新章节失败: {e}")
 
 
 class DeleteChapterArgs(BaseModel):
@@ -984,7 +1084,7 @@ async def delete_chapter(
             + (f"原因: {reason}" if reason else "")
         )
     except Exception as e:
-        return f"删除失败: {e}"
+        return tool_receipt("error", f"删除失败: {e}")
 
 
 # ── 注册所有执行工具 ──
