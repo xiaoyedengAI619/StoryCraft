@@ -30,6 +30,7 @@
 <script setup lang="ts">
 import { ref, computed } from 'vue'
 import { marked } from 'marked'
+import { sanitizeHtml } from '@/utils/sanitizeHtml'
 
 const props = defineProps<{
   modelValue: string
@@ -43,7 +44,8 @@ const activeTab = ref('edit')
 
 const renderedHtml = computed(() => {
   if (!props.modelValue) return ''
-  return marked(props.modelValue) as string
+  // 预览出口同样要消毒：编辑的是导入/模型产出的正文，属于不可信输入
+  return sanitizeHtml(marked(props.modelValue) as string)
 })
 
 function handleInput(e: Event) {

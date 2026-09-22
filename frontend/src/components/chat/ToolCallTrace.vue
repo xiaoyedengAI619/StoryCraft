@@ -20,7 +20,11 @@
         class="trace-item"
         :class="call.status"
       >
-        <div class="trace-item-header" @click="call._expanded = !call._expanded">
+        <div
+          class="trace-item-header"
+          :title="hasDetail(call) ? '点击展开参数与结果' : ''"
+          @click="call._expanded = !call._expanded"
+        >
           <div class="trace-item-left">
             <span class="trace-perm" :class="'perm-' + (call.permission || 'auto')">
               {{ permLabel(call.permission) }}
@@ -30,23 +34,31 @@
               {{ call.duration_ms }}ms
             </span>
           </div>
-          <el-icon
-            v-if="call.status === 'running'"
-            class="trace-spinner"
-          ><Loading /></el-icon>
-          <el-icon
-            v-else-if="call.status === 'done'"
-            class="trace-status-done"
-          ><CircleCheckFilled /></el-icon>
-          <el-icon
-            v-else-if="call.status === 'error'"
-            class="trace-status-error"
-          ><CircleCloseFilled /></el-icon>
-          <el-icon
-            v-else
-            class="trace-expand"
-            :class="{ rotated: call._expanded }"
-          ><ArrowDown /></el-icon>
+          <div class="trace-item-right">
+            <el-icon
+              v-if="call.status === 'running'"
+              class="trace-spinner"
+            ><Loading /></el-icon>
+            <el-icon
+              v-else-if="call.status === 'done'"
+              class="trace-status-done"
+            ><CircleCheckFilled /></el-icon>
+            <el-icon
+              v-else-if="call.status === 'error'"
+              class="trace-status-error"
+            ><CircleCloseFilled /></el-icon>
+            <el-icon
+              v-else-if="call.status === 'unverified'"
+              class="trace-status-unverified"
+            ><WarningFilled /></el-icon>
+            <!-- 有明细时必须给出可展开的提示：以前"已完成"只显示一个对勾，
+                 用户根本不知道这一行能点开——参数、结果和正文改动对比就这么被藏住了 -->
+            <el-icon
+              v-if="hasDetail(call)"
+              class="trace-expand"
+              :class="{ rotated: call._expanded }"
+            ><ArrowDown /></el-icon>
+          </div>
         </div>
 
         <div v-if="call._expanded" class="trace-detail">
@@ -58,6 +70,12 @@
             <span class="trace-section-label">结果：</span>
             <pre class="trace-pre">{{ fmtResult(call.result) }}</pre>
           </div>
+          <!-- 正文改动的前后对比：像审代码一样看"改了哪几句" -->
+          <DiffCard
+            v-if="call.diff"
+            :diff="call.diff"
+            :title="call.diff_title || '正文修改前后对比'"
+          />
         </div>
       </div>
 
@@ -71,16 +89,21 @@
 <script setup lang="ts">
 import { ref, computed } from 'vue'
 import {
-  Monitor, ArrowDown, Loading, CircleCheckFilled, CircleCloseFilled,
+  Monitor, ArrowDown, Loading, CircleCheckFilled, CircleCloseFilled, WarningFilled,
 } from '@element-plus/icons-vue'
+import DiffCard from '@/components/chat/DiffCard.vue'
+import type { DiffReport } from '@/components/chat/DiffCard.vue'
 
 export interface ToolCall {
   tool_name: string
   permission?: 'auto' | 'confirm' | 'double_confirm'
-  status: 'running' | 'done' | 'error'
+  status: 'running' | 'done' | 'error' | 'unverified'
   args?: Record<string, any>
   result?: string
   duration_ms?: number
+  /** 正文改动的前后对比（写入类工具的回执里带） */
+  diff?: DiffReport
+  diff_title?: string
   _expanded?: boolean
 }
 
@@ -95,8 +118,11 @@ const expanded = ref(true)
 const summaryTag = computed(() => {
   const hasError = props.calls.some(c => c.status === 'error')
   const hasRunning = props.calls.some(c => c.status === 'running')
+  const hasUnverified = props.calls.some(c => c.status === 'unverified')
   if (hasRunning) return 'warning' as const
   if (hasError) return 'danger' as const
+  // 写操作可能已落库但没核验：既不是成功也不是失败，用警告色区分出来
+  if (hasUnverified) return 'warning' as const
   return 'info' as const
 })
 
@@ -106,6 +132,13 @@ function permLabel(perm?: string) {
     case 'confirm': return '!'
     default: return 'A'
   }
+}
+
+/** 这一行是否有点开才能看到的明细（参数 / 结果 / 改动对比）。 */
+function hasDetail(call: ToolCall) {
+  if (call.diff) return true
+  if (call.result) return true
+  return Boolean(call.args && Object.keys(call.args).length > 0)
 }
 
 function fmtJson(obj: any) {
@@ -180,6 +213,10 @@ function fmtResult(result: string) {
   background: rgba(245, 158, 11, 0.06);
 }
 
+.trace-item.unverified {
+  background: rgba(245, 158, 11, 0.06);
+}
+
 .trace-item-header {
   display: flex;
   justify-content: space-between;
@@ -187,6 +224,18 @@ function fmtResult(result: string) {
   padding: var(--sc-space-xs) var(--sc-space-md);
   cursor: pointer;
   min-height: 32px;
+  transition: background var(--sc-transition-fast);
+}
+
+/* 悬停反馈：让"这一行能点开"变得可见（否则只有对勾，用户不会去点） */
+.trace-item-header:hover {
+  background: var(--sc-bg-hover);
+}
+
+.trace-item-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .trace-item-left {
@@ -250,6 +299,10 @@ function fmtResult(result: string) {
 
 .trace-status-error {
   color: var(--sc-danger);
+}
+
+.trace-status-unverified {
+  color: var(--sc-warning);
 }
 
 @keyframes spin {

@@ -198,6 +198,7 @@ import { useEntityStore } from '@/stores/entity'
 import { useGeneration } from '@/composables/useGeneration'
 import { writingAssistApi } from '@/api/writingAssist'
 import { useUndoRedo } from '@/composables/useUndoRedo'
+import { countWords } from '@/utils/wordCount'
 import { useAnalytics } from '@/composables/useAnalytics'
 import ChapterList from '@/components/writing/ChapterList.vue'
 import MarkdownEditor from '@/components/writing/MarkdownEditor.vue'
@@ -274,10 +275,7 @@ watch(editorContent, (newVal) => {
   debouncedAutoSave(newVal)
 })
 
-const wordCount = computed(() => {
-  const text = editorContent.value || ''
-  return (text.match(/[一-鿿]/g) || []).length + (text.match(/[a-zA-Z]+/g) || []).length
-})
+const wordCount = computed(() => countWords(editorContent.value || ''))
 
 const reviewScore = computed(() => {
   if (!reviewStore.reviewResult?.overall_score) return 0

@@ -134,6 +134,27 @@
               </div>
             </div>
 
+            <!-- 上次计划（服务端持久化，跨轮可见）：没有待确认计划时显示。
+                 计划存在 checkpoint 里，刷新页面/切回会话后仍能看到做到哪一步，
+                 而不是只剩聊天记录 -->
+            <div
+              v-if="!activePlan && !sending && persistedSteps.length"
+              class="ai-plan persisted-plan"
+            >
+              <div class="plan-header-text">
+                <span>上次计划 · {{ persistedSummary }}</span>
+                <el-button link size="small" @click="dismissPersistedPlan">隐藏</el-button>
+              </div>
+              <PlanCard
+                v-for="(step, si) in persistedSteps"
+                :key="si"
+                :step-number="step.step || si + 1"
+                :title="step.description || step.tool || `步骤 ${si + 1}`"
+                :description="stepDetail(step)"
+                :status="step.state"
+              />
+            </div>
+
             <!-- 工具调用追踪 -->
             <ToolCallTrace v-if="toolCalls.length > 0" :calls="toolCalls" />
 
@@ -160,6 +181,12 @@
               :loading="sending"
               @click="handleSend"
             />
+            <el-button
+              v-if="sending"
+              type="danger"
+              plain
+              @click="handleStop"
+            >停止</el-button>
           </div>
         </div>
       </div>
@@ -200,8 +227,90 @@ let thinkTimer: ReturnType<typeof setInterval> | null = null
 
 const toolCalls = ref<ToolCall[]>([])
 const activePlan = ref<any>(null)
+
+/**
+ * 把服务端给的 tool_trace 追加到工具调用轨迹里。
+ * 后端以前只返回工具**名字**列表，轨迹面板因此一直是空的；
+ * 现在带上入参（裁剪过）和结果摘要，展开就能看出"传了什么、返回了什么"。
+ */
+function pushToolTrace(trace: any) {
+  if (!Array.isArray(trace) || !trace.length) return
+  for (const item of trace) {
+    toolCalls.value.push({
+      tool_name: item?.tool || '未知工具',
+      permission: 'auto',
+      status: normalizeTraceStatus(item?.status),
+      args: item?.args || {},
+      result: item?.result_excerpt || '',
+      // 写正文的工具回执里带前后对比：用户要能像审代码一样看改了什么
+      diff: item?.diff,
+      diff_title: item?.diff
+        ? `第 ${item?.args?.chapter_number ?? currentChapterNum.value ?? '?'} 章 · 修改前后对比`
+        : undefined,
+      // 有对比就默认展开：改完正文最想立刻看到"改了哪几句"，不该让用户猜着去点
+      _expanded: Boolean(item?.diff),
+    })
+  }
+}
+
+function normalizeTraceStatus(status?: string): ToolCall['status'] {
+  switch (status) {
+    case 'running': return 'running'
+    case 'error': return 'error'
+    case 'unverified': return 'unverified'
+    default: return 'done'
+  }
+}
+
+// ── 上次计划（服务端持久化）──
+// 计划存在 LangGraph checkpoint 里：刷新页面、切走再回来都能看到上一轮做到哪一步
+const persistedPlanHidden = ref(false)
+
+const persistedSteps = computed<any[]>(() => {
+  if (persistedPlanHidden.value) return []
+  const plan: any = convStore.persistedPlan
+  return plan?.has_plan ? (plan.steps || []) : []
+})
+
+const persistedSummary = computed(() => {
+  const plan: any = convStore.persistedPlan
+  if (!plan?.has_plan) return ''
+  const p = plan.progress || {}
+  const parts = [`${p.total || 0} 步`]
+  if (p.completed) parts.push(`完成 ${p.completed}`)
+  if (p.error) parts.push(`失败 ${p.error}`)
+  if (p.unverified) parts.push(`待核验 ${p.unverified}`)
+  if (p.pending) parts.push(`未执行 ${p.pending}`)
+  const flags = plan.flags || {}
+  if (flags.awaiting_approval) parts.push('等待确认')
+  if (flags.stop_requested) parts.push('已停止')
+  if (flags.budget_exceeded) parts.push('超预算暂停')
+  if (flags.plan_degraded) parts.push('计划降级')
+  return parts.join(' · ')
+})
+
+function stepDetail(step: any): string {
+  const lines: string[] = []
+  const stateLabel: Record<string, string> = {
+    pending: '未执行', completed: '已完成', error: '出错', unverified: '待核验（可能已写入，请先核对正文）',
+  }
+  lines.push(`状态：${stateLabel[step.state] || step.state || '未知'}${step.tool ? `　工具：${step.tool}` : ''}`)
+  // 关键参数（目标章节等）：不给的话用户看不出动的是哪一章
+  if (step.arg_hint) lines.push(`目标：${step.arg_hint}`)
+  if (step.result_excerpt) lines.push(step.result_excerpt)
+  return lines.join('\n')
+}
+
+function dismissPersistedPlan() {
+  persistedPlanHidden.value = true
+}
+
 const projectId = computed(() => route.params.id as string || '')
 const projectTitle = ref('')
+
+// 当前查看的章节：随消息带给后端（用户说"改正文"却没指明章节时，规划器据此消歧）
+const currentChapterNum = computed(() => route.params.chapterNum as string | undefined)
+watch(currentChapterNum, (val) => convStore.setCurrentChapter(val), { immediate: true })
 
 // 对话历史列表
 const showHistory = ref(false)
@@ -218,6 +327,8 @@ const hints = [
 function open() {
   visible.value = true
   loadHistoryList()
+  // 打开面板就把上次的计划取回来（刷新页面后也还在）
+  if (convStore.sessionId) convStore.loadPlan()
   nextTick(() => {
     scrollToBottom()
     if (panelRef.value) trap(panelRef.value)
@@ -245,6 +356,10 @@ async function handleSend() {
   if (!text || sending.value) return
   inputText.value = ''
   sending.value = true
+  // 新一轮开始：上次计划的"隐藏"标记复位（新计划跑完后要重新可见）
+  persistedPlanHidden.value = false
+  // 轨迹按轮清空：上一轮的工具调用留在面板里会让人以为是本轮做的
+  toolCalls.value = []
   thinkState.value = 'thinking'
   currentTool.value = ''
   thinkElapsed.value = 0
@@ -255,6 +370,7 @@ async function handleSend() {
       await convStore.createConversation(projectId.value, '')
     }
     // 走流式：用户能看到"在理解什么 / 打算怎么做 / 哪一步失败"
+    // 带上当前章节：用户说"改正文"却没指明章节时，规划器据此消歧（否则会猜，曾猜中空的第 11 章）
     await convStore.sendMessageStream(text, (event: any) => {
       if (event.type === 'intent') {
         currentTool.value = `理解需求：${event.data?.intent || ''}`
@@ -269,6 +385,9 @@ async function handleSend() {
         if (activePlan.value && idx >= 0 && idx < (activePlan.value.steps?.length || 0)) {
           activePlan.value.steps[idx].status = event.data?.status || 'completed'
         }
+        pushToolTrace(event.data?.tool_trace)
+      } else if (event.type === 'stopped') {
+        currentTool.value = '已停止'
       } else if (event.type === 'error') {
         currentTool.value = ''
         ElMessage.error('执行失败：' + (event.data?.message || '未知错误'))
@@ -289,6 +408,16 @@ function scrollToBottom() {
   scrollAnchor.value?.scrollIntoView({ behavior: 'smooth' })
 }
 
+// 运行中打断：请求后端在节点边界停下（服务端会给出"停在哪一步"的确定性文案）
+async function handleStop() {
+  currentTool.value = '正在停止…'
+  try {
+    await convStore.stopTurn()
+  } catch (e: any) {
+    ElMessage.warning('停止请求发送失败：' + (e.message || '未知错误'))
+  }
+}
+
 // ── 对话历史 ──
 async function loadHistoryList() {
   if (!projectId.value) return
@@ -305,6 +434,9 @@ async function loadHistoryList() {
 
 async function switchConversation(sid: string) {
   showHistory.value = false
+  persistedPlanHidden.value = false
+  // 轨迹属于上一个会话：不清空会把旧会话的正文修改对比显示到新会话里
+  toolCalls.value = []
   try {
     await convStore.loadHistory(sid)
   } catch {
@@ -314,6 +446,8 @@ async function switchConversation(sid: string) {
 
 async function newConversation() {
   showHistory.value = false
+  persistedPlanHidden.value = false
+  toolCalls.value = []
   if (projectId.value) {
     await convStore.createConversation(projectId.value, '')
     loadHistoryList()
@@ -358,6 +492,7 @@ function updateActivePlan() {
 async function handleConfirm() {
   if (!pendingProposal.value || sending.value) return
   sending.value = true
+  toolCalls.value = []  // 新一次执行：清掉上一轮轨迹
   thinkState.value = 'generating'
   currentTool.value = '正在执行计划...'
   try {
@@ -375,6 +510,7 @@ async function handleConfirm() {
         if (idx >= 0 && idx < (activePlan.value.steps?.length || 0)) {
           activePlan.value.steps[idx].status = event.data?.status || 'completed'
         }
+        pushToolTrace(event.data?.tool_trace)
       } else if (event.type === 'error') {
         // 执行失败要落到具体步骤上，而不是让计划一直停在"执行中"
         currentTool.value = ''
@@ -409,6 +545,20 @@ async function handleReject() {
     scrollToBottom()
   }
 }
+
+// 刷新页面/切回会话后，从持久化计划里把上一轮的工具调用轨迹恢复出来
+// （轨迹随计划进了 checkpoint；只在当前面板为空时恢复，避免和实时事件重复）
+watch(() => convStore.persistedPlan, (plan: any) => {
+  if (!plan?.has_plan || toolCalls.value.length) return
+  for (const step of plan.steps || []) pushToolTrace(step.tool_trace)
+}, { flush: 'post' })
+
+// 会话一换，轨迹必须清空：否则新会话会显示上一个会话的工具调用与正文改动对比
+// （上面的"为空才恢复"判断也让旧轨迹把新会话的恢复挡掉）
+watch(() => convStore.sessionId, () => {
+  toolCalls.value = []
+  persistedPlanHidden.value = false
+})
 
 // 监听项目变化
 watch(() => projectId.value, (id, oldId) => {
@@ -655,10 +805,24 @@ onUnmounted(() => {
 }
 
 .plan-header-text {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sc-space-sm);
   font-size: var(--sc-font-size-caption);
   font-weight: 600;
   color: var(--sc-text-primary);
   margin-bottom: var(--sc-space-xs);
+}
+
+/* 上次计划（跨轮可见）比当前计划弱一档：它是回顾信息，不是待办 */
+.persisted-plan {
+  opacity: 0.92;
+}
+
+.persisted-plan .plan-header-text {
+  color: var(--sc-text-secondary);
+  font-weight: 500;
 }
 
 .plan-actions {

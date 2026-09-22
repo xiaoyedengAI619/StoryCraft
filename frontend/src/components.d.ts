@@ -11,6 +11,7 @@ declare module 'vue' {
     AppHeader: typeof import('./components/layout/AppHeader.vue')['default']
     AppSidebar: typeof import('./components/layout/AppSidebar.vue')['default']
     ChapterList: typeof import('./components/writing/ChapterList.vue')['default']
+    DiffCard: typeof import('./components/chat/DiffCard.vue')['default']
     ElAlert: typeof import('element-plus/es')['ElAlert']
     ElAside: typeof import('element-plus/es')['ElAside']
     ElBadge: typeof import('element-plus/es')['ElBadge']

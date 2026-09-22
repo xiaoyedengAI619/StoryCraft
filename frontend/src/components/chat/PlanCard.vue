@@ -40,7 +40,7 @@ import { ArrowDown, WarningFilled } from '@element-plus/icons-vue'
 import type { TagType } from '@/types'
 
 export interface PlanStepStatus {
-  status: 'pending' | 'in_progress' | 'completed' | 'error'
+  status: 'pending' | 'in_progress' | 'completed' | 'error' | 'unverified'
   progress?: number  // 0-100
 }
 
@@ -48,7 +48,7 @@ const props = withDefaults(defineProps<{
   stepNumber: number
   title: string
   description?: string
-  status?: 'pending' | 'in_progress' | 'completed' | 'error'
+  status?: 'pending' | 'in_progress' | 'completed' | 'error' | 'unverified'
   progress?: number
   errorMsg?: string
 }>(), {
@@ -64,6 +64,8 @@ const statusTag = computed<{ type: TagType; label: string } | null>(() => {
     case 'in_progress': return { type: 'warning', label: '执行中' }
     case 'completed': return { type: 'success', label: '已完成' }
     case 'error': return { type: 'danger', label: '出错' }
+    // 写操作可能已落库但没回读到确认：既不能显示"已完成"，也不能显示"出错"
+    case 'unverified': return { type: 'warning', label: '待核验' }
     default: return null
   }
 })
@@ -154,14 +156,18 @@ function toggleExpand() {
 }
 
 @keyframes expandIn {
-  from { opacity: 0; max-height: 0; }
-  to { opacity: 1; max-height: 200px; }
+  /* 只做淡入+位移：以前用 max-height 收尾会写死在 200px，
+     步骤详情（目标参数 + 结果摘要）超过这个高度会被裁掉 */
+  from { opacity: 0; transform: translateY(-2px); }
+  to { opacity: 1; transform: none; }
 }
 
 .plan-desc {
   font-size: var(--sc-font-size-small);
   color: var(--sc-text-secondary);
-  line-height: 1.6;
+  /* 详情是多行的（状态 / 目标 / 结果各一行），必须保留换行 */
+  white-space: pre-line;
+  overflow-wrap: anywhere;
 }
 
 .plan-error {

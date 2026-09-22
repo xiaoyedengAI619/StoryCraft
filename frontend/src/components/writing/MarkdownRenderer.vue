@@ -7,6 +7,7 @@ import { computed } from 'vue'
 import { marked } from 'marked'
 import hljs from 'highlight.js'
 import 'highlight.js/styles/github-dark.css'
+import { sanitizeHtml, escapeHtml } from '@/utils/sanitizeHtml'
 
 const props = withDefaults(defineProps<{
   content: string
@@ -23,17 +24,19 @@ const renderedHtml = computed(() => {
     if (props.enableHighlight && infostring && hljs.getLanguage(infostring)) {
       try {
         const highlighted = hljs.highlight(code, { language: infostring }).value
-        return `<pre><code class="hljs language-${infostring}">${highlighted}</code></pre>`
+        return `<pre><code class="hljs language-${escapeHtml(infostring)}">${highlighted}</code></pre>`
       } catch {}
     }
     if (props.enableHighlight) {
       const highlighted = hljs.highlightAuto(code).value
       return `<pre><code class="hljs">${highlighted}</code></pre>`
     }
-    return `<pre><code>${code}</code></pre>`
+    // 代码原文必须转义：以前直接拼进 HTML，正文里的 `<` 会被当成标签解析
+    return `<pre><code>${escapeHtml(code)}</code></pre>`
   }
 
-  return marked.parse(props.content, { breaks: true, renderer }) as string
+  // 统一消毒：模型输出 / 导入正文都是不可信输入，不能直接进 v-html
+  return sanitizeHtml(marked.parse(props.content, { breaks: true, renderer }) as string)
 })
 </script>
 

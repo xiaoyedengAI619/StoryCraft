@@ -16,10 +16,51 @@
   --el-border-color: var(--sc-border);
   --el-border-color-light: var(--sc-border-light);
   --el-border-color-lighter: var(--sc-border-light);
+  /* 输入框/空白填充：EP 深色自带 #141414，与项目卡片 #1A1F2E 不同源，
+     实测在 AI 面板里输入框明显比卡片更"冷黑"，这里统一到项目调色板 */
+  --el-fill-color-blank: var(--sc-bg-card);
+  --el-fill-color: var(--sc-bg-hover);
+  --el-fill-color-light: var(--sc-bg-hover);
+  --el-fill-color-lighter: var(--sc-bg-hover);
+  --el-fill-color-dark: var(--sc-bg-hover);
+  --el-fill-color-darker: var(--sc-bg-hover);
+  --el-border-color-extra-light: var(--sc-border-light);
+  --el-border-color-dark: var(--sc-border);
+  --el-border-color-darker: var(--sc-border);
   --el-border-radius-base: var(--sc-radius-md);
   --el-border-radius-small: var(--sc-radius-sm);
   --el-font-size-base: var(--sc-font-size-body);
   --el-font-family: var(--sc-font-sans);
+}
+
+/* 暗色下必须再声明一遍：Element Plus 的 dark css-vars 定义在 `html.dark` 下，
+   特异性 (0,1,1) 高于 `:root` (0,1,0)，只写在 :root 里的映射会被它整片压掉——
+   实测输入框底色仍是 EP 自带的 #141414，而不是项目卡片色。本文件在 EP 之后引入，
+   同特异性下靠顺序取胜，因此这里用 html.dark 覆盖。 */
+html.dark {
+  --el-color-primary: var(--sc-primary);
+  --el-color-primary-light-3: var(--sc-primary-light);
+  --el-color-primary-dark-2: var(--sc-primary-dark);
+  --el-bg-color: var(--sc-bg-base);
+  --el-bg-color-page: var(--sc-bg-base);
+  --el-bg-color-overlay: var(--sc-bg-card);
+  --el-text-color-primary: var(--sc-text-primary);
+  --el-text-color-regular: var(--sc-text-secondary);
+  --el-text-color-secondary: var(--sc-text-secondary);
+  --el-text-color-placeholder: var(--sc-text-placeholder);
+  --el-text-color-disabled: var(--sc-text-disabled);
+  --el-border-color: var(--sc-border);
+  --el-border-color-light: var(--sc-border-light);
+  --el-border-color-lighter: var(--sc-border-light);
+  --el-border-color-extra-light: var(--sc-border-light);
+  --el-border-color-dark: var(--sc-border);
+  --el-border-color-darker: var(--sc-border);
+  --el-fill-color-blank: var(--sc-bg-card);
+  --el-fill-color: var(--sc-bg-hover);
+  --el-fill-color-light: var(--sc-bg-hover);
+  --el-fill-color-lighter: var(--sc-bg-hover);
+  --el-fill-color-dark: var(--sc-bg-hover);
+  --el-fill-color-darker: var(--sc-bg-hover);
 }
 
 /* ═══ 菜单 ═══ */
