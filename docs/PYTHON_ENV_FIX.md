@@ -49,20 +49,6 @@ UnicodeDecodeError: 'utf-8' codec can't decode byte 0xe6 in position 17461: inva
    pip install transformers importlib_metadata --no-cache-dir
    ```
 
-### 方案三：使用旧的 routes.py（临时绕过）
-
-如果暂时无法修复环境，可以使用旧的 `routes.py` 启动：
-
-```bash
-# 停止所有 Python 进程
-taskkill /F /IM python.exe
-
-# 使用旧的 routes.py 启动
-uvicorn app.api.routes:app --host 0.0.0.0 --port 8000 --reload
-```
-
-**注意**：旧的 `routes.py` 不包含新的路由（outline、chapter、entity、state），但项目管理功能可以正常使用。
-
 ## 验证修复
 
 启动后端后，运行测试：

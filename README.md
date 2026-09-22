@@ -47,7 +47,7 @@ StoryCraft 是一个**本地自托管**的 AI 长篇小说生成系统：用「�
 StoryCraft/
 ├── main.py                       # FastAPI 入口（lifespan 初始化所有服务）
 ├── app/
-│   ├── api/                      # 11 个路由模块，共 101 个端点
+│   ├── api/                      # 12 个路由模块，共 99 个端点
 │   │   ├── project_routes.py     # 项目 / 总纲 / 细纲生成
 │   │   ├── chapter_routes.py     # 章节 CRUD
 │   │   ├── chapter_stream_routes.py  # 章节流式生成（SSE）
@@ -80,9 +80,14 @@ StoryCraft/
 │   ├── core/                     # 编排与核心组件
 │   │   ├── plan_execute.py       # LangGraph Plan-and-Execute 图
 │   │   ├── react_executor.py     # ReAct 执行器（工具调用）
+│   │   ├── plan_view.py          # 计划/工具轨迹的只读视图（跨轮展示 + 规划器提示）
+│   │   ├── read_budget.py        # 读取/输出/轮次预算的唯一来源
+│   │   ├── user_references.py    # @第N章 / @角色名 引用解析与校验
+│   │   ├── turn_control.py       # 运行中打断（停止）标记
+│   │   ├── text_diff.py          # 正文改动前后对比（行级 + 行内字符级）
 │   │   ├── memory.py             # 三层记忆管理器
 │   │   ├── chapter_analyzer.py   # 章节分析（单次 LLM）
-│   │   ├── conflict_resolver.py  # 多 Agent 冲突裁决（P0–P3）
+│   │   ├── conflict_resolver.py  # 多 Agent 冲突裁决（P0–P3）+ 审查闸门（自动重写/硬阻断）
 │   │   ├── chapter_linter.py     # 章节 Lint
 │   │   └── json_parser.py / project_definition.py
 │   ├── rag/                      # 检索
@@ -91,11 +96,13 @@ StoryCraft/
 │   │   ├── hybrid_retriever.py   # BM25 + 向量 + RRF + CrossEncoder 重排
 │   │   ├── prompt_indexer.py / prompt_retriever.py
 │   │   └── reference_indexer.py / reference_retriever.py
-│   ├── tools/                    # 33 个 Agent 工具
+│   ├── tools/                    # 34 个 Agent 工具（L1=11 / L2=21 / L3=2）
 │   │   ├── registry.py           # 注册表 + Level 权限
+│   │   ├── results.py            # 机器回执（status 与展示文字分离）
 │   │   ├── query_tools.py        # Level 1 查询（11 个）
 │   │   ├── execute_tools.py      # Level 2 执行（14 个）
-│   │   └── manage_tools.py       # Level 2 管理（7 个）
+│   │   ├── manage_tools.py       # Level 2 管理（8 个）
+│   │   └── patch_tools.py        # Level 2 补丁式正文改写（1 个：apply_chapter_patch）
 │   ├── knowledge/                # 知识库与 Prompt 模板
 │   │   ├── prompt_manager.py / prompt_loader.py
 │   │   ├── genre_templates.py
@@ -121,7 +128,7 @@ StoryCraft/
 ├── alembic/                      # 数据库迁移
 ├── prompt/                       # Prompt 资产（169 个 .md）
 ├── scripts/                      # 启动 / 停服 / 模型下载
-├── tests/                        # pytest（25 个用例）
+├── tests/                        # pytest（用例数量以实际收集结果为准）
 └── data/                         # 运行时数据（SQLite / ChromaDB，已 gitignore）
     ├── storycraft.db
     └── chroma/
@@ -304,7 +311,20 @@ cd frontend && npx vue-tsc --noEmit
 | StoryDiagnosticsAgent | 故事健康诊断（人物消失/伏笔悬空/子剧情不均） | `app/agents/diagnostics.py` |
 
 编排层：`app/core/plan_execute.py`（LangGraph 图：意图分类 → 计划 → 校验 → 审批 → 执行 → 汇总）
-+ `app/core/react_executor.py`（工具调用），共 **33 个工具**按 Level 1/2/3 分级。
++ `app/core/react_executor.py`（工具调用），共 **34 个工具**按 Level 1/2/3 分级。
+
+**对话编排的护栏（harness 化）**：
+
+| 能力 | 落地位置 | 说明 |
+| --- | --- | --- |
+| 单轮预算护栏 | `app/core/read_budget.py` + `plan_execute.py` | 工具调用次数 / 墙钟超限即停在节点边界，并在汇报里说明停在哪一步 |
+| `@` 引用解析 | `app/core/user_references.py` | `@第3章`、`@角色名` 解析成硬约束；不存在时明确告知，不让模型猜 |
+| 运行中打断 | `app/core/turn_control.py` + `POST /conversations/{id}/stop` | 停止信号在节点边界生效，文案由服务端确定性生成 |
+| 计划持久化展示 | `app/core/plan_view.py` + `GET /conversations/{id}/plan` | 计划随 checkpoint 存留：刷新页面仍能看到上一轮每步状态 |
+| 工具调用轨迹 | `app/core/react_executor.py` + `plan_view.py` | 轨迹带**入参 + 结果摘要**，前端可展开；参数与正文按上限裁剪 |
+| 审查闸门 | `app/core/conflict_resolver.py` | 自动重写不再靠正则抠分数：读审查回执的结构化 `data` 裁决；OOC 明显是短板时硬阻断并交给用户 |
+| 目标不明确先反问 | `plan_execute.validate_plan_node` 检查 7 | 没说出"第N章"就写章节时，计划被换成一步反问，并明说"这一轮没有修改任何内容" |
+| 改动前后对比 | `app/core/text_diff.py` + `frontend/.../DiffCard.vue` | 写入类工具回执带 diff（绿增红删），轨迹里可展开；事后可用版本对比接口审阅任意两版 |
 
 ### 防幻觉机制
 
@@ -333,7 +353,7 @@ cd frontend && npx vue-tsc --noEmit
 
 ## 🔌 API 使用
 
-后端入口是仓库根目录的 `main:app`，所有业务端点挂在 `/api/v1` 下，共 **101 个端点**。
+后端入口是仓库根目录的 `main:app`，所有业务端点挂在 `/api/v1` 下，共 **99 个端点**。
 完整交互式文档见启动后的 http://localhost:8000/docs
 
 ### 创作主流程（按顺序调用）
@@ -385,8 +405,11 @@ curl -N -X POST "$BASE/projects/$PID/chapters/generate/stream" \
 ## 🧪 测试与质量
 
 ```bash
-# 后端单元测试（25 个用例）
+# 后端单元测试
 .venv\Scripts\python.exe -m pytest -q
+
+# 前端单元测试（19 个用例）
+cd frontend && npx vitest run
 
 # 前端类型检查
 cd frontend && npm run typecheck
@@ -402,7 +425,7 @@ cd frontend && npm run build
 ### 可讲的技术点
 
 - **多 Agent 编排**：LangGraph Plan-and-Execute（意图分类 → 计划 → 校验 → 人工审批 → 执行 → 汇总）
-  + ReAct 工具调用，33 个工具按 Level 1/2/3 分级授权
+  + ReAct 工具调用，34 个工具按 Level 1/2/3 分级授权
 - **检索链路**：本地多语言 embedding + BM25 + RRF 加权融合 + CrossEncoder 重排
 - **向量一致性**：统一 embedding provider 与归一化，避免同一集合内多套向量空间导致检索失效
 - **分块策略**：按 token 窗口（而非字符数）切分，避免超出模型窗口导致内容"索引不到"

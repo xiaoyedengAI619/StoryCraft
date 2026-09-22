@@ -83,10 +83,18 @@ async def test_scenario_requires_approval_and_entity_registration(scenario):
 
 
 async def test_scenario_validation_returns_self_healed_plan():
-    """校验阶段返回的必须是补全后的计划（否则执行阶段又漏掉实体注册）。"""
-    result = await validate_plan_node({"plan": SCENARIOS[0]["plan"], "plan_retry_count": 0})
+    """校验阶段返回的必须是补全后的计划（否则执行阶段又漏掉实体注册 / 质量审查）。"""
+    result = await validate_plan_node({
+        "plan": SCENARIOS[0]["plan"], "plan_retry_count": 0,
+        # 用户消息要一起给：场景里说了"第 3 章"，不给的话会被"没指明章节"的
+        # 反问拦截（那是真实会话才会有的分支）
+        "user_message": SCENARIOS[0]["message"],
+    })
     assert result["plan_valid"] is True
-    assert [s["tool"] for s in result["plan"]][-1] == "extract_entities"
+    tools = [s["tool"] for s in result["plan"]]
+    # 写正文后，实体注册与质量审查都由代码补齐（一步只执行一个工具，不能靠"合并步骤"）
+    assert "extract_entities" in tools
+    assert tools[-1] == "review_chapter_quality"
 
 
 # ── 失败传播与静默失败 ──

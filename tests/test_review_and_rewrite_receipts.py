@@ -10,6 +10,7 @@ from app.agents.quality import QualityAgent
 from app.core.react_executor import ReActExecutor
 from app.tools.execute_tools import review_chapter_quality
 from app.tools.query_tools import set_services
+from app.tools.results import display_text
 
 
 async def test_review_formats_real_agent_dimension_shape():
@@ -19,12 +20,14 @@ async def test_review_formats_real_agent_dimension_shape():
     result = QualityAgent._parse_response(json.dumps({"overall_score": 81, "dimensions": dimensions}), 1)
     set_services({"quality_agent": SimpleNamespace(analyze=AsyncMock(return_value=result))})
     try:
-        text = await review_chapter_quality.ainvoke({"project_id": "p", "chapter_number": 1, "chapter_content": "正文"})
-        assert "总分: 81/100" in text
-        assert "爽点: 81" in text and "追读力: 81" in text
-        assert "失败" not in text
+        raw = await review_chapter_quality.ainvoke({"project_id": "p", "chapter_number": 1, "chapter_content": "正文"})
     finally:
         set_services({})
+    # 回执是给机器判状态用的 JSON；用户看到的是里面的 message
+    text = display_text(raw)
+    assert "总分: 81/100" in text
+    assert "爽点: 81" in text and "追读力: 81" in text
+    assert "失败" not in text
 
 
 async def test_review_error_is_not_reported_as_zero_score_success():
@@ -53,7 +56,7 @@ async def test_rewrite_requires_successful_save_receipt(receipt, expected):
     messages.append(AIMessage(content="改写完成"))
     agent = SimpleNamespace(ainvoke=AsyncMock(return_value={"messages": messages}))
     executor = ReActExecutor(None)
-    executor._build_agent = lambda level: agent
+    executor._build_agent = lambda level, **kwargs: agent
     result = await executor._execute_with_react("p", {
         "tool": "update_chapter_content", "args": {"chapter_number": 1},
         "description": "加强对话", "permission_level": 2,
@@ -106,11 +109,12 @@ async def test_review_renders_non_scalar_shapes_without_reporting_failure():
     )
     set_services({"quality_agent": SimpleNamespace(analyze=AsyncMock(return_value=result))})
     try:
-        text = await review_chapter_quality.ainvoke(
+        raw = await review_chapter_quality.ainvoke(
             {"project_id": "p", "chapter_number": 1, "chapter_content": "正文"}
         )
     finally:
         set_services({})
+    text = display_text(raw)
     assert "总分: 81/100" in text
     assert "节奏: 75" in text
     assert "审查失败" not in text

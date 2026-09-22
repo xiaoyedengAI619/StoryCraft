@@ -3,8 +3,10 @@
 Chapter 表没有 content 列——正文只存在 .md 文件里。原实现直接覆盖文件且不留快照，
 于是"改一次旧稿永久消失"；写入中途崩溃还会留下半截章节。
 """
+import os
 import shutil
 import tempfile
+import warnings
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -12,6 +14,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 # 必须在 chdir 之前导入：AIConfig 在导入时按 cwd 读 .env，切目录后会找不到
+from app.core.word_count import count_words
 from app.services.chapter_generator import ChapterGenerator
 
 
@@ -26,7 +29,13 @@ def workdir(monkeypatch):
     try:
         yield path
     finally:
+        # 用例通过 monkeypatch.chdir 把 CWD 切进了临时目录，而 monkeypatch 的回退发生在
+        # 依赖它的本 fixture 之后；Windows 删不掉仍被当作 CWD 的目录，rmtree 会静默失败，
+        # 于是每跑一次就漏一个 sc_snapshot_*（实测曾累计 44 个）。所以先自己切走。
+        os.chdir(base.parent)
         shutil.rmtree(path, ignore_errors=True)
+        if path.exists():
+            warnings.warn(f"临时目录未能清理，请手动删除: {path}", RuntimeWarning, stacklevel=2)
 
 
 class _FakeQuery:
@@ -46,6 +55,9 @@ class _FakeQuery:
 
     def first(self):
         return self._items[0] if self._items else None
+
+    def all(self):
+        return list(self._items)
 
 
 class _FakeSession:
@@ -96,12 +108,51 @@ def _chapter_row(chapter_id: str, project_id: str, chapter_number: int):
     return Chapter(chapter_id, project_id, chapter_number)
 
 
+class ChapterVersion:
+    """类名必须与真实 ORM 模型同名（见上）。"""
+
+    def __init__(self, version_id: str, chapter_id: str, project_id: str,
+                 chapter_number: int, version_number: int, content: str):
+        self.version_id = version_id
+        self.chapter_id = chapter_id
+        self.project_id = project_id
+        self.chapter_number = chapter_number
+        self.version_number = version_number
+        self.content = content
+        self.word_count = len(content)
+        self.change_summary = ""
+        self.created_at = None
+
+
+def _version_row(number: int, content: str, chapter_id: str = "chapter_v") -> ChapterVersion:
+    return ChapterVersion(f"ver_{number}", chapter_id, "p", 1, number, content)
+
+
 def _generator(store: dict):
     gen = ChapterGenerator.__new__(ChapterGenerator)
     gen.db = _FakeDB(store)
     # 卷归属不属于本用例关注点，直接短路（真实实现依赖 volume_manager）
     gen._resolve_volume_id = AsyncMock(return_value=None)
     return gen
+
+
+async def test_stale_revision_does_not_overwrite_editor_save(workdir, monkeypatch):
+    from app.core.read_budget import chapter_revision
+
+    monkeypatch.chdir(workdir)
+    row = _chapter_row("chapter_revision", "p", 1)
+    store = {"rows": [row]}
+    gen = _generator(store)
+    await gen.update_chapter(row.chapter_id, "原来的正文")
+    path = Path(row.file_path)
+    old_revision = chapter_revision(path.read_text(encoding="utf-8"))
+    await gen.update_chapter(row.chapter_id, "用户后来保存的正文")
+    with pytest.raises(ValueError, match="章节已被修改"):
+        await gen.update_chapter(row.chapter_id, "基于旧稿的补丁", expected_revision=old_revision)
+    assert "用户后来保存的正文" in path.read_text(encoding="utf-8")
+    fresh_revision = chapter_revision(path.read_text(encoding="utf-8"))
+    await gen.update_chapter(row.chapter_id, "基于新稿的补丁", expected_revision=fresh_revision)
+    assert "基于新稿的补丁" in path.read_text(encoding="utf-8")
 
 
 @pytest.mark.asyncio
@@ -239,3 +290,103 @@ async def test_editor_snapshot_is_persisted_with_real_sqlite(workdir):
             assert version.content == "旧正文"
     finally:
         db.close()
+
+
+# ── 回退到指定版本（找回被误覆盖的正文）──
+
+
+def _rollback_fixture(workdir, monkeypatch, current: str, versions: list[ChapterVersion]):
+    monkeypatch.chdir(workdir)
+    chapters_dir = workdir / "projects" / "p" / "chapters"
+    chapters_dir.mkdir(parents=True, exist_ok=True)
+    chapter_file = chapters_dir / "chapter_0001.md"
+    chapter_file.write_text(current, encoding="utf-8")
+
+    chapter = _chapter_row("chapter_v", "p", 1)
+    chapter.file_path = str(chapter_file)
+    chapter.status = "completed"
+    store = {"rows": [chapter, *versions]}
+    return _generator(store), chapter, chapter_file, store
+
+
+@pytest.mark.asyncio
+async def test_rollback_restores_named_version(workdir, monkeypatch):
+    """默认回退只会把"最新版本"写回去——事故里最新版本恰恰是截断稿，
+    所以要找回原文必须能指定版本号。"""
+    original = "# 第 1 章\n\n" + "原文" * 100
+    truncated = "# 第 1 章\n\n" + "截断稿" * 20
+    gen, chapter, chapter_file, store = _rollback_fixture(
+        workdir, monkeypatch, truncated,
+        [_version_row(1, original), _version_row(2, truncated)],
+    )
+
+    result = await gen.rollback_chapter("p", 1, reason="找回被截断的正文", version_number=1)
+
+    assert result["rollback_to_version"] == 1
+    # 字数走全站统一口径（正文字符数，不含 `# 标题` 行）：回退后再存文件长度会让
+    # 这一处显示的"字数"比其他入口多出一行标题
+    assert result["word_count"] == count_words(original)
+    assert chapter_file.read_text(encoding="utf-8") == original
+    assert chapter.word_count == count_words(original)
+    # 找回内容不是在标记"这章要重写"：状态保持不变
+    assert chapter.status == "completed"
+    # 回退前的正文必须留档，回退本身也可回退
+    backup = [v for v in store["rows"] if type(v).__name__ == "ChapterVersion"
+              and v.version_number == result["backup_version"]]
+    assert backup and backup[0].content == truncated
+
+
+@pytest.mark.asyncio
+async def test_rollback_without_version_keeps_legacy_behavior(workdir, monkeypatch):
+    original = "原稿正文"
+    truncated = "截断稿正文"
+    gen, chapter, chapter_file, _store = _rollback_fixture(
+        workdir, monkeypatch, truncated,
+        [_version_row(1, original), _version_row(2, truncated)],
+    )
+
+    result = await gen.rollback_chapter("p", 1, reason="回退")
+
+    assert result["rollback_to_version"] == 2  # 最新版本
+    assert chapter_file.read_text(encoding="utf-8") == truncated
+    assert chapter.status == "draft"
+
+
+@pytest.mark.asyncio
+async def test_rollback_unknown_version_lists_available(workdir, monkeypatch):
+    gen, _chapter, chapter_file, _store = _rollback_fixture(
+        workdir, monkeypatch, "当前正文", [_version_row(1, "原稿"), _version_row(2, "第二版")],
+    )
+
+    with pytest.raises(ValueError) as exc:
+        await gen.rollback_chapter("p", 1, reason="回退", version_number=9)
+
+    message = str(exc.value)
+    assert "没有 v9 版本" in message
+    assert "v1(2字)" in message and "v2(3字)" in message
+    # 报错时不能改动正文
+    assert chapter_file.read_text(encoding="utf-8") == "当前正文"
+
+
+@pytest.mark.asyncio
+async def test_rollback_tool_passes_version_number(workdir, monkeypatch):
+    from app.tools.manage_tools import rollback_chapter as rollback_tool
+    from app.tools.query_tools import set_services
+
+    original = "# 第 1 章\n\n" + "原文" * 50
+    gen, _chapter, chapter_file, _store = _rollback_fixture(
+        workdir, monkeypatch, "截断稿",
+        [_version_row(1, original), _version_row(2, "截断稿")],
+    )
+    set_services({"chapter_generator": gen})
+    try:
+        text = await rollback_tool.ainvoke({
+            "project_id": "p", "chapter_number": 1, "reason": "找回正文", "version_number": 1,
+        })
+    finally:
+        set_services({})
+
+    assert "回退到版本: v1" in text
+    assert f"当前字数: {count_words(original)}" in text
+    assert "已备份为 v3" in text
+    assert chapter_file.read_text(encoding="utf-8") == original

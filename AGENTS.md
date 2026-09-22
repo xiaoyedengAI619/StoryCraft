@@ -21,7 +21,7 @@
 - AI 模型：DeepSeek API（模型名取自 .env 的 DEEPSEEK_MODEL，未配置时回退 deepseek-flash；
   思考模式默认关闭，见 app/llm/llm_client.py 的 deepseek_request_options）
 - Agent 编排：LangGraph (Plan-and-Execute)
-- 工具系统：33-tool ReAct（TOOL_REGISTRY 实测：Level 1 = 11 / Level 2 = 20 / Level 3 = 2）
+- 工具系统：34-tool ReAct（TOOL_REGISTRY 实测：Level 1 = 11 / Level 2 = 21 / Level 3 = 2）
 
 **前端** (Vue 3 + TypeScript):
 - 框架：Vue 3 + Vite
@@ -96,8 +96,13 @@ StoryCraft/
 │   ├── core/                   # 核心组件
 │   │   ├── plan_execute.py     # LangGraph Plan-and-Execute
 │   │   ├── react_executor.py   # ReAct 执行器
+│   │   ├── plan_view.py        # 计划/工具轨迹的只读视图（跨轮展示 + 规划器提示）
+│   │   ├── read_budget.py      # 读取/输出/轮次预算的唯一来源
+│   │   ├── user_references.py  # @第N章 / @角色名 引用解析与校验
+│   │   ├── turn_control.py     # 运行中打断（停止）标记
+│   │   ├── text_diff.py        # 正文改动的前后对比（行级 + 行内字符级）
 │   │   ├── memory.py           # 三层记忆管理
-│   │   ├── conflict_resolver.py # 多 Agent 冲突裁决（⚠️ 当前零调用，尚未接线，见下方"已知问题"）
+│   │   ├── conflict_resolver.py # 多 Agent 冲突裁决 + 审查闸门（已接线，见下方"审查闸门"）
 │   │   ├── permission_manager.py
 │   │   └── chapter_linter.py   # 章节 Lint
 │   ├── rag/                    # RAG 引擎
@@ -107,11 +112,12 @@ StoryCraft/
 │   │   ├── prompt_retriever.py # Prompt 检索
 │   │   ├── reference_indexer.py   # 参考资料索引
 │   │   └── reference_retriever.py # 参考资料检索
-│   ├── tools/                  # 33 个 LangChain Tool（TOOL_REGISTRY 实测）
+│   ├── tools/                  # 34 个 LangChain Tool（TOOL_REGISTRY 实测：L1=11/L2=21/L3=2）
 │   │   ├── registry.py         # 工具注册表
 │   │   ├── query_tools.py      # Level 1: 查询 (11 个)
 │   │   ├── execute_tools.py    # Level 2: 执行 (14 个，delete_chapter 为 L3)
-│   │   └── manage_tools.py     # Level 2: 管理 (8 个，rollback_chapter 为 L3)
+│   │   ├── manage_tools.py     # Level 2: 管理 (8 个，rollback_chapter 为 L3)
+│   │   └── patch_tools.py      # Level 2: 补丁式正文改写 (1 个，apply_chapter_patch)
 │   └── knowledge/              # 知识库
 │       ├── genre_templates.py  # 题材模板
 │       └── community_detection.py # Louvain 社区检测
@@ -176,14 +182,14 @@ StoryCraft/
 
 ### 已完成 ✅
 - Phase D: 前端适配 + 后端清理 + P1/P2 补完 (2026-05-23)
-  - 新建 6 个 Vue 组件 + conflict_resolver.py（⚠️ 该模块至今零调用，未接线）
+  - 新建 6 个 Vue 组件 + conflict_resolver.py（该模块当时零调用，2026-09 已接线，见下方"审查闸门"）
   - ChromaDB 5-Collection 对齐 (A-E)
   - SessionSummaryBuffer COMPRESS_THRESHOLD → 80 (512K 窗口)
   - VolumeStructureGenerator 接入 REST API
   - Detailed-outline SSE 改用 ChapterOutlineGenerator
   - 新增 4 张 DB 表 (beat_sheets, chapter_versions, user_preferences, user_feedback_logs)
   - 两阶段检索强化 (标签过滤 → 语义搜索 + 强制隔离校验)
-- Phase A: Prompt 集成 (112 个 .md → 代码)
+- Phase A: Prompt 集成 (当时 112 个 .md → 代码；现为 169 个)
 - Phase B: LangGraph Plan-and-Execute + 25-tool ReAct
 - Phase C: 三层大纲生成器 + 参考资料库
 - Phase 1: Agent 合并 (6→2) + Prompt 检索
@@ -267,7 +273,66 @@ StoryCraft/
 - 三层记忆对对话断线（只取最近 10 条）→ 接入滚动摘要 + 长期记忆检索；
 - 实体类型无校验（"角色"/"Character" 会永远查不到）→ 白名单 + 别名归一；
 - 写工具回执只说字段名 → 回执带内容 + 落库回读。
-未完成项：`conflict_resolver.py` 仍未接线（见上方目录注释），需要决定"接线"还是"删除"。
+未完成项：`conflict_resolver.py` 曾长期零调用，2026-09 已接线为**审查闸门**（见下节）。
+
+### 审查闸门（conflict_resolver 已接线）
+自动重写闸门不再用正则从展示文字里抠分数（`re.search(r"总分[:\\s]*(\\d+)")`：
+文案一换措辞就抠不到，**静默**变成"不重写"）。现在的链路是：
+
+1. `review_chapter_quality` / `review_genre_compliance` 在成功回执里带
+   `data`（`ToolReceipt.data`，数值已归一）；
+2. `plan_execute._review_gate(plan)` 读回执 → `conflict_resolver.review_gate()` 裁决；
+   历史 checkpoint（没有 `data`）退回正则兜底；
+3. `route_next_step` 按 `action` 分流：`keep` 收尾 / `rewrite` 注入重写步骤（上限 2 轮）/
+   **`stop` 硬阻断**（OOC 明显是短板时不交给同一个模型自动重写）；
+4. `aggregate_response` 用确定性文案覆盖汇报（`⚠️ …已停止自动重写`、`…低于自动重写线`），
+   不靠模型转述。
+
+判定 OOC 有**两条线**：绝对值 < 60，且比整体分低 ≥ 20（`OOC_STANDOUT_GAP`）。
+只用绝对线会出事：整章 52 分时 OOC 也低于 60，低质量章节就永远不重写了（功能变死）。
+
+坑：`dimension_scores` 的形状是 `{"pacing": {"overall_score": 75}}`（**字典**），
+不是数字。裁决器里比较大小前必须过 `coerce_score()`，否则抛
+`TypeError: '<' not supported between instances of 'dict' and 'int'`——
+这正是它当初接不进来的原因。
+
+### 目标不明确时必须反问（不能替他挑）
+用户没在消息里说出章节（"帮我改一下正文"）时，**即使前端带了"当前查看的章节"也要先问**——
+那只是线索，不是授权。两层保障：
+
+1. 提示词：`_project_progress_hint` 里的措辞是"仅作参考，必须先反问"（旧措辞写的是
+   "没指明章节时优先按这一章理解"，等于**授权模型替他挑**，线上就这么出事的：
+   用户说"帮我修改一些正文"，模型直接去动空的第 7-11 章）；
+2. 代码兜底（`validate_plan_node` 检查 7）：计划里出现写章节的工具、而用户消息里没有
+   "第N章/@N章/第三章"（也不含"全部/所有章节"、上一轮也没定过章节）→ 计划被换成**一步反问**
+   （`get_project_status`，description 写明"请你确认要修改哪一章"），并置 `clarification_needed`，
+   由 `aggregate_response` 用确定性文案说明"这一轮没有修改任何内容"。
+
+### 改动前后对比（diff）
+写正文的工具（`apply_chapter_patch` / `update_chapter_content`）在回执 `data.diff` 里带上
+前后对比（`app/core/text_diff.py`：行级统一 diff + 行内字符级对照 + 增删字数统计），
+链路是 回执 data → 工具轨迹 → SSE `step_done.tool_trace[].diff` / `GET /conversations/{id}/plan`，
+前端用 `DiffCard.vue` 渲染绿增红删。事后审阅用版本对比接口：
+
+- `GET /projects/{id}/chapters/{n}/versions` —— 历史版本列表
+- `GET /projects/{id}/chapters/{n}/versions/diff?from_version=4[&to_version=2]` —— 两版对比（`to_version` 省略=与当前正文比）
+
+对比内容有上限（回执 6000 字符 / 接口 8000 字符），截断时保留 `truncated` 标记；
+完整对比走版本对比接口，不要把整章 diff 塞进 checkpoint。
+
+### 对话编排的护栏（harness 化）
+在原有图之上补齐了"像 agent 框架一样可预期"的五件事，都有回归测试：
+
+| 能力 | 模块 / 端点 | 要点 |
+| --- | --- | --- |
+| 单轮预算护栏 | `read_budget.py` + `plan_execute.py` | 工具调用次数、墙钟超限即停；超限原因进汇报，不假装跑完 |
+| `@` 引用上下文 | `user_references.py` | `@第3章`/`@角色名` 是硬约束；引用了不存在的东西要明说 |
+| 运行中打断 | `turn_control.py` + `POST /conversations/{id}/stop` | 节点边界生效；"停在哪一步"由服务端确定性生成 |
+| 计划持久化展示 | `plan_view.py` + `GET /conversations/{id}/plan` | 计划随 checkpoint 存留；入口节点 `reset_turn` 把上一轮计划留档到 `previous_plan`，并注入规划器提示 |
+| 工具调用轨迹 | `react_executor.py` + `plan_view.trace_view` | 轨迹带入参 + 结果摘要，随 `step_done` 事件与计划一起下发；入参与结果都按上限裁剪 |
+
+注意：`GET /conversations/{id}/plan` 只读 checkpoint；`tools/results.py` 的机器回执是给执行器判状态用的，
+展示前必须过 `display_text()` / `human_excerpt()`，不要直接把 JSON 回执丢给用户。
 
 ### 静默失败指标
 `app/core/agent_metrics.py` 记录计划执行次数、失败步骤数，以及最关键的

@@ -21,14 +21,14 @@ StoryCraft 是一个基于 AI 的智能小说创作辅助平台，帮助作者�
 │  - PromptTemplateEngine                 │
 ├─────────────────────────────────────────┤
 │       AI Core (LLM + RAG)               │  AI 核心层
-│  - AIOrchestrator                       │
+│  - ConversationAgent (LangGraph)        │
 │  - RAGEngine                            │
 │  - MemoryManager                        │
 ├─────────────────────────────────────────┤
 │      Data Layer (Storage)               │  数据存储层
-│  - ChromaDB (向量数据库)                 │
-│  - Redis (缓存)                         │
-│  - JSON (模板配置)                       │
+│  - SQLite (结构化真源, 23 张表)          │
+│  - ChromaDB (向量检索)                   │
+│  - prompt/ (.md 提示词资产, 169 个)      │
 └─────────────────────────────────────────┘
 ```
 
@@ -132,11 +132,12 @@ A:
 
 ### 3. 数据库设计
 
-**Q: 为什么同时使用 ChromaDB 和 Redis？**
+**Q: 为什么同时使用 SQLite 和 ChromaDB？**
 A:
-- ChromaDB: 向量数据库，用于语义检索
-- Redis: 缓存数据库，用于快速读取
-- 两级存储：先查 Redis（快），再查 ChromaDB（慢）
+- SQLite: 结构化真源（项目、大纲、实体、章节），支持事务与精确查询
+- ChromaDB: 向量数据库，用于语义检索（RAG）
+- 检索时先读 SQLite 的确定性数据（大纲/设定/角色），再用向量检索补齐历史片段
+- 不依赖 Redis 等外部中间件，全部数据落在本地文件
 
 **Q: 什么是向量数据库？**
 A:
@@ -233,8 +234,8 @@ A:
 
 **Q: 如何优化查询性能？**
 A:
-- 缓存：Redis 缓存热点数据
-- 索引：数据库建立索引
+- 真源优先：大纲/设定/角色直接读 SQLite，避免无谓的向量检索
+- 索引：SQLite 常用查询字段建索引
 - 分页：大量数据分页返回
 - 异步：I/O 操作使用异步
 
@@ -261,11 +262,6 @@ A:
 pip install -r requirements.txt
 ```
 
-### 启动 Redis
-```bash
-redis-server
-```
-
 ### 配置环境变量
 ```bash
 cp .env.example .env
@@ -274,12 +270,17 @@ cp .env.example .env
 
 ### 启动服务
 ```bash
-python app/api/routes.py
+# 一键启动前后端
+python scripts/start_all.py
+
+# 或只起后端
+python -m uvicorn main:app --host 0.0.0.0 --port 8000 --reload
 ```
 
-### 访问前端
+### 访问界面
 ```
-http://localhost:8000
+前端界面：http://localhost:5173
+后端 API：http://localhost:8000/docs
 ```
 
 ## 📖 API 文档
@@ -312,7 +313,7 @@ http://localhost:8000/docs
 ## 📝 面试准备建议
 
 ### 1. 项目介绍（1-2分钟）
-"我做了一个 AI 小说创作平台，帮助作者从题材选择到正文生成的全流程创作。技术栈是 FastAPI + ChromaDB + Redis，核心是 RAG 技术和提示词工程。"
+"我做了一个 AI 小说创作平台，帮助作者从题材选择到正文生成的全流程创作。技术栈是 FastAPI + LangGraph 多 Agent 编排 + SQLite/ChromaDB 双存储，核心是防幻觉的上下文约束和提示词工程。"
 
 ### 2. 技术亮点
 - 分层架构设计

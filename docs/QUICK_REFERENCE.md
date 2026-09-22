@@ -13,19 +13,18 @@ cp .env.example .env
 # 编辑 .env 文件，填入你的 DEEPSEEK_API_KEY
 ```
 
-### 3. 启动 Redis
-```bash
-docker run -d -p 6379:6379 redis:latest
-```
-
-### 4. 运行示例
+### 3. 运行示例
 ```bash
 python examples/usage_example.py
 ```
 
-### 5. 启动 API 服务
+### 4. 启动 API 服务
 ```bash
-python app/api/routes.py
+# 一键启动前后端（推荐）
+python scripts/start_all.py
+
+# 或只起后端
+python -m uvicorn main:app --host 0.0.0.0 --port 8000 --reload
 ```
 
 ---
@@ -238,7 +237,7 @@ except Exception as e:
 ## 六、性能优化建议
 
 ### 1. 使用连接池
-Redis 和 HTTP 连接会自动复用，无需额外配置。
+HTTP 连接（httpx）与 SQLite / ChromaDB 客户端会自动复用，无需额外配置。
 
 ### 2. 调整 RAG 检索数量
 根据实际需求调整 `top_k` 参数，减少不必要的检索。
@@ -294,7 +293,7 @@ print(messages)
 ### 使用 Gunicorn
 
 ```bash
-gunicorn app.api.routes:app \
+gunicorn main:app \
   -w 4 \
   -k uvicorn.workers.UvicornWorker \
   --bind 0.0.0.0:8000 \
@@ -305,7 +304,7 @@ gunicorn app.api.routes:app \
 
 ```ini
 [program:storycraft]
-command=/path/to/venv/bin/gunicorn app.api.routes:app -w 4 -k uvicorn.workers.UvicornWorker
+command=/path/to/venv/bin/gunicorn main:app -w 4 -k uvicorn.workers.UvicornWorker
 directory=/path/to/StoryCraft
 autostart=true
 autorestart=true

@@ -14,16 +14,9 @@
    - 下载地址：https://nodejs.org/
    - 验证安装：`node --version` 和 `npm --version`
 
-3. **Redis**
-   - Windows：https://github.com/tporadowski/redis/releases
-   - Linux：`sudo apt install redis-server`
-   - Mac：`brew install redis`
-   - 验证安装：`redis-server --version`
-
 ### 可选软件
 
 - **Git**：用于克隆项目和版本控制
-- **Docker**：可以使用 Docker 运行 Redis
 
 ## 🚀 快速启动
 
@@ -87,45 +80,37 @@ python scripts/download_models.py
 
 **Windows 用户：**
 
-双击 `start_all.bat` 或在命令行执行：
+双击 `scripts\start_all.bat` 或在命令行执行：
 
 ```bash
-start_all.bat
+scripts\start_all.bat
 ```
 
 **跨平台（Python 脚本）：**
 
 ```bash
-python start_all.py
+python scripts/start_all.py
 ```
 
-启动脚本会自动：
-- ✅ 检查并启动 Redis 服务
-- ✅ 启动后端服务（端口 8000）
-- ✅ 等待后端完全启动
+启动脚本会先做预检，再依次拉起服务：
+- ✅ 检查 `.env`（缺 DEEPSEEK_API_KEY 会直接提示）
+- ✅ 检查模型缓存 `models/`（缺失时提示先跑 `python scripts/download_models.py`）
+- ✅ 检查前端依赖 `frontend/node_modules`
+- ✅ 启动后端服务（端口 8000）并等待就绪
 - ✅ 启动前端服务（端口 5173）
 - ✅ 自动打开浏览器
 
 #### 方式二：手动启动
 
-**1. 启动 Redis**
-
-```bash
-# Windows
-redis-server
-
-# Linux/Mac
-redis-server
-```
-
-**2. 启动后端**
+**1. 启动后端**
 
 ```bash
 # 确保在项目根目录
-.venv\Scripts\python.exe -m uvicorn app.api.routes:app --host 0.0.0.0 --port 8000 --reload
+.venv\Scripts\python.exe -m uvicorn main:app --host 0.0.0.0 --port 8000 --reload
+# 或者直接运行 scripts\start_server.bat
 ```
 
-**3. 启动前端**
+**2. 启动前端**
 
 ```bash
 cd frontend
@@ -139,13 +124,13 @@ npm run dev
 **Windows 用户：**
 
 ```bash
-stop_all.bat
+scripts\stop_all.bat
 ```
 
 **跨平台（Python 脚本）：**
 
 ```bash
-python stop_all.py
+python scripts/stop_all.py
 ```
 
 #### 方式二：手动停止
@@ -160,19 +145,18 @@ python stop_all.py
 - **前端界面**：http://localhost:5173
 - **后端 API**：http://localhost:8000
 - **API 文档**：http://localhost:8000/docs
-- **Redis**：localhost:6379
 
 ## ❓ 常见问题
 
-### 1. Redis 启动失败
+### 1. 后端启动失败：模型或 .env 缺失
 
-**问题**：提示 "Redis 服务未运行"
+**问题**：启动时报模型加载失败，或提示 DEEPSEEK_API_KEY 缺失
 
 **解决方案**：
-- 检查 Redis 是否已安装：`redis-server --version`
-- Windows 用户：确保 `redis-server.exe` 在 PATH 中
-- 手动启动 Redis：`redis-server`
-- 使用 Docker：`docker run -d -p 6379:6379 redis:latest`
+- 复制 `.env.example` 为 `.env`，填入 `DEEPSEEK_API_KEY`
+- 预下载模型：`python scripts/download_models.py`
+  （国内网络可先 `set HF_ENDPOINT=https://hf-mirror.com`，详见 docs/MODEL_DOWNLOAD_GUIDE.md）
+- 一键启动脚本会在启动前自动检查这两项，缺什么会直接告诉你
 
 ### 2. 端口被占用
 
@@ -229,7 +213,7 @@ python stop_all.py
 后端使用 `--reload` 参数，修改代码后会自动重启：
 
 ```bash
-uvicorn app.api.routes:app --host 0.0.0.0 --port 8000 --reload
+uvicorn main:app --host 0.0.0.0 --port 8000 --reload
 ```
 
 ### 前端热重载
@@ -244,14 +228,13 @@ npm run dev
 
 - **后端日志**：在启动后端的命令行窗口查看
 - **前端日志**：在浏览器开发者工具的 Console 查看
-- **Redis 日志**：在启动 Redis 的命令行窗口查看
 
 ## 📊 性能优化
 
 ### 首次启动较慢
 
 首次启动时需要：
-- 下载 AI 模型（约 100MB）
+- 下载 AI 模型（Embedding + Rerank 合计约 550MB，见 docs/MODEL_DOWNLOAD_GUIDE.md）
 - 初始化 ChromaDB
 - 编译前端资源
 
@@ -264,14 +247,14 @@ npm run dev
 2. 本地不存在时才从网络下载
 3. 主模型失败时自动降级到备用模型
 
-### Redis 缓存
+### 本地存储
 
-系统使用 Redis 缓存：
-- 对话历史
-- 检索结果
-- 生成内容
+不依赖任何外部中间件，数据全部落在本地文件：
+- **SQLite**：项目、大纲、实体、章节等结构化数据（`data/storycraft.db`）
+- **ChromaDB**：向量索引（`data/chroma/`）
+- **模型缓存**：`models/`（已 gitignore，首次运行前用 `scripts/download_models.py` 下载）
 
-可以显著提升响应速度。
+因此没有额外的缓存服务需要启动或调优。
 
 ## 🎯 下一步
 

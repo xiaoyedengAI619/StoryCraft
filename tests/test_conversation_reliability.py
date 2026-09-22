@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from langchain_core.messages import AIMessage
 from langgraph.graph import StateGraph, END
 from langgraph.types import interrupt, Command
 from typing import TypedDict
@@ -38,6 +39,41 @@ async def test_checkpoint_can_resume_after_reopening(monkeypatch):
             assert result["answer"] is True
         with pytest.raises(ValueError):
             await saver.conn.execute("SELECT 1")
+
+
+async def test_chat_prompt_exposes_real_project_id(monkeypatch):
+    """讨论路径必须把真实 project_id 交给模型。
+
+    否则模型只能拿"书名"去填工具的 project_id 参数，工具回执变成
+    "项目 <书名> 暂无章节"，模型再把这句回执原样当回答交给用户（线上真实工单）。
+    """
+    captured = {}
+
+    class _Agent:
+        async def ainvoke(self, payload):
+            captured["messages"] = payload["messages"]
+            return {"messages": [AIMessage(content="你好，有什么可以帮你的？")]}
+
+    class _Executor:
+        def _build_agent(self, permission_level=1, **kwargs):
+            captured["scope"] = {"permission_level": permission_level, **kwargs}
+            return _Agent()
+
+    monkeypatch.setattr("app.core.react_executor.get_react_executor", lambda: _Executor())
+
+    result = await plan_execute.chat_reply_node({
+        "user_message": "你好",
+        "project_id": "proj_e4650a35",
+        "novel_context": {"title": "作为恶人也要拯救世界", "genre": "都市"},
+        "messages": [],
+    })
+
+    system_prompt = captured["messages"][0][1]
+    assert "proj_e4650a35" in system_prompt, "模型拿不到真实 ID 就只能编参数"
+    assert "寒暄" in system_prompt, "寒暄不应触发查询工具"
+    # 讨论路径也要把项目范围交给守卫：否则模型用猜的 ID 会查到**其他真实项目**的数据
+    assert captured["scope"].get("project_id") == "proj_e4650a35"
+    assert result["final_response"] == "你好，有什么可以帮你的？"
 
 
 @pytest.mark.parametrize("message,approved", [("确认", True), ("取消执行", False), ("不要执行", False)])

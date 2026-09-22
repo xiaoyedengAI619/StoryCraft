@@ -7,6 +7,8 @@
 import os
 import shutil
 import tempfile
+import warnings
+from pathlib import Path
 
 import pytest
 import asyncio
@@ -24,12 +26,18 @@ def tmp_dir():
 
     不使用 pytest 内置的 tmp_path：其基准目录（%TEMP%\\pytest-of-<user>）在本机
     可能不可访问（WinError 5），会让整组用例在 setup 阶段就 ERROR。
+    同理也不直接用 %TEMP%：那里有历史权限残留，建出来的目录删不掉。
     """
-    path = tempfile.mkdtemp(prefix="sc_test_")
+    base = Path.cwd() / "data"
+    base.mkdir(parents=True, exist_ok=True)
+    path = tempfile.mkdtemp(prefix="sc_test_", dir=base)
     try:
         yield path
     finally:
         shutil.rmtree(path, ignore_errors=True)
+        if os.path.exists(path):
+            # 清理失败不能静默：否则临时目录会持续堆积且无人察觉
+            warnings.warn(f"临时目录未能清理，请手动删除: {path}", RuntimeWarning, stacklevel=2)
 
 
 
