@@ -223,14 +223,45 @@ class ConversationAgent:
                 max_tokens=200,
             )
             data = self._parse_json(response)
+            intent = str(data.get("intent", "discuss")).strip() or "discuss"
+            corrected = self._correct_read_only_intent(user_message, intent)
+            if corrected != intent:
+                logger.warning(
+                    f"[ConversationAgent] 意图 {intent} 与写作关键词冲突，纠正为 {corrected}: "
+                    f"{user_message[:40]}"
+                )
+                intent = corrected
             return IntentClassification(
-                intent=data.get("intent", "discuss"),
+                intent=intent,
                 confidence=data.get("confidence", 0.5),
                 reasoning=data.get("reasoning", ""),
             )
         except Exception as e:
             logger.warning(f"意图分类失败，默认 discuss: {e}")
             return IntentClassification(intent="discuss", confidence=0.3, reasoning="分类失败，默认讨论")
+
+    @staticmethod
+    def _correct_read_only_intent(user_message: str, intent: str) -> str:
+        """把"明确的写作指令"被判成只读意图的情况纠正回来。
+
+        为什么必须在这里（分类源头）纠正：这个结果既给前端展示、又作为 `state.intent`
+        传进图里（图里优先级 0 直接采用）。在图里改会让"展示的意图 ≠ 执行的意图"，
+        所以只能在源头纠正一次。
+
+        线上实测：用户说"重写这一章"，LLM 分类器判成 request_analysis → 计划里没有任何写操作
+        → 只查了项目状态却汇报"任务已完成 ✅"，用户反复"没看到修改"（2026-09 用户反馈）。
+        只做单向纠正（只读 → 写作），不会把审查/查询这类真实意图改坏。
+        """
+        from app.core.plan_execute import _STRONG_INTENT_KEYWORDS
+
+        read_only = {"query", "discuss", "request_analysis"}
+        if intent not in read_only:
+            return intent
+        message = (user_message or "").lower()
+        for target in ("request_generation", "modify_setting"):
+            if any(kw in message for kw in _STRONG_INTENT_KEYWORDS.get(target, ())):
+                return target
+        return intent
 
     # ── 上下文装配 ──
 

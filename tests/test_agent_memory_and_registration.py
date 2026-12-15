@@ -114,7 +114,11 @@ async def test_save_chapter_reminds_entity_registration():
     from app.tools.execute_tools import save_chapter
     from app.tools.query_tools import set_services
 
-    chapter_gen = SimpleNamespace(upsert_chapter=AsyncMock(return_value="c3"))
+    # get_chapter_by_number：save_chapter 现在先查这一章有没有正文（决定要不要版本基准）
+    chapter_gen = SimpleNamespace(
+        get_chapter_by_number=AsyncMock(return_value=None),   # 全新章节 → 不需要基准
+        upsert_chapter=AsyncMock(return_value="c3"),
+    )
     set_services({"chapter_generator": chapter_gen})
     try:
         result = await save_chapter.ainvoke({

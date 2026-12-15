@@ -11,6 +11,10 @@
         <el-button size="small" text @click="showAddChapterDialog = true" :icon="'Plus'">
           添加章节
         </el-button>
+        <!-- 回收站：删除只删记录，正文与版本都还在（删错了能从这里恢复） -->
+        <el-button size="small" text @click="openRecycleBin" :icon="'Delete'">
+          回收站
+        </el-button>
       </div>
     </aside>
 
@@ -183,21 +187,42 @@
         <el-button type="primary" @click="handleAddChapter" :loading="chapterStore.loading">添加</el-button>
       </template>
     </el-dialog>
+
+    <!-- 回收站：删除只删记录，正文与版本都还在 —— 删错了可以从这里正式恢复 -->
+    <el-dialog v-model="showRecycleBin" title="回收站" width="560px">
+      <div v-if="recycleLoading">读取中…</div>
+      <div v-else-if="deletedChapters.length === 0">没有可恢复的章节。</div>
+      <el-table v-else :data="deletedChapters" size="small">
+        <el-table-column prop="title" label="标题" min-width="140" />
+        <el-table-column prop="word_count" label="字数" width="80" />
+        <el-table-column prop="versions" label="版本数" width="80" />
+        <el-table-column prop="deleted_at" label="删除时间" min-width="150" />
+        <el-table-column label="操作" width="90">
+          <template #default="scope">
+            <el-button size="small" type="primary" text @click="handleRestore(scope.row)">恢复</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+      <template #footer>
+        <el-button @click="showRecycleBin = false">关闭</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, computed, watch, onMounted, nextTick } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
-import { ElMessage } from 'element-plus'
-import { useDebounceFn } from '@vueuse/core'
+import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
+import { useRoute, useRouter, onBeforeRouteUpdate, onBeforeRouteLeave } from 'vue-router'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { useChapterStore } from '@/stores/chapter'
+import { chapterApi } from '@/api/chapters'
 import { useProjectStore } from '@/stores/project'
 import { useReviewStore } from '@/stores/review'
 import { useEntityStore } from '@/stores/entity'
 import { useGeneration } from '@/composables/useGeneration'
 import { writingAssistApi } from '@/api/writingAssist'
 import { useUndoRedo } from '@/composables/useUndoRedo'
+import { useChapterAutosave } from '@/composables/useChapterAutosave'
 import { countWords } from '@/utils/wordCount'
 import { useAnalytics } from '@/composables/useAnalytics'
 import ChapterList from '@/components/writing/ChapterList.vue'
@@ -240,6 +265,48 @@ const genState = computed(() => getState(projectId.value, currentChapterNum.valu
 const streamText = computed(() => genState.value?.streamingText || '')
 const isGenerating = computed(() => genState.value?.status === 'generating')
 const isContinuing = ref(false)
+// 套用不了的续写结果按**章节 ID** 留成候选：既不写错章，也不白白丢掉 AI 的结果。
+// 回到那一章时再问用户要不要追加（Codex 2026-09 P1 #7）。
+const continuationCandidates = ref<Record<string, string>>({})
+
+function stashContinuation(chapterId: string, text: string) {
+  if (!chapterId || !text) return
+  continuationCandidates.value = { ...continuationCandidates.value, [chapterId]: text }
+}
+
+function dropContinuation(chapterId: string) {
+  if (!chapterId) return
+  const next = { ...continuationCandidates.value }
+  delete next[chapterId]
+  continuationCandidates.value = next
+}
+
+function appendContinuation(text: string) {
+  editorContent.value = `${editorContent.value.replace(/\s+$/, '')}\n\n${text}`
+}
+
+/** 回到有候选续写的章节时问一次；关闭弹窗＝保留候选，下次再问 */
+async function offerStashedContinuation(chapterId: string) {
+  const text = continuationCandidates.value[chapterId]
+  if (!text) return
+  try {
+    await ElMessageBox.confirm(
+      '上次为这一章生成的续写结果还留着，要追加到正文末尾吗？',
+      '有一份续写候选',
+      {
+        confirmButtonText: '追加到末尾',
+        cancelButtonText: '丢弃',
+        type: 'info',
+        distinguishCancelAndClose: true,
+      },
+    )
+    appendContinuation(text)
+    dropContinuation(chapterId)
+  } catch (action) {
+    if (action === 'cancel') dropContinuation(chapterId) // 明确丢弃
+    // 'close'：保留候选，下次进这一章再问
+  }
+}
 // 带设定续写：把总纲/世界设定交给模型，避免它编出书里没有的角色与规则
 const continueUseContext = ref(true)
 
@@ -254,15 +321,119 @@ const autoSaveLastContent = ref<string | null>(null)
 const autoSaveLastTime = ref<string | null>(null)
 const hasUnsavedChanges = computed(() => editorContent.value !== autoSaveLastContent.value)
 
-// debounce 自动保存
-const debouncedAutoSave = useDebounceFn(async (val: string) => {
-  if (!currentChapterNum.value || !val || genState.value?.status === 'generating') return
-  try {
-    await chapterStore.saveContent(projectId.value, currentChapterNum.value, val, chapterTitle.value)
-    autoSaveLastContent.value = val
+// ── 自动保存：**排队时把目标钉死**（见 composables/useChapterAutosave.ts）──
+// 原来的写法是 `useDebounceFn(async (val) => save(val, projectId.value, currentChapterNum.value, chapterTitle.value))`：
+// 项目、章号、标题都在 3 秒**执行时**才读。编辑 A 后立刻切到 B，只要 B 还没加载完，
+// 定时器就会把 A 的正文提交给 B（版本指纹是内容哈希、不绑定章节身份，两章基准相同也挡不住）。
+// 每个章节的冲突/失败只提示一次（自动保存每 3 秒一次，重复弹窗会刷屏）
+const notifiedConflicts = new Set<string>()
+const notifiedFailures = new Set<string>()
+
+const autosave = useChapterAutosave<{ title: string }>({
+  delay: 3000,
+  save: (job) => chapterStore.saveContent(
+    job.target.projectId,
+    job.target.chapterNumber,
+    job.content,
+    job.meta?.title,
+    { chapterId: job.target.chapterId },
+  ),
+  onSaved: (job) => {
+    // 迟到响应不改当前基线：A 的保存成功回调不能把 B 的"已保存"标记改掉
+    const currentId = (chapterStore.currentChapter as any)?.chapter_id
+    if (currentId && currentId !== job.target.chapterId) return
+    autoSaveLastContent.value = job.content
     autoSaveLastTime.value = new Date().toISOString()
-  } catch {}
-}, 3000)
+    notifiedFailures.delete(job.target.chapterId)
+  },
+  onConflict: (job) => {
+    // 409：这一章在编辑期间被 AI 改过，或章号已经指向别的章，**这次保存没有写进去**。
+    // 草稿由队列保留（autosave.failed()），切章时会被拦下来问用户怎么处理。
+    if (notifiedConflicts.has(job.target.chapterId)) return
+    notifiedConflicts.add(job.target.chapterId)
+    ElMessage.warning({
+      message: '这一章刚被 AI 改过，这次保存没有写入（对方的内容没有被覆盖）。改动先留在编辑器里，请重新加载后再保存。',
+      duration: 0,
+      showClose: true,
+    })
+  },
+  onError: (job, error) => {
+    // 其它失败也不能静默吞掉（原实现是 catch {}）：提示一次，草稿仍留在队列里
+    if (notifiedFailures.has(job.target.chapterId)) return
+    notifiedFailures.add(job.target.chapterId)
+    ElMessage.error({
+      message: `保存失败（改动还在编辑器里）：${error?.message || '未知错误'}`,
+      duration: 0,
+      showClose: true,
+    })
+  },
+})
+
+function scheduleSave(contentText: string) {
+  // 目标必须来自**同一个章节快照**：加载新章期间 currentChapter 还是 A、
+  // 而 currentChapterNum 已经被路由改成 B，混用就会拼出"B 的章号 + A 的 ID"。
+  const chapter = chapterStore.currentChapter as any
+  const chapterId = chapter?.chapter_id || ''
+  const chapterNumber = chapter?.chapter_number || 0
+  if (!projectId.value || !chapterId || !chapterNumber) return
+  const target = { projectId: chapter.project_id || projectId.value, chapterId, chapterNumber }
+  if (contentText === autoSaveLastContent.value && !autosave.isSaving(target)) {
+    // 改回原文（输入 Y 后又改回 X）：排队里的 Y 已经不该写了，
+    // 否则界面显示 X、磁盘存的是 Y。注意只丢"待发送"的那笔，
+    // 已经发出去的请求不能取消：有在途请求时，恢复原文也必须排队保存。
+    autosave.cancel(target)
+    return
+  }
+  autosave.schedule({
+    target,
+    content: contentText,
+    meta: { title: chapterTitle.value },
+  })
+}
+
+/** 立刻执行待保存任务（切章/离开页面前必须调用，否则最后一笔编辑会被丢掉） */
+function flushPendingSave() {
+  return autosave.flush()
+}
+
+/**
+ * 切章/离开前的最后一道闸：把待保存的正文写下去；**写不成功就不放行**，
+ * 由用户选择"留在本页保留草稿"还是"放弃改动离开"。
+ * 返回 true = 允许离开。
+ */
+async function confirmLeaveWithUnsaved(): Promise<boolean> {
+  const result = await flushPendingSave()
+  const dirty = !result.ok || autosave.hasUnsaved() || editorContent.value !== autoSaveLastContent.value
+  if (!dirty) return true
+  const detail = !result.ok
+    ? (result.conflict
+        ? '这一章刚被 AI 或另一个会话改过，你的改动没有保存成功（对方的内容没有被覆盖）。'
+        : `保存失败：${result.error?.message || '未知错误'}。`)
+    : ''
+  try {
+    await ElMessageBox.confirm(
+      `${detail}现在离开会丢掉这些改动。`,
+      '有未保存的改动',
+      {
+        confirmButtonText: '留在本页（保留草稿）',
+        cancelButtonText: '放弃改动并离开',
+        type: 'warning',
+        distinguishCancelAndClose: true,
+      },
+    )
+    return false // 用户选择留在本页
+  } catch (action) {
+    // distinguishCancelAndClose 下：'cancel' = 明确点了"放弃改动并离开"，
+    // 'close' = 右上角 X / Esc。**关闭弹窗不等于放弃**——关闭时必须留在本页、
+    // 草稿继续保留，否则用户以为"再想想"，实际已经把改动丢了。
+    if (action === 'cancel') {
+      autosave.cancel()
+      autosave.discardFailed()
+      return true
+    }
+    return false
+  }
+}
 
 watch(editorContent, (newVal) => {
   if (undoDebounce) clearTimeout(undoDebounce)
@@ -272,7 +443,8 @@ watch(editorContent, (newVal) => {
       lastPushedContent = newVal
     }
   }, 1000)
-  debouncedAutoSave(newVal)
+  if (genState.value?.status === 'generating') return
+  scheduleSave(newVal)
 })
 
 const wordCount = computed(() => countWords(editorContent.value || ''))
@@ -311,6 +483,12 @@ async function handleContinue() {
     ElMessage.info('先写一段开头，AI 才知道往哪接')
     return
   }
+  // 把"这次续写属于哪一章、基于哪份正文"钉下来，返回时用来校验
+  const prefixSnapshot = prefix
+  const requestTarget = {
+    projectId: projectId.value,
+    chapterId: (chapterStore.currentChapter as any)?.chapter_id || '',
+  }
   isContinuing.value = true
   try {
     const res = await writingAssistApi.continueWriting({
@@ -322,6 +500,21 @@ async function handleContinue() {
     const continuation = res?.data?.continuation?.trim()
     if (!continuation) {
       ElMessage.warning('AI 没有返回内容，请再试一次')
+      return
+    }
+    // 返回时必须校验**目标与编辑基准**：请求期间可能已经切章、或者用户又改了正文。
+    // 旧实现直接写 editorContent，于是 A 的续文会落进 B，或者把请求期间新输入的字覆盖掉。
+    const currentId = (chapterStore.currentChapter as any)?.chapter_id || ''
+    if (requestTarget.projectId !== projectId.value || requestTarget.chapterId !== currentId) {
+      // 不写错章：留成候选，回到那一章时问用户（旧实现直接糊进当前编辑器）
+      stashContinuation(requestTarget.chapterId, continuation)
+      ElMessage.warning('续写结果属于发起时的那一章（期间已切换章节）：已留作候选，回到那一章会问你要不要追加')
+      return
+    }
+    if (editorContent.value !== prefixSnapshot) {
+      // 请求期间用户又改了正文：不覆盖他的字，同样留成候选
+      stashContinuation(requestTarget.chapterId, continuation)
+      ElMessage.warning('续写期间你又改了正文，为避免覆盖你的改动，结果已留作候选（可在本章工具栏重新触发或再进来时追加）')
       return
     }
     editorContent.value = `${prefix.replace(/\s+$/, '')}\n\n${continuation}`
@@ -350,21 +543,44 @@ async function init() {
   }
 }
 
-async function loadChapter(num: number) {
+async function loadChapter(num: number, refreshId?: string) {
+  const seq = ++loadSeq   // 迟到的加载响应不许覆盖新章（快速切 B、C，B 后返回）
   try {
-    await chapterStore.fetchChapter(projectId.value, num)
+    const loaded = await chapterStore.fetchChapter(projectId.value, num, chapter => {
+      if (seq !== loadSeq) return false
+      if (refreshId && (chapter.chapter_id !== refreshId || hasUnsavedChanges.value || autosave.hasUnsaved())) {
+        ElMessage.warning('编辑内容或目标已变化，保留当前草稿，请重新加载对比生成稿')
+        return false
+      }
+      return true
+    })
+    if (seq !== loadSeq || !loaded) return
     editorContent.value = chapterStore.content || ''
     chapterTitle.value = chapterStore.currentChapter?.title || ''
     autoSaveLastContent.value = chapterStore.content || ''
+    // 撤销栈按章隔离：不清空的话，切到 B 后一路撤销能把 A 的正文撤进 B 再存成 B
+    undoRedo.reset()
+    lastPushedContent = ''
     reviewStore.fetchReview(projectId.value, num).catch(() => {})
+    // 这一章还留着上次套用不了的续写候选 → 问一次要不要追加
+    const loadedId = (chapterStore.currentChapter as any)?.chapter_id || ''
+    if (loadedId) void offerStashedContinuation(loadedId)
   } catch (e: any) {
+    if (seq !== loadSeq) return
     // 章节不存在 → 自动创建占位
-    if (e?.message?.includes('不存在')) {
+    if (!refreshId && e?.status === 404) {
       try {
         await chapterStore.createChapter(projectId.value, { chapter_number: num, title: `第 ${num} 章` })
-        editorContent.value = ''
-        chapterTitle.value = `第 ${num} 章`
-        autoSaveLastContent.value = ''
+        // 建完必须把这一章**读回来**：否则 currentChapter 还停在上一个章，
+        // 用户在这个"第 B 章"界面上输入时，自动保存会拿到上一章的章号与 ID
+        // （后端身份校验也拦不住——章号与 ID 自洽，只是属于别的一章）。
+        await chapterStore.fetchChapter(projectId.value, num)
+        if (seq !== loadSeq) return
+        editorContent.value = chapterStore.content || ''
+        chapterTitle.value = chapterStore.currentChapter?.title || `第 ${num} 章`
+        autoSaveLastContent.value = chapterStore.content || ''
+        undoRedo.reset()
+        lastPushedContent = ''
       } catch {}
       return
     }
@@ -379,23 +595,88 @@ function handleChapterSelect(num: number) {
   if (prevState.status === 'generating') {
     ElMessage.info(`第 ${num} 章正在生成中，切换后可继续查看进度`)
   }
-  currentChapterNum.value = num
+  // 只改路由：真正切章交给下面的 watch，**必须等路由守卫放行之后**。
+  // 旧实现在这里先改 currentChapterNum 再 loadChapter，守卫一旦拦下（有未保存改动），
+  // 就会出现"路由还在第 1 章、编辑器已经是第 2 章"的分裂状态。
   router.push(`/project/${projectId.value}/write/${num}`)
-  loadChapter(num)
 }
+
+// 路由是切章的**唯一入口**：守卫放行 → 参数变化 → 加载对应章节。
+// key 里同时带**项目**和章号：同章号切项目（/project/A/write/1 → /project/B/write/1）
+// 也必须重新加载，否则会继续显示上一个项目的这一章、并把它写回上一个项目。
+const routeChapterKey = computed(() => `${projectId.value}:${routeChapterNum.value}`)
+watch(routeChapterKey, () => {
+  const n = routeChapterNum.value
+  if (!n) return
+  currentChapterNum.value = n
+  void loadChapter(n)
+})
+
+let loadSeq = 0
 
 async function handleManualSave() {
   if (!currentChapterNum.value) return
+  const chapter = chapterStore.currentChapter as any
+  const chapterId = chapter?.chapter_id || ''
+  const chapterNumber = chapter?.chapter_number || 0
+  if (!chapterId || !chapterNumber) return
   manualSaving.value = true
-  try {
-    await chapterStore.saveContent(projectId.value, currentChapterNum.value, editorContent.value, chapterTitle.value)
-    autoSaveLastContent.value = editorContent.value
-    autoSaveLastTime.value = new Date().toISOString()
+  // 手动保存也走同一条队列：与进行中的写入串行（不会自撞 409）、失败保留草稿，
+  // 而且"已保存"基线用的是**本次发送的快照**，不是响应回来时的编辑器内容。
+  autosave.schedule({
+    target: { projectId: projectId.value, chapterId, chapterNumber },
+    content: editorContent.value,
+    meta: { title: chapterTitle.value },
+  })
+  const result = await autosave.flush()
+  manualSaving.value = false
+  if (result.ok) {
     ElMessage.success('保存成功')
+  } else if (result.conflict) {
+    ElMessage.error({
+      message: '这一章刚被 AI 或另一个会话改过，本次保存没有写入。请重新加载这一章，对比确认后再保存。',
+      duration: 0,
+      showClose: true,
+    })
+  } else {
+    ElMessage.error('保存失败: ' + (result.error?.message || '未知错误'))
+  }
+}
+
+// ── 回收站：删除只删记录，正文与版本都还在，所以删错能恢复 ──
+const showRecycleBin = ref(false)
+const recycleLoading = ref(false)
+const deletedChapters = ref<any[]>([])
+
+async function openRecycleBin() {
+  showRecycleBin.value = true
+  recycleLoading.value = true
+  try {
+    const res: any = await chapterApi.listDeleted(projectId.value)
+    deletedChapters.value = res?.data?.chapters || res?.chapters || []
   } catch (e: any) {
-    ElMessage.error('保存失败: ' + e.message)
+    ElMessage.error('读取回收站失败：' + (e?.message || '未知错误'))
+    deletedChapters.value = []
   } finally {
-    manualSaving.value = false
+    recycleLoading.value = false
+  }
+}
+
+async function handleRestore(row: any) {
+  try {
+    const res: any = await chapterApi.restore(projectId.value, { chapter_id: row.chapter_id })
+    const data = res?.data || res
+    showRecycleBin.value = false
+    ElMessage.success(`已恢复为第 ${data.chapter_number} 章（内容取自它的最新版本）`)
+    await chapterStore.fetchChapters(projectId.value)
+    // 路由是切章的唯一入口：章号不同就跳过去（watch 会加载），相同就手动加载
+    if (routeChapterNum.value === data.chapter_number) {
+      await loadChapter(data.chapter_number)
+    } else {
+      void router.push(`/project/${projectId.value}/write/${data.chapter_number}`)
+    }
+  } catch (e: any) {
+    ElMessage.error('恢复失败：' + (e?.message || '未知错误'))
   }
 }
 
@@ -432,6 +713,17 @@ function openPreGenDialog() {
 async function handleGenerate() {
   showPreGenDialog.value = false
   const genChapterNum = currentChapterNum.value
+  const genProject = projectId.value
+  const genId = chapterStore.currentChapterId
+  const genSession = loadSeq
+  const isGenerationTarget = () => genSession === loadSeq && projectId.value === genProject
+    && currentChapterNum.value === genChapterNum && chapterStore.currentChapterId === genId
+  const chapter = chapterStore.currentChapter
+  if (!genId || chapter?.chapter_number !== genChapterNum
+      || (chapter.project_id && chapter.project_id !== genProject)) {
+    ElMessage.warning('请等待目标章节加载完成')
+    return
+  }
   agentCalls.value = []
   track('chapter_generate', { chapter: genChapterNum })
 
@@ -444,9 +736,14 @@ async function handleGenerate() {
       body: {
         project_id: projectId.value,
         chapter_number: genChapterNum,
+        chapter_id: genId,
         user_instruction: userInstruction.value,
+        // 已有正文时后端要求带基准（整章重新生成会覆盖它）：
+        // 过期/缺失会被 409 拒绝，提示重新加载后再生成，绝不静默覆盖新稿
+        ...(chapterStore.baseRevision ? { expected_revision: chapterStore.baseRevision } : {}),
       },
       onEvent: (eventType, data) => {
+        if (!isGenerationTarget()) return eventType === 'result' || eventType === 'post_processing'
         if (eventType === 'post_processing') {
           agentCalls.value.push({
             tool_name: (data as any).tool || '章节后处理',
@@ -485,20 +782,39 @@ async function handleGenerate() {
         return false
       },
       onDone: async (_result, fullText) => {
-        if (currentChapterNum.value === genChapterNum && fullText) {
-          editorContent.value = fullText
-          autoSaveLastContent.value = fullText
+        // **不再回写生成稿**：后端流式生成时已经保存了这一稿（chapter_stream_routes），
+        // 前端再 PUT 一次会先读到别人的新 revision、再拿旧稿去覆盖它（Codex 2026-09 P1）。
+        if (!isGenerationTarget() || (_result?.chapter_id && _result.chapter_id !== genId)) return
+        await chapterStore.fetchChapters(genProject)
+        if (!isGenerationTarget() || !fullText) return
+        if (editorContent.value !== autoSaveLastContent.value) {
+          // 生成期间用户也在改：**保留用户的字**，不动基线（保存时会走版本冲突流程）
+          ElMessage.warning(
+            '章节已生成并保存，但你在生成期间也改过正文：这里保留的是你的改动。' +
+            '保存时若提示版本冲突，请先重新加载对比，避免覆盖生成稿。',
+          )
+          return
         }
-        if (fullText) {
-          await chapterStore.saveContent(projectId.value, genChapterNum, fullText, undefined)
-        }
-        await chapterStore.fetchChapters(projectId.value)
+        // 关键：把**基准**刷回来。不刷新的话，下一笔自动保存拿着生成前的 revision，
+        // 会被判"版本过期"（明明是本页刚生成的稿子）。
+        await loadChapter(genChapterNum, genId)
       },
     },
   )
 }
 
+onBeforeUnmount(() => {
+  ++loadSeq
+  if (undoDebounce) clearTimeout(undoDebounce)
+})
 onMounted(init)
+
+// 切章（同路由换参数）与离开页面：先写待保存的正文，**写不成功就拦下来问用户**。
+// 必须在路由参数变化之前拦：那时 currentChapter 还是原来那一章，目标才钉得准。
+// 注意不能因为"项目也变了"就放行（旧写法是 `to.params.id !== from.params.id` 直接 return true）：
+// 同章号切项目同样要过保存检查，否则旧项目的正文可能还在编辑器里、也可能继续写回旧项目。
+onBeforeRouteUpdate(async () => await confirmLeaveWithUnsaved())
+onBeforeRouteLeave(async () => await confirmLeaveWithUnsaved())
 // 注意：不在这里 disconnect，生成由 useGeneration 全局管理，页面切换不中断
 </script>
 

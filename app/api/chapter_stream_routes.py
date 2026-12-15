@@ -35,6 +35,10 @@ class GenerateChapterRequest(BaseModel):
     genre: str = "玄幻"
     user_instruction: str = ""  # 用户额外指令
     current_context: str = ""   # 当前上下文（可能包含几千字，必须从 Body 读取）
+    # 目标章节**已有正文**时必须带：读取接口返回的 revision。
+    # 重新生成会整章覆盖，没有基准就可能盖掉编辑器/AI 刚保存的新稿（Codex 2026-09 遗留项）。
+    expected_revision: str | None = None
+    chapter_id: str | None = None
 
 
 class GenerateChapterResponse(BaseModel):
@@ -101,6 +105,75 @@ async def generate_chapter_stream(
     - error: 错误
     """
 
+    # 路径里的 project_id 与请求体里的必须一致：读取/保存都用路径值，旧实现不核对，
+    # 于是请求体写 A、路径写 B 时，校验的是 A、写进去的是 B（Codex 2026-09 P1）。
+    if body.project_id and body.project_id != project_id:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"project_id 不一致：路径是 {project_id}，请求体是 {body.project_id}。"
+                "为避免校验 A 项目、写入 B 项目，本次生成已拒绝。"
+            ),
+        )
+
+    # 生成前先做"目标章节已有正文"的基准校验：**在流开始之前**拒绝，
+    # 免得白花一次 API 才发现不该覆盖（也免得把新稿盖掉）。
+    # 这里记下的基准不会只用一次：落库那一刻还要再校验一次（见下方 upsert_chapter）。
+    # **身份和版本都要记**：只记正文指纹挡不住"删掉旧章 + 同章号、同内容重建"
+    # （指纹是内容哈希，重建出来的章完全一样），那样生成结果会落进另一个 chapter_id。
+    base_revision: Optional[str] = None
+    base_chapter_id: Optional[str] = None
+    expect_new = False
+    lookup = getattr(chapter_gen, "get_chapter_by_number", None)
+    if lookup is None:
+        # 注入的是精简替身（测试常见）→ 明说跳过，不静默地把这道闸消失掉
+        logger.warning("[generate/stream] chapter_generator 没有 get_chapter_by_number，跳过覆盖基准校验")
+    else:
+        from app.core.read_budget import chapter_revision
+
+        existing = await lookup(project_id, body.chapter_number)
+        if body.chapter_id is not None and (not existing or existing.get("chapter_id") != body.chapter_id):
+            raise HTTPException(status_code=409, detail="生成目标已变化，请重新加载章节")
+        if existing:
+            # 用**正文本身**判断"有没有内容"，不看 `word_count` 列：
+            # 这一列历史上漏算过（word_count 曾按整篇正文文件算），
+            # 拿它当闸门会让"已有正文"的章节漏过校验。
+            content_text = existing.get("content") or ""
+            current = chapter_revision(content_text)
+            base_revision = current
+            base_chapter_id = existing.get("chapter_id")
+            if content_text.strip():
+                words = existing.get("word_count") or len(content_text)
+                if not body.expected_revision:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=(
+                            f"第 {body.chapter_number} 章已有正文（{words} 字）。"
+                            f"重新生成会整章覆盖它；请先读取这一章（拿到 revision）或在编辑器里确认后再生成。"
+                        ),
+                    )
+                if body.expected_revision != current:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=(
+                            f"第 {body.chapter_number} 章在你打开之后又被改过（当前指纹 {current[:12]}…，"
+                            f"你基于 {str(body.expected_revision)[:12]}…）。请重新加载这一章再生成，"
+                            f"否则会覆盖掉新的内容。"
+                        ),
+                    )
+            elif body.expected_revision and body.expected_revision != current:
+                # 空占位章也接受基准：带了就必须对得上，否则说明章号已经换了对象
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"第 {body.chapter_number} 章的状态在你打开之后变了（当前指纹 {current[:12]}…，"
+                        f"你基于 {str(body.expected_revision)[:12]}…）。请重新加载这一章再生成。"
+                    ),
+                )
+        else:
+            # 读到的是"这一章还不存在"：落库时必须仍然不存在，不能把别人新建的正文盖掉
+            expect_new = True
+
     async def generate() -> AsyncGenerator[str, None]:
         try:
             if await req.is_disconnected():
@@ -114,6 +187,8 @@ async def generate_chapter_stream(
             chapter_outline_gen = getattr(req.app.state, "chapter_outline_generator", None)
 
             # 2a. 读取并校验已有章纲
+            from app.core.read_budget import outline_revision
+            outline_base = ("", "")
             existing_outline = None
             if db:
                 from app.db.models import Chapter as ChModel
@@ -121,6 +196,8 @@ async def generate_chapter_stream(
                     ch = s.query(ChModel).filter_by(
                         project_id=project_id, chapter_number=body.chapter_number
                     ).first()
+                    if ch:
+                        outline_base = (ch.chapter_id, outline_revision(ch.chapter_outline))
                     if ch and ch.chapter_outline:
                         existing_outline = read_chapter_outline(ch.chapter_outline)
                     s.expunge_all()
@@ -140,7 +217,7 @@ async def generate_chapter_stream(
                 )
                 outline_data = validate_chapter_outline(outline_data)
                 saved = await chapter_outline_gen.save_chapter_outline(
-                    project_id, body.chapter_number, outline_data
+                    project_id, body.chapter_number, outline_data, outline_base
                 )
                 if not saved:
                     raise RuntimeError(f"第{body.chapter_number}章章纲保存失败，正文生成已停止")
@@ -241,6 +318,10 @@ async def generate_chapter_stream(
                 except (ConnectionError, BrokenPipeError):
                     return
 
+            if await req.is_disconnected():
+                return
+            if not full_content.strip():
+                raise ValueError("未收到有效正文，已取消保存")
             logger.info(f"章节生成完成，共 {len(full_content)} 字")
 
             # Step 3: 保存章节到数据库和文件系统
@@ -252,11 +333,17 @@ async def generate_chapter_stream(
             title = brief["task_brief"]["core_mission"]["goal"][:50]
 
             # Step 4: 统一保存（upsert）
+            # 带上生成开始前记下的基准（身份 + 版本）：生成期间编辑器/AI 写进新内容、
+            # 甚至"删掉这一章再用同章号同内容重建"时都拒绝落库
+            # （只在流开始前检查一次的话，这几分钟窗口里的新稿/新章会被盖掉）。
             chapter_id = await chapter_gen.upsert_chapter(
                 project_id=project_id,
                 chapter_number=body.chapter_number,
                 title=title,
                 content=full_content,
+                expected_revision=base_revision,
+                expected_chapter_id=base_chapter_id,
+                expect_new=expect_new,
             )
 
             # Step 5: 执行后处理管道（DataAgent + RelationshipAgent + QualityAgent + GenreAgent + Linter）
@@ -400,7 +487,7 @@ async def _stream_generate(
             # 每次生成前检查客户端连接
             if await req.is_disconnected():
                 logger.info("客户端已断开，停止 LLM 生成")
-                break
+                raise ConnectionAbortedError("客户端断开，已取消保存未完成的正文")
             yield chunk
 
     except Exception as e:

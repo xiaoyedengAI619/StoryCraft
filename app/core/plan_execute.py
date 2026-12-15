@@ -419,10 +419,18 @@ def _classify_by_keywords(user_msg: str) -> str:
     return INTENT_DISCUSS
 
 
-# 强信号关键词：即使 LLM 高置信度分类为 discuss，也要覆盖
+# 强信号关键词：即使 LLM 高置信度分类为 discuss，也要覆盖。
+# **顺序即优先级**：更具体的写作词（重写/改写/续写）必须排在通用的"改"前面，
+# 否则"改写这一段"会先命中 MODIFY_SETTING（那是改大纲/设定的意图）而被判错。
 _STRONG_INTENT_KEYWORDS = {
+    # "重写这一章"/"改写"/"续写" 都是明确的写作指令；以前只认"重写第"，于是
+    # 用户说"重写这一章"落到了 LLM 分类，被判成 request_analysis（只读状态，
+    # 然后汇报"已完成"）——线上实测（2026-09 用户反馈）。
+    INTENT_REQUEST_GENERATION: [
+        "生成第", "写第", "创建第", "重写第", "帮我写", "帮我生成",
+        "重写", "改写", "续写", "润色", "扩写", "精简",
+    ],
     INTENT_MODIFY_SETTING: ["改", "修改", "更新", "删除", "设置", "调整", "换成"],
-    INTENT_REQUEST_GENERATION: ["生成第", "写第", "创建第", "重写第", "帮我写", "帮我生成"],
     INTENT_REQUEST_ANALYSIS: ["审查", "诊断"],
     INTENT_QUERY: ["查一下", "帮我查", "查询"],
     INTENT_SUGGEST: ["让主角", "我想要", "我希望", "帮我构思", "帮我想", "可以怎么", "怎么才能", "能不能让", "可不可以让", "该怎么", "不够爽"],
@@ -438,6 +446,9 @@ async def classify_intent_node(state: PlanExecuteState) -> dict:
     # 前端展示的意图与真正执行的意图必须一致：以前路由先分类一次给用户看，
     # 图里又用另一套规则（含强关键词覆盖）分类一次，两者可以是不同答案，
     # 而且每轮都多花一次 LLM 调用。
+    # 注意：**这里不做关键词纠正**。"重写这一章"被判成只读意图的问题在源头修
+    # （ConversationAgent._correct_read_only_intent）：在图里改会让展示与执行不一致，
+    # 那正是上面这条注释要避免的（回归：tests/test_agent_decisions_and_intent.py）。
     provided = str(state.get("intent") or "").strip()
     if provided:
         logger.info(f"[PlanExecute] 采用调用方已分类的意图: {provided}")
@@ -907,6 +918,29 @@ async def validate_plan_node(state: PlanExecuteState) -> dict:
                 "clarification_needed": True,
             }
 
+    # 检查 8：**模型自己把"反问"写成了计划步骤**。
+    # 线上实测：用户说"重写这一章"，规划器没有生成任何写工具，只生成了一步
+    # `get_project_status`，description 写成"请你确认：想查看/修改的是哪一章、哪一处内容？"。
+    # 检查 7 只认"计划里有写工具"，于是没拦住：这一步被当任务执行完，汇报成"任务已完成 ✅"，
+    # 用户看到的是"没看到修改"（Codex/用户 2026-09 反馈）。
+    # 这里把它识别为"待用户确认"，让 aggregate 用确定性文案说清"这一轮什么都没改"。
+    if not any(s.get("tool") in _ALL_WRITE_TOOLS for s in plan):
+        asking = [
+            s for s in plan
+            if _step_asks_user(s)
+        ]
+        if asking:
+            logger.warning(
+                "[ValidatePlan] 计划里没有写操作、步骤却在向用户提问，判为待确认："
+                + str(asking[0].get("description"))[:120]
+            )
+            return {
+                "plan": plan,
+                "plan_valid": True,
+                "plan_retry_count": 0,
+                "clarification_needed": True,
+            }
+
     # 写正文后需要的两个后置步骤都由代码补：实体注册（定律③）与质量审查（闸门/对比的依据）
     auto_plan, appended_extract = _ensure_entity_extraction(plan)
     auto_plan, appended_review = _ensure_review_step(auto_plan)
@@ -939,6 +973,51 @@ _CHAPTER_WRITE_TOOLS = frozenset({
     "apply_chapter_patch", "update_chapter_content", "save_chapter",
     "generate_chapter_content", "delete_chapter", "rollback_chapter",
 })
+
+#: 所有会改动数据的工具（含设定/角色/大纲）。用来判断"这一轮到底动没动手"：
+#: 没动过手就不能说"任务已完成"——线上实测模型只查了状态却汇报"已完成 ✅"。
+_ALL_WRITE_TOOLS = _CHAPTER_WRITE_TOOLS | frozenset({
+    "update_outline", "create_project", "update_project_config",
+    "create_entity", "update_character", "update_world_setting", "delete_entity",
+    "extract_entities", "analyze_relationships", "upload_reference_material",
+    "manage_references", "generate_overall_outline", "generate_volume_structure",
+    "generate_chapter_outline",
+})
+
+#: 步骤描述里出现这些词 = 这一步其实是在**向用户提问**，不是在干活
+_ASKING_MARKERS = ("请你确认", "需要你确认", "请确认", "你指的是", "哪一章", "哪一处")
+
+
+def _step_asks_user(step: dict) -> bool:
+    """这一步是不是"向用户提问"而不是"执行动作"。
+
+    判据取宽一点（描述的措辞是模型自由生成的），但只在**整个计划里没有任何写操作**时才用它，
+    所以误判的代价只是"多问一句、少报一次完成"，反过来才是真出事的那个方向。
+    """
+    desc = str(step.get("description") or "")
+    if not desc:
+        return False
+    if any(marker in desc for marker in _ASKING_MARKERS):
+        return True
+    return "？" in desc or "?" in desc
+
+
+def _plan_wrote_anything(plan: list) -> bool:
+    """本轮计划里有没有成功执行的写操作（有才算"改了东西"）。
+
+    注意字段名：计划步骤在不同阶段用 `status`（执行后）或 `state`（视图层）标记，
+    两个都要看，否则会把"真的写了"的轮次误判成没写。
+    """
+    for step in plan or []:
+        if step.get("tool") not in _ALL_WRITE_TOOLS:
+            continue
+        state = step.get("status") or step.get("state")
+        if state not in ("completed", "done"):
+            continue
+        if step.get("result_status") == "error":
+            continue
+        return True
+    return False
 
 
 def _chapter_target_is_explicit(state: PlanExecuteState) -> bool:
@@ -1217,8 +1296,18 @@ async def aggregate_response_node(state: PlanExecuteState) -> dict:
 
     try:
         llm = _get_llm()
+        wrote = _plan_wrote_anything(plan)
+        write_rule = (
+            "本轮**没有任何写操作**：禁止使用「已完成 / 已生成 / 已更新 / 已保存」这类表述，"
+            "只能说清楚你查到了什么、以及需要用户确认什么。"
+            if not wrote else
+            "本轮有写操作：只汇报回执里确实发生过的改动，不要夸大。"
+        )
         response = await llm.lc_model.ainvoke([
-            ("system", "你是 StoryCraft 的 AI 创作顾问。根据工具执行结果，向作者汇报完成情况。用自然的对话语气，简洁明了。指出关键信息和下一步建议。"),
+            ("system",
+             "你是 StoryCraft 的 AI 创作顾问。根据工具执行结果，向作者汇报完成情况。"
+             "用自然的对话语气，简洁明了。指出关键信息和下一步建议。\n"
+             f"{write_rule}"),
             ("user", f"执行完成：{len(completed)}/{len(plan)} 步成功{'' if not failed else f'，{len(failed)} 步失败'}。\n详细结果:{results_text}"),
         ])
         summary = response.content
@@ -1272,9 +1361,22 @@ async def aggregate_response_node(state: PlanExecuteState) -> dict:
             )
     if state.get("clarification_needed"):
         # 目标不明确时的反问不能说成"做完了"：这一轮什么都没改
+        current = state.get("current_chapter")
+        hint = f"你现在看的是第 {current} 章；要改这一章就直接说一声。" if current else ""
         hard_notices.append(
             "🙋 这一轮**没有修改任何内容**：你没指明要改哪里，我没有替你挑章节，"
-            "请先确认目标（章节/设定/角色），我再动手。"
+            "请先确认目标（章节/设定/角色），我再动手。" + (f"（{hint}）" if hint else "")
+        )
+    elif not _plan_wrote_anything(plan):
+        # 计划里没有任何成功的写操作 → 不许出现"已完成/已生成/已更新"这类汇报。
+        # 线上实测：用户说"重写这一章"，模型只生成了一步状态查询，却回报"任务已完成 ✅"，
+        # 用户反复"没看到修改"（2026-09 用户反馈）。这里用确定性文案盖住模型的说法。
+        current = state.get("current_chapter")
+        hint = f"你现在看的是第 {current} 章。" if current else ""
+        hard_notices.append(
+            "ℹ️ 这一轮**没有改动任何内容**（没有执行任何写入操作）。"
+            + hint
+            + "如果你要改正文/设定，请说明目标章节与改法，我再动手。"
         )
     if hard_notices and not unverified:
         summary = "\n".join(hard_notices) + "\n\n" + summary
@@ -1307,6 +1409,16 @@ async def aggregate_response_node(state: PlanExecuteState) -> dict:
         )
     elif failed:
         logger.warning(f"[PlanExecute] 有 {len(failed)} 步失败，汇总已如实体现")
+
+    # 另一类假完成：**这一步什么都没写，却说"已完成/已生成"**。
+    # 组件指标里单独计数，避免它被"没有失败步骤"掩盖（线上实测：只查了状态却报"任务已完成 ✅"）。
+    if not _plan_wrote_anything(plan) and any(
+        word in summary for word in ("已完成", "已生成", "已更新", "已保存")
+    ):
+        from app.core.agent_metrics import record_false_completion
+
+        record_false_completion(user_message=state.get("user_message", ""))
+        logger.warning("[PlanExecute] ⚠️ 本轮没有任何写入，但汇总回复声称已完成")
 
     return {
         "final_response": summary,

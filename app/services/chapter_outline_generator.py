@@ -416,8 +416,17 @@ antagonist_level 取 强／中／弱／无 之一。"""
 
         return "\n".join(lines)
 
+    def capture_base(self, project_id: str, chapter_number: int) -> tuple[str, str]:
+        """生成前记录稳定身份和章纲基准。缺章也要记住，不能写到后来新建的章。"""
+        from app.core.read_budget import outline_revision
+        from app.db.models import Chapter
+        with self.db.get_session() as session:
+            row = session.query(Chapter).filter_by(project_id=project_id, chapter_number=chapter_number).first()
+            return (row.chapter_id, outline_revision(row.chapter_outline)) if row else ("", "")
+
     async def save_chapter_outline(
-        self, project_id: str, chapter_number: int, outline_data: Dict[str, Any]
+        self, project_id: str, chapter_number: int, outline_data: Dict[str, Any],
+        base: tuple[str, str] | None = None,
     ) -> bool:
         """持久化章纲到 Chapter 表"""
         if not self.db:
@@ -431,7 +440,12 @@ antagonist_level 取 强／中／弱／无 之一。"""
                     .first()
                 )
                 if chapter:
-                    chapter.chapter_outline = outline_data
+                    from app.core.read_budget import outline_revision
+                    from app.services.chapter_store import ChapterStore
+                    if base is not None and base != (chapter.chapter_id, outline_revision(chapter.chapter_outline)):
+                        logger.warning(f"第{chapter_number}章身份或章纲已变，取消写入")
+                        return False
+                    ChapterStore.write_outline(session, chapter, outline_data)
                     session.commit()
                     logger.info(f"[Layer3] 章纲已保存: ch{chapter_number}")
                     return True

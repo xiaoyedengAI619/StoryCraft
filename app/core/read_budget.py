@@ -51,6 +51,25 @@ def chapter_revision(content: str) -> str:
     return hashlib.sha256((content or "").replace("\r\n", "\n").encode("utf-8")).hexdigest()
 
 
+def outline_revision(outline) -> str:
+    """章纲版本指纹（`chapter_outline` 是一个 JSON 结构，不是文件）。
+
+    为什么章纲需要**独立**的指纹：正文的 `chapter_revision` 只看正文文件，
+    AI 改了章纲而正文没动时它完全不变——于是"编辑器拿着旧章纲保存"仍会静默覆盖
+    AI 刚生成的章纲（2026-09 评审遗留项）。这里对序列化后的结构取哈希，
+    `sort_keys=True` 保证键序不同不影响结果。
+    """
+    import json
+
+    if outline is None:
+        return ""
+    try:
+        payload = json.dumps(outline, ensure_ascii=False, sort_keys=True)
+    except (TypeError, ValueError):
+        payload = str(outline)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
 def _int_env(name: str, default: int) -> int:
     """读取正整数环境变量。
 

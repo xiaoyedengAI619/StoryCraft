@@ -179,6 +179,16 @@ class DataAgent:
             await self.state_manager.save_state(project_id, state)
 
             # §11: 角色状态检测（DataAgent 分析正文→检测状态变化→自动更新）
+            # 状态变更要按**真实** chapter_id 关联（`chapter_{n}` 这种拼出来的 ID
+            # 永远关联不到真实章节，记录会变成孤儿：Codex 2026-09 P2 #16）
+            from app.services.chapter_generator import resolve_chapter_id
+
+            chapter_id = resolve_chapter_id(self.db, project_id, chapter_number)
+            if not chapter_id:
+                logger.warning(
+                    f"未找到第 {chapter_number} 章的记录，状态变更不会写入"
+                    f"（请先保存这一章）: project={project_id}"
+                )
             status_changes = 0
             if self.status_tracker:
                 try:
@@ -193,11 +203,11 @@ class DataAgent:
                         entity = await self.entity_manager.find_entity_by_name(
                             project_id, change["character_name"]
                         )
-                        if entity:
+                        if entity and chapter_id:
                             await self.entity_manager.update_character_status(
                                 entity_id=entity["entity_id"],
                                 new_status=change["to_status"],
-                                chapter_id=f"chapter_{chapter_number}",
+                                chapter_id=chapter_id,
                                 reason=change.get("reason", ""),
                             )
                             status_changes += 1
@@ -339,6 +349,16 @@ class DataAgent:
     async def _cleanup_rag_for_chapter(self, project_id: str, chapter_number: int) -> None:
         """重新生成前清理旧 RAG 切片"""
         try:
+            if self.db is not None and hasattr(self.db, "get_session"):
+                from app.db.models import PendingChapterIndex
+                with self.db.get_session() as session:
+                    if session.get(PendingChapterIndex, project_id) is not None:
+                        # 重排后索引还没重映射完成：此刻向量库里的 chapter 仍是旧章号，
+                        # 按新章号删除会删到别的章节的切片；先跳过，等重映射后再清理。
+                        logger.warning(
+                            f"项目 {project_id} 检索索引待同步，跳过第 {chapter_number} 章旧切片的清理"
+                        )
+                        return
             count = self.rag_engine.delete_by_chapter(project_id, chapter_number)
             if count > 0:
                 logger.info(f"已清理第 {chapter_number} 章的 {count} 个旧 RAG 切片")
@@ -357,14 +377,19 @@ class DataAgent:
         try:
             import asyncio
 
+            from app.services.chapter_generator import resolve_chapter_id
+            stable_id = resolve_chapter_id(self.db, project_id, chapter_number)
+            identity = {"chapter_id": stable_id} if stable_id else {}
+            key = f"chapter_id_{stable_id}" if stable_id else f"chapter_{chapter_number}"
             # 1. 存入宏观 Summary（用于快速检索本章重点）
             summary = f"第{chapter_number}章核心：{analysis['ending_emotion']}。钩子：{analysis['hook']['content']}"
             await self.rag_engine.add_document(
                 collection_name=f"project_{project_id}_content",
-                document_id=f"chapter_{chapter_number}_summary",
+                document_id=f"{key}_summary",
                 content=summary,
                 metadata={
                     "chapter": chapter_number,
+                    **identity,
                     "type": "summary",
                     "strand": analysis["strand"]
                 }
@@ -386,10 +411,11 @@ class DataAgent:
                 tasks.append(
                     self.rag_engine.add_document(
                         collection_name=f"project_{project_id}_content",
-                        document_id=f"chapter_{chapter_number}_chunk_{idx}",
+                        document_id=f"{key}_chunk_{idx}",
                         content=chunk,
                         metadata={
                             "chapter": chapter_number,
+                            **identity,
                             "type": "content_chunk",
                             "chunk_index": idx
                         }

@@ -122,6 +122,22 @@ describe('useGeneration', () => {
     expect(s2.status).toBe('idle')
   })
 
+  it('正文生成与章纲生成互不干扰（同一章号，Codex 2026-09 P2 #18）', () => {
+    const { getState } = useGeneration()
+    const chapter = getState('proj6', 1)
+    const outline = getState('proj6', 1, 'outline')
+
+    chapter.status = 'generating'
+
+    // 章纲的任务不能被正文的"正在生成"误判，否则章纲自动保存会被错误抑制
+    expect(outline.status).toBe('idle')
+    // 同一个键取回来的仍是同一份状态（含任务类型）
+    expect(getState('proj6', 1).status).toBe('generating')
+    expect(getState('proj6', 1, 'outline').status).toBe('idle')
+    // 其它章也不受影响
+    expect(getState('proj6', 2, 'outline').status).toBe('idle')
+  })
+
   it('生成中不重复启动', async () => {
     const mockFetch = makeMockFetch([])
     globalThis.fetch = mockFetch as any

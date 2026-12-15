@@ -208,12 +208,20 @@ async def generate_chapter_content(
 
         from app.db.models import Chapter as _OutlineChapter
         from app.services.writing_context import read_chapter_outline, format_chapter_outline
+        from app.services.chapter_store import ChapterStore
+        from app.core.read_budget import chapter_revision
 
         with db.get_session() as _s:
             _row = _s.query(_OutlineChapter).filter_by(
                 project_id=project_id, chapter_number=chapter_number
             ).first()
             _raw_outline = getattr(_row, "chapter_outline", None) if _row else None
+            # 章节身份在**会话内**取出来（出了会话 ORM 属性全部过期，读它会抛 DetachedInstanceError）；
+            # 生成正文要几分钟，落库时要拿它复核"这个章号现在还是那一章吗"
+            _outline_chapter_id = getattr(_row, "chapter_id", None) if _row is not None else None
+            # 身份、章纲与正文基准来自同一次读取；简报和正文生成之前就固定，
+            # 生成结束后重新读取基准会把期间的修改误认为本次获准覆盖的版本。
+            _base_revision = chapter_revision(ChapterStore.current_content(_row)) if _row is not None else None
         if not _raw_outline:
             return (
                 f"无法生成第 {chapter_number} 章：该章还没有章纲（大纲即法律）。\n"
@@ -314,6 +322,9 @@ async def generate_chapter_content(
             chapter_number=chapter_number,
             title=brief.get("task_brief", {}).get("core_mission", {}).get("goal", f"第{chapter_number}章")[:50] if brief else f"第{chapter_number}章",
             content=content,
+            expected_revision=_base_revision,
+            expected_chapter_id=_outline_chapter_id,
+            expect_new=_outline_chapter_id is None,
         )
 
         return (
@@ -332,6 +343,10 @@ class SaveChapterArgs(BaseModel):
     chapter_number: int = Field(description="章节编号")
     title: str = Field(default="", description="章节标题")
     content: str = Field(description="章节正文内容")
+    expected_revision: str | None = Field(
+        default=None,
+        description="这一章**已有正文**时必须提供：get_chapter_detail 返回的版本指纹（先读后写）",
+    )
 
 
 @tool(args_schema=SaveChapterArgs)
@@ -340,14 +355,20 @@ async def save_chapter(
     chapter_number: int,
     title: str = "",
     content: str = "",
+    expected_revision: str | None = None,
 ) -> str:
     """保存章节到数据库和文件系统。
+
+    目标章节**已经有正文**时，必须先读取（get_chapter_detail）并把返回的版本指纹
+    原样带进 expected_revision：整章重写会覆盖用户/编辑器刚写的内容，没有基准就不许写
+    （与 update_chapter_content / apply_chapter_patch 同一套"先读后写"协议）。
 
     参数:
         project_id: 项目ID
         chapter_number: 章节编号
         title: 章节标题
         content: 章节正文内容
+        expected_revision: 已有正文时的版本指纹（必填）
     """
     if not content:
         return "错误：章节内容为空"
@@ -357,20 +378,53 @@ async def save_chapter(
 
     try:
         if chapter_gen:
+            from app.core.read_budget import chapter_revision
+
+            # 已有正文 → 必须带基准，且基准要对得上（Codex 2026-09 遗留项：
+            # AI 整章重写通道没有 base，能覆盖编辑器/AI 刚保存的新稿）
+            existing = await chapter_gen.get_chapter_by_number(project_id, chapter_number)
+            if existing and ((existing.get("content") or "").strip() or (existing.get("word_count") or 0) > 0):
+                current = chapter_revision(existing.get("content") or "")
+                if not expected_revision:
+                    return tool_receipt(
+                        "error",
+                        f"已拒绝保存：第 {chapter_number} 章已有正文（{existing.get('word_count')} 字）。"
+                        f"整章重写必须先读取（get_chapter_detail）并带上 expected_revision="
+                        f"{current}，未经确认不得覆盖。",
+                        data={"expected_revision": current, "chapter_number": chapter_number},
+                    )
+                if expected_revision != current:
+                    return tool_receipt(
+                        "error",
+                        f"已拒绝保存：第 {chapter_number} 章在你读取之后又被改过"
+                        f"（当前指纹 {current}，你基于 {expected_revision}）。"
+                        f"请重新读取正文、确认要保留哪一版，再保存。",
+                        data={"expected_revision": current, "chapter_number": chapter_number},
+                    )
+            # 上面的检查只覆盖"调用前"；真正落库时再校验一次（`upsert_chapter` 在同一事务里比对），
+            # 否则这两步之间（LLM 生成正文可能要几分钟）别人写进来的新稿会被整章盖掉。
+            base = chapter_revision(existing.get("content") or "") if existing else None
             chapter_id = await chapter_gen.upsert_chapter(
                 project_id=project_id,
                 chapter_number=chapter_number,
                 title=title or f"第{chapter_number}章",
                 content=content,
+                expected_revision=base,
+                # 身份也要带上：只比指纹挡不住"删掉这一章 + 同章号、同内容重建"
+                expected_chapter_id=existing.get("chapter_id") if existing else None,
+                expect_new=existing is None,
             )
             saved_receipt = f"第 {chapter_number} 章已保存（chapter_id: {chapter_id}）"
         else:
-            # 直接写文件作为 fallback
-            from pathlib import Path
-            chapter_path = Path(f"data/projects/{project_id}/chapters/chapter_{chapter_number:04d}.md")
-            chapter_path.parent.mkdir(parents=True, exist_ok=True)
-            chapter_path.write_text(content, encoding="utf-8")
-            saved_receipt = f"第 {chapter_number} 章已保存到 {chapter_path}（未落库）"
+            # 兜底路径也必须走统一的正文写入层：
+            # 旧实现写的是 `data/projects/...`（谁都不会读的目录），而且用的是
+            # `write_text` 截断写；结果"保存成功"的回执背后，正文既没落库也没在项目目录里。
+            # 现在宁可明确失败，也不写到无人读取的路径上。
+            return tool_receipt(
+                "error",
+                "章节生成器未注入，拒绝写入正文"
+                "（旧兜底路径 data/projects/... 没有任何读取入口，写进去等于丢稿）",
+            )
         return (
             f"{saved_receipt}\n"
             f"⚠️ 尚未做实体抽取与一致性校验（新实体必须注册）：请紧接着调用 "
@@ -468,9 +522,21 @@ async def analyze_relationships(
         return "错误：relationship_agent 未注入"
 
     try:
+        # 目标章节 ID 必须查库拿真的：拼一个 `{project_id}_ch{n}` 写进关系事件，
+        # 等于写了一条永远关联不到章节的记录（Codex 2026-09 P2 #16）。
+        from app.services.chapter_generator import resolve_chapter_id
+
+        db_manager = services.get("db_manager") or services.get("db")
+        chapter_id = resolve_chapter_id(db_manager, project_id, chapter_number)
+        if not chapter_id:
+            return tool_receipt(
+                "error",
+                f"找不到第 {chapter_number} 章的记录，无法分析关系（请先保存这一章再分析）",
+            )
+
         result = await relationship_agent.process_chapter(
             project_id=project_id,
-            chapter_id=f"{project_id}_ch{chapter_number}",
+            chapter_id=chapter_id,
             chapter_number=chapter_number,
             chapter_content=chapter_content,
         )
@@ -727,6 +793,7 @@ async def generate_chapter_outline(
         if not outline_gen:
             return "错误：chapter_outline_generator 未注入"
 
+        base = outline_gen.capture_base(project_id, chapter_number)
         result = await outline_gen.generate(
             project_id=project_id,
             chapter_number=chapter_number,
@@ -737,7 +804,7 @@ async def generate_chapter_outline(
         saved = False
         if db and outline_gen and hasattr(outline_gen, 'save_chapter_outline'):
             try:
-                saved = await outline_gen.save_chapter_outline(project_id, chapter_number, result)
+                saved = await outline_gen.save_chapter_outline(project_id, chapter_number, result, base=base)
             except Exception:
                 pass
 
@@ -767,6 +834,16 @@ class UpdateOutlineArgs(BaseModel):
         default="",
         description="可选：读取大纲时返回的指纹。传入后若大纲已被改动则拒绝执行，避免覆盖别处的修改",
     )
+
+
+def _outline_state(outline) -> dict:
+    return {
+        "title": outline.title or "",
+        "theme": outline.theme or "",
+        "core_conflict": outline.core_conflict or "",
+        "sections": outline.sections or [],
+        "content": outline.content or "",
+    }
 
 
 def _outline_revision(current: dict) -> str:
@@ -822,12 +899,8 @@ async def update_outline(
 
             # read-before-write：整体重写大纲属于高危操作，必须确认改的是"你看到的那一版"
             # 读取当前大纲数据
-            current = {
-                "title": outline.title or "",
-                "theme": outline.theme or "",
-                "core_conflict": outline.core_conflict or "",
-                "sections": outline.sections or [],
-            }
+            base_id = outline.outline_id
+            current = _outline_state(outline)
 
             # read-before-write：整体重写大纲属高危操作，必须确认改的是"你看到的那一版"。
             # Outline 表没有 updated_at，用内容指纹更稳（改任何字段指纹都会变）。
@@ -908,8 +981,10 @@ async def update_outline(
                 logger.warning(f"[update_outline] JSON 修复失败，原始: {raw_json[:300]}")
                 return f"LLM 返回的 JSON 格式有误: {raw_json[:200]}"
 
-        # 保存回数据库——动态写入所有 LLM 返回的字段
+        # 只在模型结束后的短事务持有 SQLite 写锁，保证复核到提交之间不会被抢写。
+        from sqlalchemy import text
         with db.get_session() as session:
+            session.execute(text("BEGIN IMMEDIATE"))
             outline = (
                 session.query(DBOutline)
                 .filter_by(project_id=project_id)
@@ -919,12 +994,17 @@ async def update_outline(
             if not outline:
                 return "保存失败：大纲已被删除"
 
+            if outline.outline_id != base_id or _outline_state(outline) != current:
+                return tool_receipt("error", "总纲在生成期间已被修改或替换，请重新读取后再试")
             # 获取 DB 模型的所有列名
             db_columns = {c.name for c in DBOutline.__table__.columns}
             for k, v in updated.items():
                 if k in db_columns and k not in ("outline_id", "project_id", "created_at", "updated_at"):
                     # 直接写入 DB 列
                     setattr(outline, k, v)
+            session.flush()
+            session.refresh(outline)
+            new_revision = _outline_revision(_outline_state(outline))
             session.commit()
 
         index_warning = ""
@@ -940,15 +1020,10 @@ async def update_outline(
         # 会出现"更新完了，但请把内容再发我一份"的自我矛盾回复。
         applied = {k: v for k, v in updated.items() if k in db_columns and k not in ("outline_id", "project_id", "created_at", "updated_at")}
         written = "；".join(
-            f"{k}={v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)}"[:200]
+            f"{k}={v if isinstance(v, str) else _json.dumps(v, ensure_ascii=False)}"[:200]
             for k, v in applied.items()
         )
-        new_revision = _outline_revision({
-            "title": applied.get("title", ""),
-            "theme": applied.get("theme", ""),
-            "core_conflict": applied.get("core_conflict", ""),
-            "sections": applied.get("sections", []),
-        })
+
         return (
             f"大纲已更新（{', '.join(applied.keys()) or '无字段变更'}）：{written[:800]}\n"
             f"新版本指纹: {new_revision}（下次修改请带上 expected_revision={new_revision}）"
@@ -1080,7 +1155,8 @@ async def delete_chapter(
         if not deleted:
             return f"删除第 {chapter_number} 章失败"
         return (
-            f"第 {chapter_number} 章「{chapter.get('title', '')}」已删除\n"
+            f"第 {chapter_number} 章「{chapter.get('title', '')}」已删除（仅删除章节记录；"
+            f"正文与历史版本文件保留在磁盘上，删错可从版本找回）\n"
             + (f"原因: {reason}" if reason else "")
         )
     except Exception as e:

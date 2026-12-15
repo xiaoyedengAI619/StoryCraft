@@ -37,6 +37,28 @@ async def test_failed_rag_update_is_not_cached_as_success():
         await agent._update_rag("p", 1, "正文", {"ending_emotion": "期待", "hook": {"content": "敲门"}, "strand": "quest"})
 
 
+def test_rag_swap_preserves_embeddings_and_chapter_identity():
+    import chromadb
+    from uuid import uuid4
+    from app.rag.engine import RAGEngine
+    engine = RAGEngine.__new__(RAGEngine)
+    engine.chroma_client = chromadb.EphemeralClient()
+    pid = "test_" + uuid4().hex
+    coll = engine._get_collection(f"project_{pid}_content")
+    try:
+        coll.add(ids=["chapter_1_summary","chapter_2_chunk_0"], embeddings=[[1.,0.],[0.,1.]],
+                 documents=["第1章核心：甲","乙"], metadatas=[{"chapter":1,"type":"summary"},{"chapter":2,"type":"content_chunk"}])
+        for _ in range(2):
+            engine.remap_chapters(pid, {1:("c1",2), 2:("c2",1)})
+        result = coll.get(where={"chapter":2}, include=["documents","metadatas","embeddings"])
+        assert result["documents"] == ["第2章核心：甲"]
+        assert result["metadatas"][0]["chapter_id"] == "c1"
+        assert list(result["embeddings"][0]) == [1.,0.]
+        assert coll.get(where={"chapter":1})["documents"] == ["乙"]
+    finally:
+        engine.chroma_client.delete_collection(coll.name)
+
+
 def test_rag_cleanup_targets_real_collection_and_exact_chapter():
     import chromadb
     from uuid import uuid4
@@ -60,3 +82,35 @@ def test_rag_cleanup_propagates_database_error():
     engine.chroma_client = SimpleNamespace(get_or_create_collection=Mock(side_effect=RuntimeError("索引故障")))
     with pytest.raises(RuntimeError, match="索引故障"):
         engine.delete_by_chapter("p", 1)
+
+
+async def test_rag_cleanup_is_skipped_while_chapter_index_remap_is_pending():
+    """重排后索引待重映射时，按新章号删除会删到别的章节，必须先跳过。"""
+    from contextlib import contextmanager
+    from app.db.models import PendingChapterIndex
+
+    class _PendingSession:
+        def get(self, model, key):
+            assert model is PendingChapterIndex and key == "p"
+            return object()
+
+    class _EmptySession:
+        def get(self, model, key):
+            return None
+
+    @contextmanager
+    def pending_session():
+        yield _PendingSession()
+
+    @contextmanager
+    def empty_session():
+        yield _EmptySession()
+
+    engine = SimpleNamespace(delete_by_chapter=Mock(return_value=1))
+    pending_agent = DataAgent(SimpleNamespace(get_session=pending_session), None, None, engine, None)
+    await pending_agent._cleanup_rag_for_chapter("p", 2)
+    engine.delete_by_chapter.assert_not_called()
+
+    clean_agent = DataAgent(SimpleNamespace(get_session=empty_session), None, None, engine, None)
+    await clean_agent._cleanup_rag_for_chapter("p", 2)
+    engine.delete_by_chapter.assert_called_once_with("p", 2)

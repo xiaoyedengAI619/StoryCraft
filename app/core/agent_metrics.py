@@ -38,6 +38,7 @@ METRIC_STEPS_COMPLETED = "steps_completed"
 METRIC_STEPS_FAILED = "steps_failed"
 METRIC_STEPS_SKIPPED = "steps_skipped_replay"        # 重放保护跳过的步骤
 METRIC_SILENT_FAILURES = "silent_failures"           # 宣称完成但其实有失败步骤
+METRIC_FALSE_COMPLETIONS = "false_completions"       # 一步都没写，却宣称"已完成/已生成"
 METRIC_TOOL_ERROR_STRINGS = "tool_error_strings"     # 工具用字符串返回失败的次数
 
 # 固定键集：快照必须把这些键都返回（哪怕为 0），否则消费方读不到键会 KeyError
@@ -49,6 +50,7 @@ _BASE_KEYS = (
     METRIC_PLAN_RUNS,
     METRIC_PLAN_FAILED_RUNS,
     METRIC_SILENT_FAILURES,
+    METRIC_FALSE_COMPLETIONS,
     METRIC_TOOL_ERROR_STRINGS,
     "last_plan_total_steps",
 )
@@ -99,6 +101,18 @@ def record_plan_run(*, final_response: str, failed_steps: Iterable[str] = (), to
     return silent
 
 
+def record_false_completion(*, user_message: str = "") -> None:
+    """记录一次"假完成"：本轮**没有任何写入操作**，回复却宣称已完成/已生成/已更新。
+
+    与 `silent_failures` 的区别：那条要求"有失败步骤"，而这类问题**一步都没失败**——
+    只是计划里根本没有写操作（线上实测：用户说"重写这一章"，模型只查了状态就回报
+    "任务已完成 ✅"，用户反复"没看到修改"）。所以它必须单独计数。
+    """
+    _COUNTER[METRIC_FALSE_COMPLETIONS] += 1
+    if user_message:
+        _COUNTER[f"false_completion_hint:{user_message[:20]}"] += 1
+
+
 def snapshot() -> Dict[str, Any]:
     """当前指标快照（固定键 + 动态 per-tool 统计，可直接写日志或调试接口）。"""
     data: Dict[str, Any] = {key: _COUNTER.get(key, 0) for key in _BASE_KEYS}
@@ -107,6 +121,11 @@ def snapshot() -> Dict[str, Any]:
             data[key] = value
     data["silent_failure_rate"] = (
         round(_COUNTER[METRIC_SILENT_FAILURES] / _COUNTER[METRIC_PLAN_RUNS], 4)
+        if _COUNTER[METRIC_PLAN_RUNS]
+        else 0.0
+    )
+    data["false_completion_rate"] = (
+        round(_COUNTER[METRIC_FALSE_COMPLETIONS] / _COUNTER[METRIC_PLAN_RUNS], 4)
         if _COUNTER[METRIC_PLAN_RUNS]
         else 0.0
     )

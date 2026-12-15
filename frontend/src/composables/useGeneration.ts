@@ -13,6 +13,9 @@ import { useNetworkStatus } from '@/composables/useNetworkStatus'
 
 export type GenStatus = 'idle' | 'generating' | 'done' | 'error'
 
+/** 生成任务类型：正文 or 章纲。两者状态必须分开记（同章号会撞键）。 */
+export type GenKind = 'chapter' | 'outline'
+
 export interface GenState {
   status: GenStatus
   streamingText: string
@@ -35,8 +38,13 @@ const pendingOptions = new Map<string, {
 
 const MAX_RETRIES = 2
 
-function stateKey(projectId: string, key: string | number): string {
-  return `${projectId}:${key}`
+/**
+ * 生成任务的键必须带**任务类型**：正文生成与章纲生成都以"项目 + 章号"为键时，
+ * 两个任务会互相误判"正在生成"（章纲自动保存还会被正文生成错误抑制）。
+ * 默认 'chapter' 保持旧调用方语义不变。
+ */
+function stateKey(projectId: string, key: string | number, kind: GenKind = 'chapter'): string {
+  return `${projectId}:${kind}:${key}`
 }
 
 function ensureState(key: string, label: string): GenState {
@@ -58,9 +66,9 @@ async function sleep(ms: number): Promise<void> {
 
 export function useGeneration() {
 
-  /** 获取某章/大纲的生成状态 */
-  function getState(projectId: string, key: string | number): GenState {
-    return ensureState(stateKey(projectId, key), String(key))
+  /** 获取某章（kind='chapter'）或该章章纲（kind='outline'）的生成状态 */
+  function getState(projectId: string, key: string | number, kind: GenKind = 'chapter'): GenState {
+    return ensureState(stateKey(projectId, key, kind), String(key))
   }
 
   /** 是否有任何生成正在进行 */
@@ -91,6 +99,8 @@ export function useGeneration() {
       url: string
       method?: string
       body?: any
+      /** 任务类型：正文 'chapter'（默认）或章纲 'outline'，用于隔离两者的状态键 */
+      kind?: GenKind
       onContent?: (text: string) => void
       /** 自定义 SSE 事件处理（用于非标准事件），返回 true 表示已处理 */
       onEvent?: (eventType: string, data: any) => boolean
@@ -98,7 +108,8 @@ export function useGeneration() {
       onDone?: (result: any, fullText: string) => Promise<boolean | void> | boolean | void
     },
   ): Promise<void> {
-    const k = stateKey(projectId, key)
+    const kind: GenKind = options.kind || 'chapter'
+    const k = stateKey(projectId, key, kind)
     const state = ensureState(k, label)
 
     if (state.status === 'generating') {
@@ -277,8 +288,8 @@ export function useGeneration() {
   }
 
   /** 停止指定生成 */
-  function stopGeneration(projectId: string, key: string | number) {
-    const k = stateKey(projectId, key)
+  function stopGeneration(projectId: string, key: string | number, kind: GenKind = 'chapter') {
+    const k = stateKey(projectId, key, kind)
     activeAborts.get(k)?.abort()
     activeAborts.delete(k)
     if (states[k]) {

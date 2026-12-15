@@ -224,19 +224,39 @@ class StoryDiagnosticsAgent:
         return issues
 
     def _find_last_appearance(self, project_id: str, name: str, first_ch: int, total_chapters: int) -> int:
-        """扫描章节文件，找到角色最后一次出场的章节号"""
-        from pathlib import Path
+        """扫描章节正文，找到角色最后一次出场的章节号。
+
+        正文路径**不能按章号猜**（`chapter_{n:04d}.md`）：新存储布局的文件名与章号无关
+        （`versions/<chapter_id>/vNNNNNN.md`），猜出来的要么不存在、要么是旧布局的陈旧副本。
+        唯一可靠的来源是数据库里的章节指针 `Chapter.file_path`。
+
+        **必须在会话内取出普通数据再读文件**：`get_session()` 出口会提交并关闭会话，
+        提交时 ORM 属性全部过期，出了 with 再读 `row.file_path` 会抛
+        `DetachedInstanceError`（被上层 except 吞掉 → 这段诊断整块漏报）。
+        """
+        from app.db.models import Chapter
+        from app.services.chapter_store import ChapterStore
+
         last = first_ch
-        for ch_num in range(total_chapters, first_ch - 1, -1):
-            chapter_file = Path(f"./projects/{project_id}/chapters/chapter_{ch_num:04d}.md")
-            if chapter_file.exists():
-                try:
-                    content = chapter_file.read_text(encoding="utf-8")
-                    if name in content:
-                        last = ch_num
-                        break
-                except Exception:
-                    continue
+        if not self.db:
+            return last
+        with self.db.get_session() as session:
+            rows = (
+                session.query(Chapter.chapter_number, Chapter.file_path)
+                .filter(
+                    Chapter.project_id == project_id,
+                    Chapter.chapter_number >= first_ch,
+                )
+                .order_by(Chapter.chapter_number.desc())
+                .all()
+            )
+        for chapter_number, file_path in rows:
+            if chapter_number > total_chapters:
+                continue
+            content = ChapterStore.read_text(file_path)
+            if content and name in content:
+                last = chapter_number
+                break
         return last
 
     async def _check_community_structure(self, project_id: str) -> List[DiagnosticIssue]:

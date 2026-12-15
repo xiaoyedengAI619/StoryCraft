@@ -23,6 +23,9 @@ from app.db import Outline as DBOutline, DetailedOutline as DBDetailedOutline
 from app.services.project_manager import ProjectManager
 from app.services.entity_manager import EntityManager
 from app.services.volume_manager import VolumeManager
+from app.services.chapter_generator import ChapterGenerator
+from app.services.chapter_store import ConcurrentWriteConflict, StaleRevisionError
+from app.api.chapter_routes import get_chapter_generator
 
 router = APIRouter(prefix="/api/v1/projects", tags=["projects"])
 
@@ -583,9 +586,11 @@ async def generate_detailed_outline(
 
             # 逐章生成章纲
             chapter_outlines = []
+            persistence_failures: list[dict] = []
             for cn in chapter_numbers:
                 yield _sse_message("progress", message=f"生成第 {cn} 章章纲...")
                 try:
+                    base = chapter_outline_gen.capture_base(project_id, int(cn))
                     ch_outline = await chapter_outline_gen.generate(
                         project_id=project_id,
                         chapter_number=int(cn),
@@ -594,16 +599,30 @@ async def generate_detailed_outline(
                         "chapter_number": int(cn),
                         "outline": ch_outline,
                     })
-                    # 持久化到 Chapter 表
-                    await chapter_outline_gen.save_chapter_outline(project_id, int(cn), ch_outline)
+                    # 持久化到 Chapter 表。**返回值必须看**：save_chapter_outline 在
+                    # "找不到这一章"或写库异常时返回 False，旧实现直接忽略，
+                    # 于是用户看到"生成完成"、章纲其实没落库（Codex 2026-09 P2 #15）。
+                    saved = await chapter_outline_gen.save_chapter_outline(
+                        project_id, int(cn), ch_outline, base=base
+                    )
+                    if not saved:
+                        persistence_failures.append({
+                            "chapter_number": int(cn),
+                            "message": "章纲已生成，但没能写进该章节（章节可能不存在）",
+                        })
                 except Exception as e:
                     logger.warning(f"第 {cn} 章章纲生成失败: {e}")
                     chapter_outlines.append({
                         "chapter_number": int(cn),
                         "error": str(e),
                     })
+                    persistence_failures.append({
+                        "chapter_number": int(cn),
+                        "message": f"生成失败: {e}",
+                    })
 
             # 持久化到 DetailedOutline 表
+            detail_saved = True
             try:
                 import uuid
                 with project_manager.db.get_session() as session:
@@ -617,10 +636,31 @@ async def generate_detailed_outline(
                     session.commit()
                 logger.info(f"[project_routes] 细纲已保存到 DB: {len(chapter_outlines)} 章")
             except Exception as e:
+                detail_saved = False
                 logger.error(f"[project_routes] 保存细纲失败: {e}")
 
-            yield _sse_message("complete", data={"detailed_outline": chapter_outlines})
-            logger.info(f"细纲生成成功: project_id={project_id}, {len(chapter_outlines)} 章")
+            if not detail_saved or persistence_failures:
+                # 如实上报：不把"部分没落库"说成完成（旧实现只写日志，界面显示完成）
+                reasons = []
+                if not detail_saved:
+                    reasons.append("细纲汇总未能写入数据库")
+                if persistence_failures:
+                    reasons.append(f"{len(persistence_failures)} 章的章纲没有落库")
+                yield _sse_message("warning", data={
+                    "detail_saved": detail_saved,
+                    "failed": persistence_failures,
+                    "message": "；".join(reasons),
+                })
+
+            yield _sse_message("complete", data={
+                "detailed_outline": chapter_outlines,
+                "persisted": detail_saved and not persistence_failures,
+                "failed": persistence_failures,
+            })
+            logger.info(
+                f"细纲生成结束: project_id={project_id}, {len(chapter_outlines)} 章, "
+                f"落库失败 {len(persistence_failures)} 章, 汇总写入={detail_saved}"
+            )
 
         except Exception as e:
             logger.error(f"生成细纲失败: {e}", exc_info=True)
@@ -713,6 +753,8 @@ async def get_chapter_content(
                     with open(chapter.file_path, "r", encoding="utf-8") as f:
                         content = f.read()
 
+            from app.core.read_budget import chapter_revision
+
             return {
                 "success": True,
                 "data": {
@@ -723,6 +765,8 @@ async def get_chapter_content(
                     "status": chapter.status,
                     "summary": chapter.summary,
                     "content": content,
+                    # 读-改-写的基准：保存时带回 expected_revision，过期就 409
+                    "revision": chapter_revision(content),
                 }
             }
     except HTTPException:
@@ -737,37 +781,59 @@ async def update_chapter_content(
     project_id: str,
     chapter_id: str,
     request: Dict[str, Any] = Body(...),
-    project_manager: ProjectManager = Depends(get_project_manager)
+    project_manager: ProjectManager = Depends(get_project_manager),
+    generator: ChapterGenerator = Depends(get_chapter_generator),
 ):
-    """更新章节内容"""
+    """更新章节内容。
+
+    正文写入统一走 `ChapterGenerator.update_chapter`（内部是 ChapterStore）。
+    原实现直接 `open(path, "w")` 截断写文件：写一半崩了就是半截正文、没有版本快照、
+    提交失败还可能磁盘与数据库不一致。这里不再自己动文件。
+
+    请求体可带 `expected_revision`（读取接口返回的 `revision`）：过期说明这一章
+    在编辑期间被 AI/别的会话改过 → **409**，且一个字节都不写。
+    """
     try:
         content = request.get("content", "")
         title = request.get("title")
+        expected_revision = request.get("expected_revision")
+        # 路径里已经是稳定 ID；请求体若也带了 ID，两者必须一致（防客户端拿错目标）
+        body_chapter_id = request.get("chapter_id")
+        if body_chapter_id and body_chapter_id != chapter_id:
+            raise HTTPException(
+                status_code=409,
+                detail=f"保存目标不一致：请求体是 {body_chapter_id}，路径是 {chapter_id}。本次未写入。",
+            )
 
         with project_manager.db.get_session() as session:
             from app.db import Chapter
-            chapter = session.query(Chapter).filter_by(
+            exists = session.query(Chapter).filter_by(
                 project_id=project_id, chapter_id=chapter_id
             ).first()
-            if not chapter:
+            if not exists:
                 raise HTTPException(status_code=404, detail="章节不存在")
 
-            if title:
-                chapter.title = title
-            if content:
-                chapter.word_count = len(content)
-                # 写入文件
-                if chapter.file_path:
-                    import os
-                    os.makedirs(os.path.dirname(chapter.file_path), exist_ok=True)
-                    with open(chapter.file_path, "w", encoding="utf-8") as f:
-                        f.write(content)
+        result: Dict[str, Any] = {"chapter_id": chapter_id}
+        # 显式提交空串 = 要求清空正文；字段缺失才是"本次不动正文"
+        clear_content = "content" in request and request.get("content") == ""
+        if content or title or clear_content:
+            updated = await generator.update_chapter(
+                chapter_id=chapter_id,
+                content=content,
+                title=title,
+                expected_revision=expected_revision,
+                clear_content=clear_content,
+            )
+            # 回带新的基准：客户端接着用，不必每次重新读取
+            result["revision"] = updated.get("revision")
 
-            session.commit()
-
-        return {"success": True, "data": {"chapter_id": chapter_id}}
+        return {"success": True, "data": result}
     except HTTPException:
         raise
+    except (StaleRevisionError, ConcurrentWriteConflict) as e:
+        # 基准过期或事务内被抢先：统一 409 而不是 500
+        logger.warning(f"章节写入冲突: {e}")
+        raise HTTPException(status_code=409, detail=str(e))
     except Exception as e:
         logger.error(f"更新章节内容失败: {e}")
         raise HTTPException(status_code=500, detail=str(e))

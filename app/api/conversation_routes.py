@@ -20,7 +20,9 @@ from app.pydantic_models.conversation_models import (
     Message,
 )
 from app.tools.results import display_text
-from app.core.turn_control import build_stop_notice, clear_stop, is_stop_requested, request_stop
+from app.core.turn_control import (
+    begin_turn, build_stop_notice, clear_stop, end_turn, is_stop_requested, request_stop,
+)
 from app.core.plan_view import plan_view, trace_view
 
 router = APIRouter(prefix="/api/v1/conversations", tags=["conversations"])
@@ -365,6 +367,54 @@ def get_conversation_agent(request: Request):
 
 # ── 路由 ──
 
+#: 互斥闸的拒绝文案：所有会**执行**（可能写库/写正文）的入口共用同一句
+_TURN_BUSY_DETAIL = "这一轮还在执行中：等它结束，或先用「停止」中断当前这轮再发下一条。"
+
+
+class _TurnStream(StreamingResponse):
+    """断开可能早于首次迭代，也可能发生在发送事件时。两处清理只释放一次。"""
+
+    def __init__(self, session_id, events):
+        self._session_id = session_id
+        super().__init__(self._iterate(events), media_type="text/event-stream")
+
+    def _release(self):
+        if self._session_id:
+            session_id, self._session_id = self._session_id, None
+            end_turn(session_id)
+
+    async def _iterate(self, events):
+        try:
+            async for event in events:
+                yield event
+        finally:
+            try:
+                await events.aclose()
+            finally:
+                self._release()
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            try:
+                await self.body_iterator.aclose()
+            finally:
+                self._release()
+
+
+def _require_turn(session_id: str) -> None:
+    """占住这个会话的一轮执行；已被占用就 409（不排队、不静默并行）。
+
+    所有执行入口（`/chat`、`/chat/stream`、`/resume`、`/resume/stream`、
+    `/tasks/{id}/execute`）都必须走这里。以前只有 `/chat/stream` 上锁，
+    用户点"确认执行"（走 resume）或双击"执行任务"就能和正在跑的那一轮并发，
+    同一批写操作各跑一遍（Codex 2026-09 遗留项）。
+    """
+    if not begin_turn(session_id, getattr(_db_mgr, "db_path", None)):
+        raise HTTPException(status_code=409, detail=_TURN_BUSY_DETAIL)
+
+
 @router.post("")
 async def create_conversation(
     req: CreateConversationRequest,
@@ -414,6 +464,10 @@ async def send_message(
     session = _sessions.get(session_id)
     if not session:
         raise HTTPException(status_code=404, detail="对话不存在")
+
+    # 与 /chat/stream 同一道互斥闸：同一会话同一时刻只跑一轮。以前只有流式入口上锁，
+    # 非流式 /chat 能和工作中的那一轮并发——同一批步骤各跑一遍（Codex 2026-09 遗留项）。
+    _require_turn(session_id)
 
     try:
         # 记录用户消息
@@ -479,6 +533,9 @@ async def send_message(
     except Exception as e:
         logger.error(f"对话失败: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        # 无论正常结束还是报错都要放锁，否则这个会话再也发不出下一条
+        end_turn(session_id)
 
 
 @router.post("/{session_id}/chat/stream")
@@ -502,6 +559,10 @@ async def send_message_stream(
     session = _sessions.get(session_id)
     if not session:
         raise HTTPException(status_code=404, detail="对话不存在")
+
+    # 会话互斥：同一会话同一时刻只跑一轮。两轮并发会让同一批步骤各跑一遍
+    # （重复写正文、重复注册实体），也会让 checkpoint 互相覆盖。
+    _require_turn(session_id)
 
     async def event_stream():
         try:
@@ -602,8 +663,6 @@ async def send_message_stream(
                         stopped_by_user = True
                         stop_notice = build_stop_notice(node_data.get("plan") or [])
                         final_response = stop_notice
-                        yield f"data: {json.dumps({'type': 'stopped', 'data': {'message': stop_notice}}, ensure_ascii=False)}\n\n"
-                        yield f"data: {json.dumps({'type': 'result', 'data': {'content': stop_notice}}, ensure_ascii=False)}\n\n"
                         break
 
                 # 一轮结束：清掉停止标记（不影响下一轮），并让汇报走"停止"文案
@@ -632,7 +691,6 @@ async def send_message_stream(
                             approval_msg = "以下操作需要确认后执行：\n" + "\n".join(
                                 f"{i+1}. {s.get('description', '')}" for i, s in enumerate(pending_plan)
                             )
-                            yield f"data: {json.dumps({'type': 'approval', 'data': {'message': approval_msg, 'plan': [{'description': s.get('description'), 'tool': s.get('tool')} for s in pending_plan], 'task_proposals': task_proposals}}, ensure_ascii=False)}\n\n"
                             # 保存 task_proposals 到 session（按计划指纹去重，避免同一计划被确认两次）
                             from app.pydantic_models.conversation_models import TaskProposal as TP
 
@@ -648,6 +706,7 @@ async def send_message_stream(
                             ai_msg = Message(role="agent", content=approval_msg)
                             session.messages.append(ai_msg)
                             _save_session(session)
+                            yield f"data: {json.dumps({'type': 'approval', 'data': {'message': approval_msg, 'plan': [{'description': s.get('description'), 'tool': s.get('tool')} for s in pending_plan], 'task_proposals': task_proposals}}, ensure_ascii=False)}\n\n"
                     except Exception as e:
                         logger.warning(f"SSE interrupt 检测失败: {e}")
 
@@ -661,6 +720,9 @@ async def send_message_stream(
                     ai_msg = Message(role="agent", content=final_response)
                     session.messages.append(ai_msg)
                     _save_session(session)
+                    if stopped_by_user:
+                        yield f"data: {json.dumps({'type': 'stopped', 'data': {'message': final_response}}, ensure_ascii=False)}\n\n"
+                    yield f"data: {json.dumps({'type': 'result', 'data': {'content': final_response}}, ensure_ascii=False)}\n\n"
 
             else:
                 # 回退：无图时用普通 chat
@@ -684,7 +746,7 @@ async def send_message_stream(
             logger.error(f"SSE 流式对话失败: {e}")
             yield f"data: {json.dumps({'type': 'error', 'data': {'message': str(e)}}, ensure_ascii=False)}\n\n"
 
-    return StreamingResponse(event_stream(), media_type="text/event-stream")
+    return _TurnStream(session_id, event_stream())
 
 
 @router.post("/{session_id}/stop")
@@ -694,6 +756,18 @@ async def stop_turn(session_id: str, agent=Depends(get_conversation_agent)):
     为什么要它：以前只能在**计划确认阶段**拒绝整份计划，一旦开始执行就只能等它跑完。
     现在流式执行会在**节点边界**检查这个标记并收尾，并给出"停在哪一步"的确定性文案。
     """
+    db_path = getattr(_db_mgr, "db_path", None)
+    if db_path and db_path != ":memory:":
+        # 工作进程各自缓存会话。按共享的本轮标识投递，不改写可能已进入下一轮的图。
+        try:
+            delivered = request_stop(session_id, db_path)
+        except OSError as exc:
+            logger.exception("停止请求投递失败")
+            raise HTTPException(status_code=503, detail="停止请求未送达，请重试") from exc
+        if not delivered and not _sessions.get(session_id):
+            raise HTTPException(status_code=404, detail="未找到正在执行的会话")
+        return {"success": True, "stopping": delivered}
+
     if not _sessions.get(session_id):
         raise HTTPException(status_code=404, detail="对话不存在")
 
@@ -723,6 +797,9 @@ async def resume_graph(
     session = _sessions.get(session_id)
     if not session:
         raise HTTPException(status_code=404, detail="对话不存在")
+
+    # 恢复执行同样会写库（执行已确认的计划），必须和 chat 共用同一道互斥闸
+    _require_turn(session_id)
 
     try:
         response: ChatResponse = await agent.resume_with_approval(
@@ -757,6 +834,8 @@ async def resume_graph(
     except Exception as e:
         logger.error(f"恢复执行失败: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        end_turn(session_id)
 
 
 @router.post("/{session_id}/resume/stream")
@@ -770,24 +849,66 @@ async def resume_graph_stream(
     if not session:
         raise HTTPException(status_code=404, detail="对话不存在")
 
+    # 与 /chat/stream 同一道锁：流式恢复期间不允许再来一轮
+    _require_turn(session_id)
+
     async def event_stream():
-        async for event in agent.resume_with_approval_stream(
-            project_id=session.project_id,
-            approved=approved,
-            session_id=session_id,
-        ):
-            yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+        try:
+            async for event in agent.resume_with_approval_stream(
+                project_id=session.project_id,
+                approved=approved,
+                session_id=session_id,
+            ):
+                if event["type"] == "result":
+                    ai_msg = Message(role="agent", content=event["data"]["content"])
+                    session.messages.append(ai_msg)
+                    # 更新提案状态
+                    for p in session.task_proposals:
+                        if getattr(p, 'status', '') == 'pending':
+                            p.status = event["data"].get("execution_status", "failed")
+                    _save_session(session)
+                yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+        except Exception:
+            logger.exception("恢复对话流失败")
+            yield 'data: {"type":"error","data":{"message":"执行结果未确认，请核对计划记录"}}\n\n'
 
-            if event["type"] == "result":
-                ai_msg = Message(role="agent", content=event["data"]["content"])
-                session.messages.append(ai_msg)
-                # 更新提案状态
-                for p in session.task_proposals:
-                    if getattr(p, 'status', '') == 'pending':
-                        p.status = event["data"].get("execution_status", "failed")
-                _save_session(session)
+    return _TurnStream(session_id, event_stream())
 
-    return StreamingResponse(event_stream(), media_type="text/event-stream")
+
+def _claim_task(session_id, task_id, project_id, params, proposal):
+    """先提交唯一领取记录。已完成返回原回执，未知结果保留供核对。"""
+    from hashlib import sha256
+    from sqlalchemy.dialects.sqlite import insert
+    from app.db.models import TaskExecutionDB
+    if not hasattr(_db_mgr, "get_session"):
+        return None
+    digest = sha256(json.dumps(params or {}, sort_keys=True).encode()).hexdigest()
+    with _db_mgr.get_session() as db:
+        key = (session_id, task_id)
+        if proposal and proposal.status in ("pending", "approved"):
+            claimed = db.execute(insert(TaskExecutionDB).values(
+                session_id=session_id, task_id=task_id, project_id=project_id, request_hash=digest
+            ).on_conflict_do_nothing())
+            if claimed.rowcount == 1:
+                return None
+        record = db.get(TaskExecutionDB, key)
+        if record is None:
+            return None
+        if record.project_id != project_id or record.request_hash != digest:
+            raise HTTPException(status_code=409, detail="任务目标或参数已改变，请重新生成提案")
+        if record.response is None:
+            raise HTTPException(status_code=409, detail="上次任务执行结果未确认，请先核对已保存内容，禁止重复执行")
+        return record.response
+
+
+def _finish_task(session_id, task_id, response):
+    from app.db.models import TaskExecutionDB
+    from fastapi.encoders import jsonable_encoder
+    if hasattr(_db_mgr, "get_session"):
+        with _db_mgr.get_session() as db:
+            record = db.get(TaskExecutionDB, (session_id, task_id))
+            record.response = jsonable_encoder(response)
+    return response
 
 
 @router.post("/{session_id}/tasks/{task_id}/execute")
@@ -809,77 +930,60 @@ async def execute_task(
             proposal = p
             break
 
-    if not proposal:
-        raise HTTPException(status_code=404, detail="任务提案不存在")
-
-    if proposal.status not in ("pending", "approved"):
-        raise HTTPException(status_code=400, detail=f"任务状态为 {proposal.status}，无法执行")
-
+    _require_turn(session_id)
     try:
-        # 合并用户提供的参数
-        if req and req.params:
-            proposal.params.update(req.params)
+        params = req.params if req else None
+        # 生效参数 = 提案自带参数 + 本次覆盖参数；只哈希请求里的 params 会让
+        # "先带参执行、再不带参重试"把同一提案误判成"参数已改变"。
+        effective_params = dict(proposal.params or {}) if proposal else {}
+        if params:
+            effective_params.update(params)
+        cached = _claim_task(session_id, task_id, session.project_id, effective_params, proposal)
+        if cached is not None:
+            if proposal:
+                data = cached["data"]
+                proposal.status = data["status"]
+                proposal.result = data.get("result", {"message": data.get("message", "")})
+            return cached
+        if not proposal:
+            raise HTTPException(status_code=404, detail="任务提案不存在")
+        if proposal.status not in ("pending", "approved"):
+            raise HTTPException(status_code=400, detail=f"任务状态为 {proposal.status}，无法执行")
 
-        # 更新状态
+        if params:
+            proposal.params.update(params)
         proposal.status = "approved"
-
-        # 优先检查是否有 pending interrupt，如有则恢复图执行
-        if agent._graph is not None:
-            try:
-                config = {"configurable": {"thread_id": session_id}}
-                state = await agent._graph.aget_state(config)
-                for task in (state.tasks or []):
-                    if hasattr(task, 'interrupts') and task.interrupts:
-                        logger.info(f"[execute_task] 检测到 pending interrupt，恢复图执行")
-                        response = await agent.resume_with_approval(
-                            project_id=session.project_id,
-                            approved=True,
-                            novel_context=session.novel_context,
-                            session_id=session_id,
-                        )
-                        proposal.status = response.message.metadata.get("execution_status", "failed")
-                        proposal.result = {"message": response.message.content}
-                        _save_session(session)
-                        return {
-                            "success": True,
-                            "data": {
-                                "task_id": task_id,
-                                "status": proposal.status,
-                                "message": response.message.content,
-                            },
-                        }
-            except Exception as e:
-                logger.warning(f"[execute_task] 检查 interrupt 失败，回退 resume_with_approval: {e}")
-
-        # 没有挂起的 interrupt（例如 checkpoint 丢失/会话被重建）：
-        # 这里**不能**再调用 resume —— resume 的语义是"从暂停点继续"，
-        # 没有暂停点会被 LangGraph 当成新输入从入口重跑整图（重新规划 + 再次执行写操作）。
-        # 这条路走"直接执行提案计划"的后备逻辑，由上面的状态校验保证不会重复执行。
-        if agent._graph is not None:
-            logger.info(f"[execute_task] 无 pending interrupt，改用直接执行提案计划（后备路径）")
-
-        # 最终回退：普通任务执行
-        result = await agent.execute_task(
-            project_id=session.project_id,
-            task=proposal,
-        )
-
-        proposal.status = "executed" if result.get("status") == "executed" else "failed"
-        proposal.result = result
-        _save_session(session)
-
-        return {
-            "success": True,
-            "data": {
-                "task_id": task_id,
-                "status": proposal.status,
-                "result": result,
-            },
-        }
-    except Exception as e:
-        proposal.status = "failed"
-        logger.error(f"任务执行失败: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        try:
+            pending = False
+            if agent._graph is not None:
+                state = await agent._graph.aget_state({"configurable": {"thread_id": session_id}})
+                pending = any(getattr(task, "interrupts", None) for task in (state.tasks or []))
+            if pending:
+                response = await agent.resume_with_approval(
+                    project_id=session.project_id, approved=True,
+                    novel_context=session.novel_context, session_id=session_id,
+                )
+                proposal.status = response.message.metadata.get("execution_status", "failed")
+                proposal.result = {"message": response.message.content}
+                payload = proposal.result
+            else:
+                # 无 pending interrupt 时才走最终回退，恢复失败不得再次派发。
+                result = await agent.execute_task(project_id=session.project_id, task=proposal)
+                proposal.status = "executed" if result.get("status") == "executed" else "failed"
+                proposal.result = result
+                payload = {"result": result}
+            receipt = _finish_task(session_id, task_id, {
+                "success": proposal.status == "executed",
+                "data": {"task_id": task_id, "status": proposal.status, **payload},
+            })
+            _save_session(session)
+            return receipt
+        except Exception as e:
+            proposal.status = "failed"
+            logger.exception("任务执行结果未确认，禁止自动重放")
+            raise HTTPException(status_code=500, detail="任务结果未确认，请先核对已保存内容") from e
+    finally:
+        end_turn(session_id)
 
 
 @router.get("/{session_id}/history")

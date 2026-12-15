@@ -410,9 +410,13 @@ function scrollToBottom() {
 
 // 运行中打断：请求后端在节点边界停下（服务端会给出"停在哪一步"的确定性文案）
 async function handleStop() {
-  currentTool.value = '正在停止…'
+  const session = convStore.sessionId
+  const previous = currentTool.value
   try {
-    await convStore.stopTurn()
+    const delivered = await convStore.stopTurn()
+    if (session !== convStore.sessionId || currentTool.value !== previous) return
+    if (delivered) currentTool.value = '正在停止…'
+    else ElMessage.info('当前没有正在执行的任务')
   } catch (e: any) {
     ElMessage.warning('停止请求发送失败：' + (e.message || '未知错误'))
   }

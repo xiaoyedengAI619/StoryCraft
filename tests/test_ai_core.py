@@ -4,6 +4,7 @@
 测试 AI Core 各个模块的功能
 """
 
+import gc
 import os
 import shutil
 import tempfile
@@ -34,6 +35,17 @@ def tmp_dir():
     try:
         yield path
     finally:
+        # ChromaDB 的 PersistentClient 会把目录里的 sqlite 文件一直开着，Windows 上
+        # rmtree 直接失败——于是每跑一次测试就在 data/ 漏一个 sc_test_*（实测累积 100+ 个，
+        # 且部分目录连 ACL 都读不出来、只能管理员清理）。先清掉 Chroma 的全局客户端缓存
+        # 再删，才能真正删干净。
+        try:
+            import chromadb
+
+            chromadb.api.client.SharedSystemClient.clear_system_cache()
+        except Exception:
+            pass
+        gc.collect()
         shutil.rmtree(path, ignore_errors=True)
         if os.path.exists(path):
             # 清理失败不能静默：否则临时目录会持续堆积且无人察觉

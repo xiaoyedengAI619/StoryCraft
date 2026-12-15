@@ -385,6 +385,16 @@ class BeatSheet(Base):
     created_at = Column(DateTime, default=datetime.now)
 
 
+class DeletedChapter(Base):
+    """删除时的章节元数据，与正文版本分开保留。"""
+    __tablename__ = 'deleted_chapters'
+    chapter_id = Column(String(50), primary_key=True)
+    project_id = Column(String(50), ForeignKey('projects.project_id'), nullable=False, index=True)
+    title = Column(String(200))
+    chapter_outline = Column(JSON)
+    deleted_at = Column(DateTime, default=datetime.now)
+
+
 class ChapterVersion(Base):
     """章节版本历史 — 回退追踪"""
     __tablename__ = 'chapter_versions'
@@ -420,6 +430,24 @@ class UserPreference(Base):
     __table_args__ = (
         UniqueConstraint('user_id', 'project_id', name='uq_user_project_pref'),
     )
+
+
+class PendingChapterIndex(Base):
+    """与章节重排同事务登记，索引同步完成后移除。"""
+    __tablename__ = "pending_chapter_indexes"
+    project_id = Column(String(50), primary_key=True)
+    moves = Column(JSON, nullable=False)
+
+
+class TaskExecutionDB(Base):
+    """任务领取和完成分开提交。没有完成回执的任务必须先核对，不能重放。"""
+    __tablename__ = "task_executions"
+    session_id = Column(String(50), primary_key=True)
+    task_id = Column(String(50), primary_key=True)
+    project_id = Column(String(50), nullable=False, index=True)
+    request_hash = Column(String(64), nullable=False)
+    response = Column(JSON, nullable=True)
+    created_at = Column(DateTime, default=datetime.now)
 
 
 class ConversationSessionDB(Base):

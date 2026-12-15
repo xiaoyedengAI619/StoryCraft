@@ -56,7 +56,7 @@ export const conversationApi = {
 
   // POST /api/v1/conversations/{sessionId}/stop
   // 运行中打断：流式执行会在节点边界停下，并服务端生成"停在哪一步"的文案
-  stopTurn(sessionId: string): Promise<any> {
+  stopTurn(sessionId: string): Promise<{ success: boolean; stopping: boolean }> {
     return api.post(`/conversations/${sessionId}/stop`)
   },
 

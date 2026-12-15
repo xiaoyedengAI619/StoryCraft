@@ -142,7 +142,10 @@ async def save_outline(
                         status="draft",
                         word_count=chapter_data.word_count or 0,
                         volume_id=volume_map.get(chapter_data.chapter_number),
-                        file_path=f"./projects/{project_id}/chapters/chapter_{chapter_data.chapter_number:04d}.md",
+                        # 不预置文件路径：正文文件由 ChapterStore 在**第一次写入**时按
+                        # chapter_id 生成（versions/<chapter_id>/vNNNNNN.md）。
+                        # 以前这里预先写死 chapter_NNNN.md，章号一改就指向不存在的文件。
+                        file_path="",
                         created_at=datetime.now()
                     )
                     session.add(chapter)

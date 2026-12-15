@@ -21,6 +21,7 @@ aiosqlite>=0.20.0             # 异步检查点存储直接依赖
 
 # ── 向量检索 ──
 chromadb>=0.4.15
+filelock>=3.13
 sentence-transformers>=2.2.0   # 提供 Embedding 与 Rerank（CrossEncoder）本地模型
 scikit-learn>=1.3.0            # 角色检索的语义排序（app/rag/engine.py）；sentence-transformers 亦会传递安装
 rank-bm25>=0.2.2               # 混合检索的关键词一路

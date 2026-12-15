@@ -34,6 +34,18 @@ def _events(response):
     return [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
 
 
+async def test_disconnect_never_finishes_partial_output():
+    from app.api.chapter_stream_routes import _stream_generate
+    async def stream(**kwargs):
+        yield "前半段"
+        yield "后半段"
+    req = SimpleNamespace(is_disconnected=AsyncMock(side_effect=[False, True]))
+    chunks = _stream_generate(SimpleNamespace(chat_stream=stream), "生成", req)
+    assert await anext(chunks) == "前半段"
+    with pytest.raises(ConnectionAbortedError):
+        await anext(chunks)
+
+
 def test_outline_generation_failure_stops_before_building_brief():
     outline_generator = SimpleNamespace(
         generate=AsyncMock(side_effect=RuntimeError("章纲字段校验失败：key_scenes")),
@@ -200,7 +212,7 @@ def test_saved_markdown_is_used_without_regenerating():
     gen = SimpleNamespace(generate=AsyncMock(), save_chapter_outline=AsyncMock())
     app = _app_with_outline_generator(gen)
     session = MagicMock()
-    session.query.return_value.filter_by.return_value.first.return_value = SimpleNamespace(chapter_outline=json.dumps(markdown))
+    session.query.return_value.filter_by.return_value.first.return_value = SimpleNamespace(chapter_id="c6", chapter_outline=json.dumps(markdown))
     session.query.return_value.join.return_value.filter.return_value.first.return_value = None
     session.__enter__.return_value = session
     app.state.db = SimpleNamespace(get_session=lambda: session)

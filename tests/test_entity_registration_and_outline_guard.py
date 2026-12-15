@@ -53,6 +53,12 @@ def test_entity_manager_normalises_type_on_create():
         def add(self, obj):
             captured["entity_type"] = obj.entity_type
 
+        def query(self, *args, **kwargs):
+            # create_entity 现在会先按 (项目, 类型, 名字) 查重（幂等）；这里模拟"没查到"
+            return SimpleNamespace(
+                filter_by=lambda **kw: SimpleNamespace(first=lambda: None)
+            )
+
         def __enter__(self):
             return self
 
@@ -134,7 +140,7 @@ async def test_update_outline_refuses_stale_revision():
             return self
         def first(self):
             return SimpleNamespace(
-                title="契约者", theme="成长", core_conflict="守护", sections=[],
+                outline_id="o", content="", title="契约者", theme="成长", core_conflict="守护", sections=[],
             )
 
     class FakeSession:
@@ -177,7 +183,7 @@ async def test_update_outline_syncs_index_after_commit(index_fails):
     from unittest.mock import Mock
     from app.tools.execute_tools import update_outline
     from app.tools.query_tools import set_services
-    row = SimpleNamespace(title="总纲", theme="旧主题", core_conflict="守城", sections=[])
+    row = SimpleNamespace(outline_id="o", content="", title="总纲", theme="旧主题", core_conflict="守城", sections=[])
     session = Mock()
     session.query.return_value.filter_by.return_value.order_by.return_value.first.return_value = row
     from contextlib import contextmanager

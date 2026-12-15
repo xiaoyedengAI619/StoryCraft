@@ -164,6 +164,8 @@ async def lifespan(app: FastAPI):
         volume_manager=app.state.volume_manager,
     )
 
+    app.state.chapter_generator.recover_pending_indexes()
+
     # Phase 4: 初始化对话 Agent（多轮创作讨论 + 意图翻译 + 任务委派）
     app.state.conversation_agent = ConversationAgent(
         llm_client=app.state.llm_client,

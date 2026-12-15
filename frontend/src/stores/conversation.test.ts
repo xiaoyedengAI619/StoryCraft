@@ -5,6 +5,10 @@ import { createPinia, setActivePinia } from 'pinia'
 vi.mock('@/api/conversations', () => ({
   conversationApi: {
     getPlan: vi.fn(),
+    stopTurn: vi.fn(),
+    sendStream: vi.fn(),
+    sendMessage: vi.fn(),
+    resumeStream: vi.fn(),
     getHistory: vi.fn(),
   },
 }))
@@ -29,6 +33,31 @@ describe('conversation store · 计划持久化', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
     vi.clearAllMocks()
+  })
+
+  it.each([true, false])('向界面返回实际停止投递状态 %s', async (stopping) => {
+    const store = useConversationStore()
+    store.sessionId = 's1'
+    vi.mocked(conversationApi.stopTurn).mockResolvedValue({ success: true, stopping })
+    expect(await store.stopTurn()).toBe(stopping)
+    expect(conversationApi.stopTurn).toHaveBeenCalledWith('s1')
+  })
+
+  it('发送后断网不能改用普通接口重复派发', async () => {
+    const store = useConversationStore()
+    store.sessionId = 's1'
+    vi.mocked(conversationApi.sendStream).mockRejectedValueOnce(new TypeError('网络断开'))
+    await expect(store.sendMessageStream('确认')).rejects.toThrow(/未确认/)
+    expect(conversationApi.sendMessage).not.toHaveBeenCalled()
+    expect(store.messages.map(m => m.content)).toEqual(['确认'])
+  })
+
+  it('确认流只有进度没有结果时不能算成功', async () => {
+    const store = useConversationStore()
+    store.sessionId = 's1'
+    vi.mocked(conversationApi.resumeStream).mockResolvedValueOnce(new Response('data: {"type":"step_done","data":{"step":1}}\n\n'))
+    await expect(store.confirmPlan(true)).rejects.toThrow(/未确认/)
+    expect(store.messages).toHaveLength(0)
   })
 
   it('loadPlan 取回跨轮计划', async () => {

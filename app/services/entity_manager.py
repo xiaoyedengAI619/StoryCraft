@@ -107,6 +107,21 @@ class EntityManager:
             entity_id = f"{entity_type[:4]}_{uuid.uuid4().hex[:8]}"
 
             with self.db.get_session() as session:
+                # 幂等：同一项目里同类型同名已存在就返回它，不再造一条重复实体。
+                # 为什么必要：创建实体是"写新行"，重放/重启后重复执行不会像改正文那样
+                # 撞版本冲突，而是**悄悄多出一个同名实体**（后续按名字查会命中哪一条不确定）。
+                existing = (
+                    session.query(EntityModel)
+                    .filter_by(project_id=project_id, entity_type=entity_type, name=name)
+                    .first()
+                )
+                if existing:
+                    logger.info(
+                        f"[Entity] {name}({entity_type}) 已存在，复用 {existing.entity_id}"
+                        f"（未重复创建）"
+                    )
+                    return existing.entity_id
+
                 entity = Entity(
                     entity_id=entity_id,
                     project_id=project_id,

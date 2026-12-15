@@ -74,7 +74,10 @@ class StubChapterOutlineGenerator:
     async def generate(self, project_id, chapter_number):
         return {"chapter_number": chapter_number, "goal": "g", "conflict": "c", "key_scenes": []}
 
-    async def save_chapter_outline(self, project_id, chapter_number, outline):
+    def capture_base(self, project_id, chapter_number):
+        return ("c1", "r1")
+
+    async def save_chapter_outline(self, project_id, chapter_number, outline, base=None):
         return True
 
 

@@ -223,10 +223,15 @@ def test_sse_only_reports_complete_after_successful_save(failed_generation, save
     app = FastAPI()
     app.include_router(router, prefix="/projects/{project_id}/chapters")
     app.state.chapter_outline_generator = gen
+    chapter_gen = SimpleNamespace(
+        get_chapter_by_number=AsyncMock(return_value={"chapter_id": "c2", "outline_revision": "base"}),
+        update_chapter=AsyncMock(return_value={"chapter_id": "c2", "outline_revision": "saved"} if saved else False),
+    )
+    app.state.chapter_generator = chapter_gen
     with TestClient(app) as client:
         response = client.post("/projects/p/chapters/2/outline/generate", json={"user_input": "承接契约"})
     events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
     assert events[-1]["type"] == ("complete" if saved and not failed_generation else "error")
     assert gen.generate.call_args.kwargs["user_input"] == "承接契约"
     if failed_generation:
-        gen.save_chapter_outline.assert_not_awaited()
+        chapter_gen.update_chapter.assert_not_awaited()

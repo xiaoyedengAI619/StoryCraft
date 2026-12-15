@@ -285,26 +285,28 @@ class ProjectManager:
                     Entity, Relationship as RelModel, ReviewMetric, WorldSetting,
                     ConversationSessionDB, BeatSheet, UserPreference,
                     ProjectState, Foreshadowing, ChapterVersion, UserFeedbackLog,
+                    Scene, RelationshipEvent, StateChange, Appearance, Alias,
                 )
-                tables = [
-                    Chapter, Volume, Outline, DetailedOutline,
-                    Entity, RelModel, ReviewMetric, WorldSetting,
-                    ConversationSessionDB, BeatSheet, UserPreference,
-                    ProjectState, Foreshadowing, ChapterVersion, UserFeedbackLog,
-                ]
-                for table in tables:
-                    try:
-                        session.query(table).filter_by(project_id=project_id).delete()
-                    except Exception:
-                        pass
-                # ReviewMetric 通过 chapter_id 关联，需单独清理
-                try:
-                    from app.db.models import ReviewMetric as Rm
-                    ch_ids = session.query(Chapter.chapter_id).filter_by(project_id=project_id).all()
-                    if ch_ids:
-                        session.query(Rm).filter(Rm.chapter_id.in_([c[0] for c in ch_ids])).delete()
-                except Exception:
-                    pass
+                from app.db.models import DeletedChapter, WorldRule, ConversationMessageDB, TaskExecutionDB, PendingChapterIndex
+                # 先确定归属，按子表到父表删除。任何一步失败都应回滚。
+                chapters = session.query(Chapter.chapter_id).filter_by(project_id=project_id)
+                entities = session.query(Entity.entity_id).filter_by(project_id=project_id)
+                scenes = session.query(Scene.scene_id).filter(Scene.chapter_id.in_(chapters))
+                chats = session.query(ConversationSessionDB.session_id).filter_by(project_id=project_id)
+                for model, condition in (
+                    (ConversationMessageDB, ConversationMessageDB.session_id.in_(chats)),
+                    (Appearance, Appearance.scene_id.in_(scenes)),
+                    (Alias, Alias.entity_id.in_(entities)),
+                    *((model, model.chapter_id.in_(chapters))
+                      for model in (Scene, RelationshipEvent, StateChange, ReviewMetric)),
+                ):
+                    session.query(model).filter(condition).delete(synchronize_session=False)
+                for model in (
+                    ChapterVersion, DeletedChapter, Chapter, BeatSheet, Volume,
+                    DetailedOutline, Outline, RelModel, Entity, WorldRule, WorldSetting,
+                    PendingChapterIndex, TaskExecutionDB, ConversationSessionDB, UserPreference, ProjectState, Foreshadowing, UserFeedbackLog,
+                ):
+                    session.query(model).filter_by(project_id=project_id).delete(synchronize_session=False)
 
                 db_project = session.query(DBProject).filter_by(project_id=project_id).first()
                 if db_project:

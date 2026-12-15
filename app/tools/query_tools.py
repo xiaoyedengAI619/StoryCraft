@@ -502,14 +502,9 @@ async def get_outline(
                 lines.append(f"  故事弧线: {_get_story_arc(outline.sections)}")
                 # 附带指纹：改大纲时把它当 expected_revision 传回去（read-before-write），
                 # 可以避免"基于旧内容改写"覆盖掉别处的修改
-                from app.tools.execute_tools import _outline_revision
+                from app.tools.execute_tools import _outline_revision, _outline_state
 
-                revision = _outline_revision({
-                    "title": outline.title or "",
-                    "theme": outline.theme or "",
-                    "core_conflict": outline.core_conflict or "",
-                    "sections": outline.sections or [],
-                })
+                revision = _outline_revision(_outline_state(outline))
                 lines.append(f"  版本指纹: {revision}")
             else:
                 lines.append("  尚未生成总纲")

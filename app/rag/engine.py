@@ -266,6 +266,36 @@ class RAGEngine:
             logger.warning(f"删除文档失败 (collection={collection_name}): {e}")
             return 0
 
+    def remap_chapters(self, project_id: str, moves: dict[int, tuple[str, int]]) -> None:
+        """先读取全部受影响切片，再按稳定 ID 更新，互换时不重复搬移。"""
+        if not moves:
+            return
+        collection = self._get_collection(f"project_{project_id}_content")
+        rows = collection.get(where={"chapter": {"$in": list(moves)}},
+                              include=["documents", "metadatas", "embeddings"])
+        ids, docs, metas, vectors = [], [], [], []
+        destinations = dict(moves.values())
+        for i, doc_id in enumerate(rows["ids"]):
+            meta = rows["metadatas"][i]
+            old = meta["chapter"]
+            chapter_id, new = moves[old]
+            if meta.get("type") not in ("summary", "content_chunk"):
+                continue
+            # 上次更新成功但回执丢失时，该切片可能已经到达目标号。
+            if destinations.get(meta.get("chapter_id")) == old:
+                continue
+            if meta.get("chapter_id", chapter_id) != chapter_id:
+                raise ValueError(f"第{old}章索引身份不一致，请重建索引")
+            doc = rows["documents"][i]
+            if meta["type"] == "summary" and doc.startswith(f"第{old}章核心："):
+                doc = f"第{new}章核心：" + doc.removeprefix(f"第{old}章核心：")
+            ids.append(doc_id)
+            docs.append(doc)
+            vectors.append(rows["embeddings"][i].tolist())
+            metas.append({**meta, "chapter": new, "chapter_id": chapter_id})
+        if ids:
+            collection.update(ids=ids, documents=docs, metadatas=metas, embeddings=vectors)
+
     def delete_by_chapter(self, project_id: str, chapter_number: int) -> int:
         """按章节元数据精确清理正文集合，不用编号子串匹配相邻章节。"""
         collection_name = f"project_{project_id}_content"

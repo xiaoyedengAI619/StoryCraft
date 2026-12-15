@@ -31,8 +31,8 @@ api.interceptors.response.use(
     const message = error.response?.data?.detail || error.message
     console.error('API 错误:', message)
 
-    // 上报 5xx 到 Sentry
     const status = error.response?.status ?? 0
+    // 上报 5xx 到 Sentry
     if (status >= 500 && import.meta.env.PROD && import.meta.env.VITE_SENTRY_DSN) {
       Sentry.captureException(error, {
         contexts: {
@@ -45,7 +45,13 @@ api.interceptors.response.use(
       })
     }
 
-    return Promise.reject(new Error(message))
+    // 保留状态码：调用方要能区分"版本冲突（409）"和普通失败——
+    // 409 表示这一章刚被 AI/别的会话改过，**用户的改动没有被写入**，
+    // 必须提示用户重新读取后再保存，而不是静默重试（重试只会再次 409 或覆盖别人）。
+    const rejected = new Error(message) as Error & { status?: number; detail?: string }
+    rejected.status = status
+    rejected.detail = error.response?.data?.detail
+    return Promise.reject(rejected)
   }
 )
 

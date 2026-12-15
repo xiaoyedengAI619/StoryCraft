@@ -85,7 +85,7 @@ async def test_write_verification_is_distinct_from_write_failure(readback):
 async def test_outline_save_status_is_independent_of_display(saved):
     saver = AsyncMock(side_effect=saved) if isinstance(saved, Exception) else AsyncMock(return_value=saved)
     query_tools.set_services({"db": object(), "chapter_outline_generator": SimpleNamespace(
-        generate=AsyncMock(return_value={"goal": "未保存的证据引发冲突"}), save_chapter_outline=saver,
+        generate=AsyncMock(return_value={"goal": "未保存的证据引发冲突"}), save_chapter_outline=saver, capture_base=lambda *_: ("c1", "r1"),
     )})
     result = await generate_chapter_outline.ainvoke({"project_id": "p", "chapter_number": 1})
     if saved is True:

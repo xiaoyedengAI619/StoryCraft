@@ -18,6 +18,17 @@ def _clean_stop_flags():
     turn_control.clear_stop("s1")
 
 
+def test_abandoned_stop_does_not_affect_next_turn():
+    assert turn_control.begin_turn("s1")
+    turn_control.request_stop("s1")
+    turn_control.end_turn("s1")
+    assert turn_control.begin_turn("s1")
+    try:
+        assert not turn_control.is_stop_requested("s1")
+    finally:
+        turn_control.end_turn("s1")
+
+
 def test_stop_signal_lifecycle():
     assert turn_control.is_stop_requested("s1") is False
     turn_control.request_stop("s1")
@@ -107,6 +118,65 @@ async def test_stop_endpoint_unknown_session_raises():
     with pytest.raises(HTTPException) as exc:
         await conversation_routes.stop_turn("nope", agent=SimpleNamespace(_graph=None))
     assert exc.value.status_code == 404
+
+
+async def test_idle_session_does_not_report_stop_or_change_checkpoint(monkeypatch, tmp_path):
+    from app.api import conversation_routes
+
+    monkeypatch.setattr(conversation_routes, "_db_mgr", SimpleNamespace(db_path=str(tmp_path / "story.db")))
+    monkeypatch.setitem(conversation_routes._sessions, "s1", SimpleNamespace(project_id="p"))
+    graph = SimpleNamespace(aupdate_state=AsyncMock())
+    result = await conversation_routes.stop_turn("s1", agent=SimpleNamespace(_graph=graph))
+    assert result["stopping"] is False
+    graph.aupdate_state.assert_not_awaited()
+
+
+async def test_stop_delivery_error_is_explicit(monkeypatch, tmp_path):
+    from fastapi import HTTPException
+    from app.api import conversation_routes
+    from unittest.mock import Mock
+
+    monkeypatch.setattr(conversation_routes, "_db_mgr", SimpleNamespace(db_path=str(tmp_path / "story.db")))
+    monkeypatch.setattr(conversation_routes, "request_stop", Mock(side_effect=OSError("磁盘不可写")))
+    with pytest.raises(HTTPException) as exc:
+        await conversation_routes.stop_turn("s1", agent=SimpleNamespace(_graph=None))
+    assert exc.value.status_code == 503
+
+
+async def test_stop_reaches_worker_without_local_session(monkeypatch, tmp_path):
+    """接收停止请求的进程尚未加载该会话，仍应通知真正的执行进程。"""
+    import subprocess
+    import sys
+    from app.api import conversation_routes
+
+    db_path = str(tmp_path / "story.db")
+    monkeypatch.setattr(conversation_routes, "_db_mgr", SimpleNamespace(db_path=db_path))
+    monkeypatch.delitem(conversation_routes._sessions, "worker-session", raising=False)
+    code = """
+import runpy, sys
+m = runpy.run_path(sys.argv[1])
+sid = "worker-session"
+assert m["begin_turn"](sid, sys.argv[2])
+try:
+    print("ready", flush=True)
+    input()
+    assert m["is_stop_requested"](sid)
+finally:
+    m["end_turn"](sid)
+"""
+    graph = SimpleNamespace(aupdate_state=AsyncMock())
+    with subprocess.Popen(
+        [sys.executable, "-c", code, turn_control.__file__, db_path],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    ) as worker:
+        try:
+            assert worker.stdout.readline().strip() == "ready"
+            result = await conversation_routes.stop_turn("worker-session", agent=SimpleNamespace(_graph=graph))
+            assert result["stopping"] is True
+            graph.aupdate_state.assert_not_awaited()
+        finally:
+            worker.communicate("\n", timeout=15)
+        assert worker.returncode == 0
 
 
 async def test_stop_endpoint_survives_checkpoint_write_failure():
