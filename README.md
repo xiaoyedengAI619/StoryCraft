@@ -128,7 +128,6 @@ StoryCraft/
 ├── alembic/                      # 数据库迁移
 ├── prompt/                       # Prompt 资产（169 个 .md）
 ├── scripts/                      # 启动 / 停服 / 模型下载
-├── tests/                        # pytest（用例数量以实际收集结果为准）
 └── data/                         # 运行时数据（SQLite / ChromaDB，已 gitignore）
     ├── storycraft.db
     └── chroma/
@@ -257,9 +256,6 @@ cd frontend && npm run dev
 ```bash
 # 健康检查（应返回 status: healthy）
 curl http://localhost:8000/health
-
-# 运行后端单元测试（应为 25 passed）
-.venv\Scripts\python.exe -m pytest -q
 
 # 前端类型检查（应为 0 error）
 cd frontend && npx vue-tsc --noEmit
@@ -402,15 +398,9 @@ curl -N -X POST "$BASE/projects/$PID/chapters/generate/stream" \
 | 参考资料 | `POST /projects/{project_id}/references/upload` |
 | 写作辅助 | `POST /ai/continue`（编辑器内 AI 续写，走 FIM 补全，不重建上下文） |
 
-## 🧪 测试与质量
+## 🧪 质量与构建
 
 ```bash
-# 后端单元测试
-.venv\Scripts\python.exe -m pytest -q
-
-# 前端单元测试（19 个用例）
-cd frontend && npx vitest run
-
 # 前端类型检查
 cd frontend && npm run typecheck
 

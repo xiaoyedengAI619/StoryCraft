@@ -44,9 +44,6 @@ scripts\stop_all.bat       # 停止全部服务
 
 # 前端开发
 cd frontend && npm run dev  # 启动前端 (5173)
-
-# 测试
-python tests/manual/test_deepseek_api.py
 ```
 
 ## 架构和约束
@@ -225,7 +222,7 @@ StoryCraft/
 - **破坏性操作必须先说明并取得许可**：历史重写（filter-repo / rebase）、强制推送、
   删除文件或目录、修改 `.gitignore` 导致文件脱离版本控制等。
 - **提交信息用中文**，说明"改了什么、为什么、怎么验证"，不要写 `update` / `fix bug` 这类空话。
-- **提交前至少跑一次相关测试**；若因环境原因（沙箱、网络）跑不了，要在交付说明里写清楚"未验证"而不是含混过去。
+- **提交前至少做一次相关验证**（如前端 `vue-tsc --noEmit` / `npm run build`、接口冒烟）；若因环境原因（沙箱、网络）跑不了，要在交付说明里写清楚"未验证"而不是含混过去。
 - 提醒：`projects/` 已被 .gitignore 忽略且已从历史中清除，用户的创作正文不再进仓库。
 
 ## 环境配置
@@ -598,24 +595,4 @@ data: {"type": "done", "data": {"word_count": 3500}}
 
 ## 测试
 
-```bash
-# 全量后端测试（推荐把 TEMP/TMP 指到可写目录，见下）
-python -m pytest tests -q -p no:randomly
-
-# 测试章节分析器
-python tests/manual/test_chapter_analyzer.py
-
-# 测试流式生成
-python tests/manual/test_stream_generation.py
-
-# 测试流式 API
-python tests/manual/test_stream_api.py
-
-# 测试大纲生成 (Layer 1)
-python tests/manual/test_outline_generation.py
-```
-
-环境坑：`test_ai_core.py` 的 ChromaDB 用例（`chroma_roundtrip` / `get_embedding`）在
-**Python 进程写不了 `%TEMP%`** 时会报 `unable to open database file` ——那是 Chroma 的
-sqlite 要往系统临时目录落文件，不是业务代码问题。跑全量前先把 TEMP/TMP 指到可写目录
-（例如 `data/_tmp_probe`），跑完删掉这个目录即可。
+测试目录（`tests/`、`pytest.ini`、`scripts/run_outline_contract_tests.*`、前端 `*.test.ts` 与 `vitest.config.ts`）已于 2026-12 移出仓库，不再随仓库分发。本文档其他章节中提到的 `tests/...` 与前端测试文件名为历史回归用例名称，仓库内已不存在这些文件；改动验证请用可复现的手动冒烟、前端 `vue-tsc --noEmit` 与 `npm run build`。

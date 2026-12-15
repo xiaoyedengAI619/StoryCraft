@@ -326,4 +326,3 @@ server {
 
 - **项目文档**: [README.md](../README.md)
 - **架构设计**: [ARCHITECTURE.md](ARCHITECTURE.md)
-- **单元测试**: [tests/test_ai_core.py](../tests/test_ai_core.py)
