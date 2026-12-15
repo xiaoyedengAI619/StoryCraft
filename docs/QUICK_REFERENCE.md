@@ -13,12 +13,7 @@ cp .env.example .env
 # 编辑 .env 文件，填入你的 DEEPSEEK_API_KEY
 ```
 
-### 3. 运行示例
-```bash
-python examples/usage_example.py
-```
-
-### 4. 启动 API 服务
+### 3. 启动 API 服务
 ```bash
 # 一键启动前后端（推荐）
 python scripts/start_all.py
@@ -331,5 +326,4 @@ server {
 
 - **项目文档**: [README.md](../README.md)
 - **架构设计**: [ARCHITECTURE.md](ARCHITECTURE.md)
-- **使用示例**: [examples/usage_example.py](../examples/usage_example.py)
 - **单元测试**: [tests/test_ai_core.py](../tests/test_ai_core.py)
